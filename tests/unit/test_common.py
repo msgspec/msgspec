@@ -5612,6 +5612,17 @@ class TestUnset:
             sol = proto.encode(y)
             assert res == sol
 
+    def test_unset_encode_struct_array_like(self, proto):
+        class Ex(Struct, array_like=True):
+            x: Union[int, UnsetType] = UNSET
+            y: Union[int, UnsetType] = UNSET
+            z: int = 0
+
+        for x, y in [(Ex(), [0]), (Ex(x=1), [1, 0]), (Ex(y=2), [2, 0])]:
+            res = proto.encode(x)
+            sol = proto.encode(y)
+            assert res == sol
+
 
 class TestSet:
     def test_encode_set_doesnt_leak_item_refs(self, proto):
