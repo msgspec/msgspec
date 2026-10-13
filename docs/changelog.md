@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Prefer item lookup when converting non-dict mappings into structs,
+  dataclasses, attrs classes, or tagged unions when a field is named like a
+  mapping method (`keys`, `items`, `values`, `get`). With
+  `from_attributes=False`, fields are read with `__getitem__` first;
+  `from_attributes=True` still prefers attributes ({issue}`1246`, {pr}`1266`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
