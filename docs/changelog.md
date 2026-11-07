@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix re-initializing a JSON or MessagePack `Encoder`: a failed `__init__` call
+  no longer changes `decimal_format` or `uuid_format`, and a successful one
+  releases the previous `enc_hook` and `decimal_format` callable.
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
   `float` or `Decimal` ({pr}`1420`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
