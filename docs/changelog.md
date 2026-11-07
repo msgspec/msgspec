@@ -10,7 +10,7 @@
   are encoded with only the fields their declared type defines, at any depth,
   so fields added by a subclass are left out ({issue}`614`). The declared
   fields of a dict or other mapping in their place are read as `convert` reads
-  them.
+  them, and with `from_attributes=True`, those of other objects by attribute.
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
   `float` or `Decimal` ({pr}`1420`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
