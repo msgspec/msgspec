@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Correct `convert`, `yaml.decode` and `toml.decode` stubs to use `TypeForm`
+  for supported type expressions, as the JSON and MessagePack decoders already
+  do ({pr}`1341`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
