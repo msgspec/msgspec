@@ -111,7 +111,7 @@
   MessagePack sorted-encoding error paths
   ({pr}`1284`, {pr}`1261`, {pr}`1327`, {pr}`1248`).
 - Release temporary import references during module initialization, including
-  references to `uuid` and `decimal` ({pr}`1081`, {pr}`1268`).
+  references to `uuid` and `decimal` ({pr}`1081`, {pr}`1267`).
 - Fix MessagePack encoding of dictionary keys typed as `frozendict` on Python
   3.15 ({pr}`1283`).
 
