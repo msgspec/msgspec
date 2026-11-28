@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## Version 0.23.0 (unreleased)
+## Version 0.23.0 (2026-11-28)
 
 ### New features
 
