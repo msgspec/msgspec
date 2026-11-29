@@ -999,7 +999,7 @@ class _Translator:
             _, info, defaults, _, _ = _get_dataclass_info(cls)
             defaults = ((NODEFAULT,) * (len(info) - len(defaults))) + defaults
             fields = []
-            for (name, typ, is_factory), default_obj in zip(info, defaults):
+            for (name, typ, is_factory, _), default_obj in zip(info, defaults):
                 if default_obj is NODEFAULT:
                     required = True
                     default = default_factory = NODEFAULT

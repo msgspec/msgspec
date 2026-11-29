@@ -3044,6 +3044,7 @@ typedef struct {
 typedef struct {
     PyObject *key;
     TypeNode *type;
+    bool class_default;
 } DataclassField;
 
 typedef struct {
@@ -9147,6 +9148,9 @@ DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
         info->fields[i].type = type;
         info->fields[i].key = PyTuple_GET_ITEM(field, 0);
         Py_INCREF(info->fields[i].key);
+        int class_default = PyObject_IsTrue(PyTuple_GET_ITEM(field, 3));
+        if (class_default == -1) goto cleanup;
+        info->fields[i].class_default = class_default;
     }
 
     succeeded = true;
@@ -9163,10 +9167,20 @@ cleanup:
     return (PyObject *)info;
 }
 
+/* Return a zeroed bitset with a bit per field, using `small` if it fits */
+static uint64_t *
+DataclassInfo_new_fields_set(DataclassInfo *self, uint64_t *small) {
+    Py_ssize_t nfields = Py_SIZE(self);
+    if (nfields <= 64) return small;
+    uint64_t *out = PyMem_Calloc((nfields + 63) / 64, sizeof(uint64_t));
+    if (out == NULL) PyErr_NoMemory();
+    return out;
+}
+
 static MS_INLINE PyObject *
 DataclassInfo_lookup_key(
     DataclassInfo *self, const char * key, Py_ssize_t key_size,
-    TypeNode **type, Py_ssize_t *pos
+    TypeNode **type, Py_ssize_t *pos, uint64_t *fields_set
 ) {
     const char *field;
     Py_ssize_t nfields, field_size, i, offset = *pos;
@@ -9176,6 +9190,7 @@ DataclassInfo_lookup_key(
         if (key_size == field_size && memcmp(key, field, key_size) == 0) {
             *pos = i < (nfields - 1) ? (i + 1) : 0;
             *type = self->fields[i].type;
+            fields_set[i / 64] |= 1ull << (i % 64);
             return self->fields[i].key;
         }
     }
@@ -9184,6 +9199,7 @@ DataclassInfo_lookup_key(
         if (key_size == field_size && memcmp(key, field, key_size) == 0) {
             *pos = i + 1;
             *type = self->fields[i].type;
+            fields_set[i / 64] |= 1ull << (i % 64);
             return self->fields[i].key;
         }
     }
@@ -9192,13 +9208,24 @@ DataclassInfo_lookup_key(
 
 
 static int
-DataclassInfo_post_decode(DataclassInfo *self, PyObject *obj, PathNode *path) {
+DataclassInfo_post_decode(
+    DataclassInfo *self, PyObject *obj, uint64_t *fields_set, PathNode *path
+) {
     Py_ssize_t nfields = Py_SIZE(self);
     Py_ssize_t ndefaults = PyTuple_GET_SIZE(self->defaults);
 
     for (Py_ssize_t i = 0; i < nfields; i++) {
+        if (fields_set[i / 64] & (1ull << (i % 64))) continue;
         PyObject *name = self->fields[i].key;
-        if (!PyObject_HasAttr(obj, name)) {
+        /* Like `__init__`, set defaults even if the type provides a value,
+         * unless `__init__` leaves the default to the class attribute. Values
+         * set by `__attrs_pre_init__` are kept. */
+        bool check_attr = (
+            i < (nfields - ndefaults) ||
+            self->fields[i].class_default ||
+            self->pre_init != NULL
+        );
+        if (!check_attr || !PyObject_HasAttr(obj, name)) {
             if (i < (nfields - ndefaults)) {
                 ms_missing_required_field(name, path);
                 return -1;
@@ -16724,10 +16751,13 @@ mpack_decode_dataclass(
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
 
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
+    uint64_t fields_set_small = 0, *fields_set = &fields_set_small;
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     PyObject *out = dataclass_type->tp_alloc(dataclass_type, 0);
     if (out == NULL) goto error;
+    fields_set = DataclassInfo_new_fields_set(info, &fields_set_small);
+    if (fields_set == NULL) goto error;
     if (info->pre_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->pre_init, out);
         if (res == NULL) goto error;
@@ -16742,7 +16772,9 @@ mpack_decode_dataclass(
         if (MS_UNLIKELY(key_size < 0)) goto error;
 
         TypeNode *field_type;
-        PyObject *field = DataclassInfo_lookup_key(info, key, key_size, &field_type, &pos);
+        PyObject *field = DataclassInfo_lookup_key(
+            info, key, key_size, &field_type, &pos, fields_set
+        );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
             PyObject *val = mpack_decode(self, field_type, &field_path, false);
@@ -16756,11 +16788,13 @@ mpack_decode_dataclass(
             if (mpack_skip(self) < 0) goto error;
         }
     }
-    if (DataclassInfo_post_decode(info, out, path) < 0) goto error;
+    if (DataclassInfo_post_decode(info, out, fields_set, path) < 0) goto error;
+    if (fields_set != &fields_set_small) PyMem_Free(fields_set);
 
     Py_LeaveRecursiveCall();
     return out;
 error:
+    if (fields_set != &fields_set_small) PyMem_Free(fields_set);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
@@ -19273,12 +19307,15 @@ json_decode_dataclass(
     bool first = true;
     Py_ssize_t key_size, pos = 0;
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
+    uint64_t fields_set_small = 0, *fields_set = &fields_set_small;
 
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     out = dataclass_type->tp_alloc(dataclass_type, 0);
     if (out == NULL) goto error;
+    fields_set = DataclassInfo_new_fields_set(info, &fields_set_small);
+    if (fields_set == NULL) goto error;
     if (info->pre_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->pre_init, out);
         if (res == NULL) goto error;
@@ -19332,7 +19369,9 @@ json_decode_dataclass(
 
         /* Parse value */
         TypeNode *field_type;
-        PyObject *field = DataclassInfo_lookup_key(info, key, key_size, &field_type, &pos);
+        PyObject *field = DataclassInfo_lookup_key(
+            info, key, key_size, &field_type, &pos, fields_set
+        );
 
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
@@ -19347,11 +19386,13 @@ json_decode_dataclass(
             if (json_skip(self) < 0) goto error;
         }
     }
-    if (DataclassInfo_post_decode(info, out, path) < 0) goto error;
+    if (DataclassInfo_post_decode(info, out, fields_set, path) < 0) goto error;
+    if (fields_set != &fields_set_small) PyMem_Free(fields_set);
 
     Py_LeaveRecursiveCall();
     return out;
 error:
+    if (fields_set != &fields_set_small) PyMem_Free(fields_set);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
@@ -22363,10 +22404,13 @@ convert_dict_to_dataclass(
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
 
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
+    uint64_t fields_set_small = 0, *fields_set = &fields_set_small;
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     PyObject *out = dataclass_type->tp_alloc(dataclass_type, 0);
     if (out == NULL) goto error;
+    fields_set = DataclassInfo_new_fields_set(info, &fields_set_small);
+    if (fields_set == NULL) goto error;
     if (info->pre_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->pre_init, out);
         if (res == NULL) goto error;
@@ -22383,7 +22427,7 @@ convert_dict_to_dataclass(
 
         TypeNode *field_type;
         PyObject *field = DataclassInfo_lookup_key(
-            info, key, key_size, &field_type, &pos
+            info, key, key_size, &field_type, &pos, fields_set
         );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
@@ -22394,10 +22438,12 @@ convert_dict_to_dataclass(
             if (status < 0) goto error;
         }
     }
-    if (DataclassInfo_post_decode(info, out, path) < 0) goto error;
+    if (DataclassInfo_post_decode(info, out, fields_set, path) < 0) goto error;
+    if (fields_set != &fields_set_small) PyMem_Free(fields_set);
     Py_LeaveRecursiveCall();
     return out;
 error:
+    if (fields_set != &fields_set_small) PyMem_Free(fields_set);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;

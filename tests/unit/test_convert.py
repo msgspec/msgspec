@@ -9,7 +9,7 @@ from base64 import b64encode
 from collections import UserDict
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from threading import Event
 from typing import (
     Annotated,
@@ -1874,10 +1874,26 @@ class TestDataclass:
             msg = mapcls(dict(zip("abcde", args)))
             res = convert(msg, Example, from_attributes=from_attributes)
             assert res == sol
+            assert to_builtins(res) == to_builtins(sol)
 
         # Missing fields error
         with pytest.raises(ValidationError, match="missing required field `a`"):
             convert(mapcls(c=1, d=2, e=3), Example, from_attributes=from_attributes)
+
+    @mapcls_and_from_attributes
+    def test_dataclass_defaults_many_fields(self, mapcls, from_attributes):
+        fields = [("a", int)] + [(f"x{i}", int, field(default=i)) for i in range(100)]
+        Example = make_dataclass("Example", fields)
+
+        for msg in [{"a": 1}, {"a": 1, "x0": -1, "x63": -2, "x64": -3, "x99": -4}]:
+            sol = Example(**msg)
+            res = convert(mapcls(msg), Example, from_attributes=from_attributes)
+            assert res == sol
+            assert to_builtins(res) == to_builtins(sol)
+
+        # Missing fields error
+        with pytest.raises(ValidationError, match="missing required field `a`"):
+            convert(mapcls(x64=1), Example, from_attributes=from_attributes)
 
     @mapcls_and_from_attributes
     def test_dataclass_default_factory_errors(self, mapcls, from_attributes):

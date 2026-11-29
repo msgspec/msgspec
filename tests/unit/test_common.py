@@ -4151,10 +4151,41 @@ class TestDataclass:
             msg = dict(zip("abcde", args))
             res = dec.decode(proto.encode(msg))
             assert res == sol
+            assert proto.encode(res) == proto.encode(sol)
 
         # Missing fields error
         with pytest.raises(ValidationError, match="missing required field `a`"):
             dec.decode(proto.encode({"c": 1, "d": 2, "e": 3}))
+
+    @pytest.mark.parametrize("slots", [False, True])
+    def test_decode_dataclass_defaults_init_false(self, proto, slots):
+        @dataclass(slots=slots)
+        class Example:
+            a: int = field(default=1, init=False)
+            b: list = field(default_factory=list, init=False)
+
+        sol = Example()
+        res = proto.decode(proto.encode({}), type=Example)
+        assert res == sol
+        assert proto.encode(res) == proto.encode(sol)
+
+        res = proto.decode(proto.encode({"a": 2, "b": [3]}), type=Example)
+        assert (res.a, res.b) == (2, [3])
+
+    def test_decode_dataclass_defaults_many_fields(self, proto):
+        fields = [("a", int)] + [(f"x{i}", int, field(default=i)) for i in range(100)]
+        Example = make_dataclass("Example", fields)
+
+        dec = proto.Decoder(Example)
+        for msg in [{"a": 1}, {"a": 1, "x0": -1, "x63": -2, "x64": -3, "x99": -4}]:
+            sol = Example(**msg)
+            res = dec.decode(proto.encode(msg))
+            assert res == sol
+            assert proto.encode(res) == proto.encode(sol)
+
+        # Missing fields error
+        with pytest.raises(ValidationError, match="missing required field `a`"):
+            dec.decode(proto.encode({"x64": 1}))
 
     def test_decode_dataclass_default_factory_errors(self, proto):
         def bad():
@@ -4495,6 +4526,18 @@ class TestAttrs:
         res = proto.decode(proto.encode({"a": 1}), type=Example)
         assert res.a == 1
         assert called
+
+    def test_decode_attrs_pre_init_sets_fields(self, proto):
+        @attrs.define
+        class Example:
+            a: int
+            b: int = 2
+
+            def __attrs_pre_init__(self):
+                self.a = self.b = 100
+
+        res = proto.decode(proto.encode({}), type=Example)
+        assert (res.a, res.b) == (100, 100)
 
     def test_decode_attrs_pre_init_errors(self, proto):
         @attrs.define
