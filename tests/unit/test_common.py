@@ -2778,10 +2778,14 @@ class TestStructForbidUnknownFields:
         assert proto.decode(proto.encode(good), type=Test) == good
 
         bad = proto.encode([1, 2, 3])
-        with pytest.raises(
-            ValidationError, match="Expected `array` of at most length 2"
-        ):
+        message = "Expected `array` of at most length 2"
+        with pytest.raises(ValidationError, match=message):
             proto.decode(bad, type=Test)
+
+        bad = proto.encode([[1, 2, 3]])
+        with pytest.raises(ValidationError, match=message) as exc:
+            proto.decode(bad, type=list[Test])
+        assert str(exc.value).endswith(" - at `$[0]`")
 
 
 class PointUpper(Struct, rename="upper"):

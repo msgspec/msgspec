@@ -18742,7 +18742,7 @@ json_decode_struct_array_inner(
             if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
                 ms_raise_validation_error(
                     path,
-                    "Expected `array` of at most length %zd",
+                    "Expected `array` of at most length %zd%U",
                     nfields
                 );
                 goto error;
