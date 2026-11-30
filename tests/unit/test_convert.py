@@ -1876,6 +1876,11 @@ class TestDataclass:
             assert res == sol
             assert to_builtins(res) == to_builtins(sol)
 
+        # Fields out of order
+        msg = {"a": 1, "b": 2, "d": 4, "c": 3}
+        sol = Example(**msg)
+        assert convert(mapcls(msg), Example, from_attributes=from_attributes) == sol
+
         # Missing fields error
         with pytest.raises(ValidationError, match="missing required field `a`"):
             convert(mapcls(c=1, d=2, e=3), Example, from_attributes=from_attributes)

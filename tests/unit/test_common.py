@@ -4153,6 +4153,10 @@ class TestDataclass:
             assert res == sol
             assert proto.encode(res) == proto.encode(sol)
 
+        # Fields out of order
+        msg = {"a": 1, "b": 2, "d": 4, "c": 3}
+        assert dec.decode(proto.encode(msg)) == Example(**msg)
+
         # Missing fields error
         with pytest.raises(ValidationError, match="missing required field `a`"):
             dec.decode(proto.encode({"c": 1, "d": 2, "e": 3}))
