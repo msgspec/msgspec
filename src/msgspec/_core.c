@@ -13260,6 +13260,37 @@ cleanup:;
     return status;
 }
 
+/* Return a new list of the items in a set, sorted for a non-default `order`.
+ * Enum members are replaced by their values, which is what they encode as:
+ * members of a plain `Enum` define no ordering, so sorting them would fail.
+ * int and str members are left alone, they encode as themselves. */
+static PyObject *
+ms_sorted_set_items(MsgspecState *mod, PyObject *obj)
+{
+    PyObject *list = PySequence_List(obj);
+    if (list == NULL) return NULL;
+
+    Py_ssize_t size = PyList_GET_SIZE(list);
+    for (Py_ssize_t i = 0; i < size; i++) {
+        PyObject *item = PyList_GET_ITEM(list, i);
+        if (
+            !PyLong_Check(item) && !PyUnicode_Check(item) &&
+            PyType_IsSubtype(Py_TYPE(Py_TYPE(item)), mod->EnumMetaType)
+        ) {
+            PyObject *value = PyObject_GetAttr(item, mod->str__value_);
+            if (value == NULL) goto error;
+            PyList_SET_ITEM(list, i, value);
+            Py_DECREF(item);
+        }
+    }
+    if (PyList_Sort(list) < 0) goto error;
+    return list;
+
+error:
+    Py_DECREF(list);
+    return NULL;
+}
+
 static int
 mpack_encode_set(EncoderState *self, PyObject *obj)
 {
@@ -13271,11 +13302,9 @@ mpack_encode_set(EncoderState *self, PyObject *obj)
     if (len == 0) return mpack_encode_empty_array(self);
 
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
-        PyObject *temp = PySequence_List(obj);
+        PyObject *temp = ms_sorted_set_items(self->mod, obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
-            status = mpack_encode_list(self, temp);
-        }
+        status = mpack_encode_list(self, temp);
         Py_DECREF(temp);
         return status;
     }
@@ -14637,11 +14666,9 @@ json_encode_set(EncoderState *self, PyObject *obj)
     if (len == 0) return ms_write(self, "[]", 2);
 
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
-        PyObject *temp = PySequence_List(obj);
+        PyObject *temp = ms_sorted_set_items(self->mod, obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
-            status = json_encode_list(self, temp);
-        }
+        status = json_encode_list(self, temp);
         Py_DECREF(temp);
         return status;
     }
@@ -20573,11 +20600,12 @@ to_builtins_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     PyObject *out = NULL;
     if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
 
-    PyObject *list = PySequence_List(obj);
+    PyObject *list = (
+        self->order == ORDER_DEFAULT
+            ? PySequence_List(obj)
+            : ms_sorted_set_items(self->mod, obj)
+    );
     if (list == NULL) goto cleanup;
-    if (self->order != ORDER_DEFAULT) {
-        if (PyList_Sort(list) < 0) goto cleanup;
-    }
 
     Py_ssize_t size = PyList_GET_SIZE(list);
     for (Py_ssize_t i = 0; i < size; i++) {

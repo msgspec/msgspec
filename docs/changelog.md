@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Fix `TypeError` when encoding sets of plain `Enum` members with `order`
+  set to `"deterministic"` or `"sorted"` ({pr}`1390`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
