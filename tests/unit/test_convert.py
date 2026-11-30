@@ -3316,6 +3316,27 @@ class TestRaw:
             convert({"x": value}, type=Ex)
 
     @pytest.mark.parametrize("total", [False, True])
+    def test_raw_typeddict_field(self, total):
+        class Ex(TypedDict, total=total):
+            x: msgspec.Raw
+
+        raw = msgspec.Raw(b"[1, 2]")
+        res = convert({"x": raw}, type=Ex)
+        assert res["x"] is raw
+
+    @pytest.mark.parametrize("default_factory", [False, True])
+    def test_raw_dataclass_field(self, default_factory):
+        @dataclass
+        class Ex:
+            x: msgspec.Raw = (
+                field(default_factory=msgspec.Raw) if default_factory else field()
+            )
+
+        raw = msgspec.Raw(b"[1, 2]")
+        res = convert({"x": raw}, type=Ex)
+        assert res.x is raw
+
+    @pytest.mark.parametrize("total", [False, True])
     @pytest.mark.parametrize("value, kind", [(None, "null"), (1, "int")])
     def test_raw_typeddict_error_message(self, total, value, kind):
         class Ex(TypedDict, total=total):
