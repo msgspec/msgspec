@@ -3323,6 +3323,62 @@ class TestTypedDict:
                 "z": {"type": "integer", "minimum": 0},
             }
 
+    @pytest.mark.parametrize("module", ["typing", "typing_extensions"])
+    @pytest.mark.parametrize("future_annotations", [False, True])
+    def test_readonly(self, proto, module, future_annotations):
+        ns = pytest.importorskip(module)
+        if not hasattr(ns, "ReadOnly"):
+            pytest.skip(f"{module}.ReadOnly is not available")
+
+        header = "from __future__ import annotations" if future_annotations else ""
+        source = f"""
+        {header}
+        from typing import Annotated
+        from {module} import TypedDict, Required, NotRequired, ReadOnly
+        from msgspec import Meta
+
+        class Base(TypedDict):
+            a: ReadOnly[int]
+            b: ReadOnly[NotRequired[str]]
+            c: NotRequired[ReadOnly[str]]
+
+        class Ex(Base, total=False):
+            d: Required[ReadOnly[bool]]
+            e: ReadOnly[Annotated[int, Meta(ge=0)]]
+            f: Annotated[ReadOnly[int], Meta(le=10)]
+        """
+
+        with temp_module(source) as mod:
+            dec = proto.Decoder(mod.Ex)
+
+            x = {"a": 1, "b": "two", "c": "three", "d": True, "e": 0, "f": 10}
+            assert dec.decode(proto.encode(x)) == x
+            assert msgspec.convert(x, mod.Ex) == x
+
+            x2 = {"a": 1, "d": False}
+            assert dec.decode(proto.encode(x2)) == x2
+
+            with pytest.raises(ValidationError, match="missing required field `a`"):
+                dec.decode(proto.encode({"d": False}))
+            with pytest.raises(ValidationError, match="missing required field `d`"):
+                dec.decode(proto.encode({"a": 1}))
+            with pytest.raises(ValidationError, match=r"Expected `int`, got `str`"):
+                dec.decode(proto.encode({"a": "1", "d": False}))
+            for field, invalid in [("e", -1), ("f", 11)]:
+                with pytest.raises(ValidationError, match=rf"\$\.{field}"):
+                    dec.decode(proto.encode({"a": 1, "d": False, field: invalid}))
+
+            schema = msgspec.json.schema(mod.Ex)["$defs"]["Ex"]
+            assert schema["required"] == ["a", "d"]
+            assert schema["properties"] == {
+                "a": {"type": "integer"},
+                "b": {"type": "string"},
+                "c": {"type": "string"},
+                "d": {"type": "boolean"},
+                "e": {"type": "integer", "minimum": 0},
+                "f": {"type": "integer", "maximum": 10},
+            }
+
     def test_keys_are_their_interned_values(self, proto):
         """Ensure that we're not allocating new keys here, but reusing the
         existing keys on the TypedDict schema"""
