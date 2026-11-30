@@ -504,7 +504,6 @@ typedef struct {
     PyObject *str_ext_hook;
     PyObject *str_strict;
     PyObject *str_order;
-    PyObject *str_copy;
     PyObject *str_utcoffset;
     PyObject *str___origin__;
     PyObject *str___args__;
@@ -9886,27 +9885,11 @@ typedef struct EncoderState {
     PyObject *output_buffer;    /* bytes or bytearray storing the output */
 } EncoderState;
 
-static PyObject *
-mappingproxy_to_dict(MsgspecState *mod, PyObject *obj) {
-    /* copy() delegates to the underlying mapping. Dicts can snapshot their
-     * entries directly; other mappings may omit copy() or return a non-dict. */
-    PyObject *out = PyObject_CallMethodNoArgs(obj, mod->str_copy);
-    if (out == NULL) {
-        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return NULL;
-        PyErr_Clear();
-    }
-    else {
-        if (PyDict_Check(out)) return out;
-        Py_DECREF(out);
-    }
-    return PyObject_CallOneArg((PyObject *)&PyDict_Type, obj);
-}
-
 static int
 encode_mappingproxy(
     EncoderState *self, PyObject *obj, int (*encode_dict)(EncoderState *, PyObject *)
 ) {
-    PyObject *dict = mappingproxy_to_dict(self->mod, obj);
+    PyObject *dict = PyObject_CallOneArg((PyObject *)&PyDict_Type, obj);
     if (dict == NULL) return -1;
     int status = encode_dict(self, dict);
     Py_DECREF(dict);
@@ -21004,7 +20987,7 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     }
     else if (type == &PyDictProxy_Type) {
         if (builtin_types & MS_BUILTIN_MAPPINGPROXY) goto builtin;
-        PyObject *dict = mappingproxy_to_dict(self->mod, obj);
+        PyObject *dict = PyObject_CallOneArg((PyObject *)&PyDict_Type, obj);
         if (dict == NULL) return NULL;
         PyObject *out = to_builtins_dict(self, dict);
         Py_DECREF(dict);
@@ -23171,7 +23154,6 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str_ext_hook);
     Py_CLEAR(st->str_strict);
     Py_CLEAR(st->str_order);
-    Py_CLEAR(st->str_copy);
     Py_CLEAR(st->str_utcoffset);
     Py_CLEAR(st->str___origin__);
     Py_CLEAR(st->str___args__);
@@ -23543,7 +23525,6 @@ PyInit__core(void)
     CACHED_STRING(str_ext_hook, "ext_hook");
     CACHED_STRING(str_strict, "strict");
     CACHED_STRING(str_order, "order");
-    CACHED_STRING(str_copy, "copy");
     CACHED_STRING(str_utcoffset, "utcoffset");
     CACHED_STRING(str___origin__, "__origin__");
     CACHED_STRING(str___args__, "__args__");

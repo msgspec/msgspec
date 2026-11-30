@@ -6181,18 +6181,16 @@ class TestMappingProxy:
         values["c"] = 3
         assert enc.encode(proxy) == enc.encode(values)
 
-    def test_encode_mapping_without_copy(self, proto):
-        class Mapping(collections.abc.Mapping):
-            def __iter__(self):
-                return iter(("x",))
-
-            def __len__(self):
-                return 1
-
+    def test_encode_mapping_values(self, proto):
+        class IntValues(dict):
             def __getitem__(self, key):
-                return 42
+                return int(super().__getitem__(key))
 
-        proxy = types.MappingProxyType(Mapping())
+            def copy(self):
+                raise TypeError("copy is unsupported")
+
+        proxy = types.MappingProxyType(IntValues(x="42"))
+        assert proxy["x"] == 42
         assert proto.encode(proxy) == proto.encode({"x": 42})
         assert msgspec.to_builtins(proxy) == {"x": 42}
 
