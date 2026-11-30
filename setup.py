@@ -45,12 +45,7 @@ elif sys.platform != "win32":
 
 # from https://py-free-threading.github.io/faq/#im-trying-to-build-a-library-on-windows-but-msvc-says-c-atomic-support-is-not-enabled
 if sys.platform == "win32":
-    extra_compile_args.extend(
-        [
-            "/std:c11",
-            "/experimental:c11atomics",
-        ]
-    )
+    extra_compile_args.extend(["/std:c11", "/experimental:c11atomics", "/O2"])
 
 libraries = []
 if sys.platform != "win32":
