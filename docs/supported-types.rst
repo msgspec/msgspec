@@ -986,7 +986,7 @@ match or if any required fields are missing.
     ... """
 
     >>> msgspec.json.decode(msg, type=User)
-    User(name='bob', groups=[], email="bob@company.com")
+    User(name='bob', groups=set(), email="bob@company.com")
 
     >>> wrong_type = b"""
     ... {
@@ -1021,12 +1021,12 @@ Type checking also still applies.
     b'["alice",["admin","engineering"],null]'
 
     >>> msgspec.json.decode(b'["bob"]', type=User)
-    User(name="bob", groups=[], email=None)
+    User(name="bob", groups=set(), email=None)
 
     >>> msgspec.json.decode(b'["carol", ["admin"], null, ["extra", "field"]]', type=User)
-    User(name="carol", groups=["admin"], email=None)
+    User(name="carol", groups={"admin"}, email=None)
 
-    >>> msgspec.json.decode(b'["david", ["finance", 123]]')
+    >>> msgspec.json.decode(b'["david", ["finance", 123]]', type=User)
     Traceback (most recent call last):
       File "<stdin>", line 1, in <module>
     msgspec.ValidationError: Expected `str`, got `int` - at `$[1][1]`
