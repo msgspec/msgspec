@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Accept `ReadOnly` (PEP 705) on `TypedDict` fields, alone or combined with
+  `Required`, `NotRequired` and `Annotated`, instead of raising `TypeError`
+  when building a decoder, converting, inspecting or generating a JSON Schema.
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
