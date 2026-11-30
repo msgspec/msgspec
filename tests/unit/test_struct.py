@@ -9,6 +9,7 @@ import textwrap
 import weakref
 from contextlib import contextmanager
 from inspect import Parameter, Signature
+from types import SimpleNamespace
 from typing import Any, Generic, TypeVar
 
 import pytest
@@ -1803,6 +1804,74 @@ class TestSetAttr:
 
         with pytest.raises(TypeError):
             msgspec.structs.force_setattr(1, "oops", 3)
+
+    @pytest.mark.parametrize("has_gc", [False, True])
+    def test_force_setattr_gc_tracking(self, has_gc):
+        Ex = defstruct("Ex", [("x", Any)], frozen=True, gc=has_gc)
+
+        obj = Ex(1)
+        msgspec.structs.force_setattr(obj, "x", 2)
+        assert not gc.is_tracked(obj)
+        msgspec.structs.force_setattr(obj, "x", [])
+        assert gc.is_tracked(obj) == has_gc
+
+    @pytest.mark.parametrize("frozen", [True, False])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "init",
+            "json",
+            "json_array_like",
+            "msgpack_array_like",
+            "convert_array_like",
+            "convert_from_attributes",
+            "replace",
+        ],
+    )
+    def test_post_init_stored_cycle_collected(self, path, frozen):
+        """A struct stays tracked by the GC if `__post_init__` stores a
+        container referring back to it, on every path that builds a struct."""
+        array_like = path.endswith("array_like")
+
+        if frozen:
+
+            def __post_init__(self):
+                msgspec.structs.force_setattr(self, "x", [self])
+
+        else:
+
+            def __post_init__(self):
+                self.x = [self]
+
+        Ex = defstruct(
+            "Ex",
+            [("x", Any, None)],
+            frozen=frozen,
+            weakref=True,
+            array_like=array_like,
+            namespace={"__post_init__": __post_init__},
+        )
+
+        if path == "init":
+            obj = Ex(1)
+        elif path == "json":
+            obj = msgspec.json.decode(b'{"x": 1}', type=Ex)
+        elif path == "json_array_like":
+            obj = msgspec.json.decode(b"[1]", type=Ex)
+        elif path == "msgpack_array_like":
+            obj = msgspec.msgpack.decode(msgspec.msgpack.encode([1]), type=Ex)
+        elif path == "convert_array_like":
+            obj = msgspec.convert([1], Ex)
+        elif path == "convert_from_attributes":
+            obj = msgspec.convert(SimpleNamespace(x=1), Ex, from_attributes=True)
+        else:
+            obj = msgspec.structs.replace(Ex(1), x=2)
+
+        assert gc.is_tracked(obj)
+        ref = weakref.ref(obj)
+        del obj
+        gc.collect()
+        assert ref() is None
 
 
 class TestOrderAndEq:
