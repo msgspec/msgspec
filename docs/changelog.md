@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Sort `set` and `frozenset` field defaults in generated JSON Schema, so the
+  output no longer depends on the hash seed ({pr}`1387`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
