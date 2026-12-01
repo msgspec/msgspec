@@ -117,7 +117,9 @@ test-unit = [
   "attrs",
   "coverage",
   "msgpack",
-  "pyyaml",
+  # PyYAML doesn't publish Pyodide wheels yet and they're not in the Pyodide 3.15 package index.
+  # Drop this marker once https://github.com/yaml/pyyaml/issues/989 is resolved.
+  "pyyaml; sys_platform != 'emscripten' or python_version < '3.15'",
   "tomli; python_version < '3.11'",
   "tomli-w",
 ]
