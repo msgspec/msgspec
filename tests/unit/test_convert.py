@@ -5,6 +5,7 @@ import gc
 import math
 import sys
 import uuid
+import weakref
 from base64 import b64encode
 from collections import UserDict
 from collections.abc import MutableMapping
@@ -3263,6 +3264,43 @@ class TestCustom:
             assert type(rec.value.__cause__) is err_cls
         else:
             assert str(rec.value) == "Oops!"
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            list[complex],
+            tuple[complex, ...],
+            tuple[complex, complex],
+            set[complex],
+            NamedTuple("Ex", [("a", complex), ("b", complex)]),
+            msgspec.defstruct("Ex", [("a", complex), ("b", complex)], array_like=True),
+        ],
+        ids=["list", "vartuple", "fixtuple", "set", "namedtuple", "array_like"],
+    )
+    def test_custom_hook_shrinks_input_list(self, target):
+        msg = [1, 2]
+
+        def dec_hook(typ, x):
+            del msg[1:]
+            return complex(x)
+
+        with pytest.raises(RuntimeError, match="list changed size during conversion"):
+            convert(msg, target, dec_hook=dec_hook)
+
+    def test_custom_hook_clears_input_list(self):
+        class MyList(list):  # weakref support
+            pass
+
+        msg = [MyList([1]), MyList([2])]
+        first = weakref.ref(msg[0])
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert first() is not None
+            return complex(x)
+
+        with pytest.raises(RuntimeError, match="list changed size during conversion"):
+            convert(msg, list[tuple[complex, ...]], dec_hook=dec_hook)
 
     def test_custom(self):
         def dec_hook(typ, x):
