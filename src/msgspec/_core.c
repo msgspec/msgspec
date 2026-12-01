@@ -5911,6 +5911,7 @@ static PyObject*
 rename_mapping(PyObject *rename, PyObject *field) {
     PyObject *temp = PyObject_GetItem(rename, field);
     if (temp == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_KeyError)) return NULL;
         PyErr_Clear();
         Py_INCREF(field);
         return field;
