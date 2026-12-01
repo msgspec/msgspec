@@ -238,7 +238,7 @@ Bytes-like objects map to base64-encoded strings in JSON, YAML, and TOML. The
     >>> msg = msgspec.json.encode(b"\xf0\x9d\x84\x9e")
 
     >>> msg
-    b'"85+Eng=="'
+    b'"8J2Eng=="'
 
     >>> msgspec.json.decode(msg, type=bytes)
     b'\xf0\x9d\x84\x9e'
@@ -336,7 +336,7 @@ more information.
     msgspec.ValidationError: Expected `datetime`, got `float`
 
     >>> msgspec.json.decode(b"1617405490.000123", type=datetime.datetime, strict=False)
-    datetime.datetime(2021, 4, 2, 18, 18, 10, 123, tzinfo=datetime.timezone.utc)
+    datetime.datetime(2021, 4, 2, 23, 18, 10, 123, tzinfo=datetime.timezone.utc)
 
 ``date``
 --------
