@@ -22165,15 +22165,23 @@ convert_dict_to_dict(
     PyObject *key_obj = NULL, *val_obj = NULL;
     Py_ssize_t pos = 0;
     while (PyDict_Next(obj, &pos, &key_obj, &val_obj)) {
+        /* Converting may run Python code that removes the item from `obj` */
+        Py_INCREF(val_obj);
         PyObject *key;
         if (PyUnicode_CheckExact(key_obj)) {
             key = convert_str(self, key_obj, true, key_type, &key_path);
         }
         else {
+            Py_INCREF(key_obj);
             key = convert(self, key_obj, key_type, &key_path);
+            Py_DECREF(key_obj);
         }
-        if (MS_UNLIKELY(key == NULL)) goto error;
+        if (MS_UNLIKELY(key == NULL)) {
+            Py_DECREF(val_obj);
+            goto error;
+        }
         PyObject *val = convert(self, val_obj, val_type, &val_path);
+        Py_DECREF(val_obj);
         if (MS_UNLIKELY(val == NULL)) {
             Py_DECREF(key);
             goto error;
@@ -22271,9 +22279,12 @@ convert_dict_to_struct(
         }
         else {
             PathNode field_path = {path, field_index, (PyObject *)struct_type};
+            /* Converting may run Python code that removes the item from `obj` */
+            Py_INCREF(val_obj);
             PyObject *val = convert(
                 self, val_obj, info->types[field_index], &field_path
             );
+            Py_DECREF(val_obj);
             if (val == NULL) goto error;
             Struct_set_index(out, field_index, val);
         }
@@ -22336,7 +22347,10 @@ convert_dict_to_typeddict(
         if (field != NULL) {
             if (field_type->types & MS_EXTRA_FLAG) nrequired++;
             PathNode field_path = {path, PATH_STR, field};
+            /* Converting may run Python code that removes the item from `obj` */
+            Py_INCREF(val_obj);
             PyObject *val = convert(self, val_obj, field_type, &field_path);
+            Py_DECREF(val_obj);
             if (val == NULL) goto error;
             int status = PyDict_SetItem(out, field, val);
             Py_DECREF(val);
@@ -22387,7 +22401,10 @@ convert_dict_to_dataclass(
         );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
+            /* Converting may run Python code that removes the item from `obj` */
+            Py_INCREF(val_obj);
             PyObject *val = convert(self, val_obj, field_type, &field_path);
+            Py_DECREF(val_obj);
             if (val == NULL) goto error;
             int status = PyObject_GenericSetAttr(out, field, val);
             Py_DECREF(val);
