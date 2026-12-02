@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Declare `ValueError` as a base of `DecodeError` in the type stubs, matching
+  the runtime base class hierarchy added in {pr}`790`. Type checkers now
+  accept `DecodeError` and `ValidationError` instances where a `ValueError` is
+  expected.
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
