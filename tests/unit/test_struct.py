@@ -2204,6 +2204,24 @@ class TestRename:
 
         assert Test.__struct_encode_fields__ == ("from", "to")
 
+    def test_rename_mapping_getitem_error_propagates(self):
+        class Rename:
+            def __getitem__(self, key):
+                if key == "a":
+                    raise ZeroDivisionError("oops")
+                raise KeyError(key)
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+
+            class Test(Struct, rename=Rename()):
+                b: int
+                a: int
+
+        class Test2(Struct, rename=Rename()):
+            b: int
+
+        assert Test2.__struct_encode_fields__ == ("b",)
+
     def test_rename_bad_value(self):
         with pytest.raises(ValueError, match="rename='invalid' is unsupported"):
 
