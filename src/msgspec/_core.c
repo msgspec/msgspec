@@ -2894,6 +2894,8 @@ AssocList_Sort(AssocList* list) {
 // Despite the fact that `frozendict` was added in 3.15,
 // this type is always defined for order consistency:
 #define MS_TYPE_FROZENDICT          ((1ull << 38) | (1ull << 39))
+/* A mapping proxy uses the same key/value details as a regular dict. */
+#define MS_DICT_AS_MAPPINGPROXY     (1ull << 40)
 
 /* Aliases for commonly used types */
 #if PY315_PLUS
@@ -5318,12 +5320,12 @@ typenode_collect_type(TypeNodeCollectState *state, PyObject *obj) {
     else if (PyType_IsSubtype(Py_TYPE(t), state->mod->EnumMetaType)) {
         out = typenode_collect_enum(state, t);
     }
-    else if (origin == (PyObject*)(&PyDict_Type)) {
+    else if (origin == (PyObject *)&PyDict_Type || origin == (PyObject *)&PyDictProxy_Type) {
         kind = CK_MAP;
         if (args != NULL && PyTuple_GET_SIZE(args) != 2) goto invalid;
         out = typenode_collect_dict(
             state,
-            MS_TYPE_DICT,
+            MS_TYPE_DICT | (origin == (PyObject *)&PyDictProxy_Type ? MS_DICT_AS_MAPPINGPROXY : 0),
             (args == NULL) ? state->mod->typing_any : PyTuple_GET_ITEM(args, 0),
             (args == NULL) ? state->mod->typing_any : PyTuple_GET_ITEM(args, 1)
         );
@@ -9884,6 +9886,17 @@ typedef struct EncoderState {
     PyObject *output_buffer;    /* bytes or bytearray storing the output */
 } EncoderState;
 
+static int
+encode_mappingproxy(
+    EncoderState *self, PyObject *obj, int (*encode_dict)(EncoderState *, PyObject *)
+) {
+    PyObject *dict = PyObject_CallOneArg((PyObject *)&PyDict_Type, obj);
+    if (dict == NULL) return -1;
+    int status = encode_dict(self, dict);
+    Py_DECREF(dict);
+    return status;
+}
+
 typedef struct Encoder {
     PyObject_HEAD
     PyObject *enc_hook;
@@ -13966,6 +13979,9 @@ mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
     else if (PyAnySet_Check(obj)) {
         return mpack_encode_set(self, obj);
     }
+    else if (type == &PyDictProxy_Type) {
+        return encode_mappingproxy(self, obj, mpack_encode_dict);
+    }
     else if (!PyType_Check(obj) && type->tp_dict != NULL) {
         PyObject *fields = ms_get_dataclass_fields(self->mod, type, obj);
         if (fields != NULL) {
@@ -15153,6 +15169,9 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
     }
     else if (PyAnySet_Check(obj)) {
         return json_encode_set(self, obj);
+    }
+    else if (type == &PyDictProxy_Type) {
+        return encode_mappingproxy(self, obj, json_encode_dict);
     }
     else if (!PyType_Check(obj) && type->tp_dict != NULL) {
         PyObject *fields = ms_get_dataclass_fields(self->mod, type, obj);
@@ -16651,16 +16670,22 @@ error:
     return NULL;
 }
 
+/* Wrap a newly decoded or converted dict in its annotated mapping type. */
+static MS_INLINE PyObject *
+finish_dict(PyObject *dict, TypeNode *type) {
+    if (MS_UNLIKELY(type->types & MS_DICT_AS_MAPPINGPROXY)) {
+        if (dict == NULL) return NULL;
+        PyObject *out = PyDictProxy_New(dict);
+        Py_DECREF(dict);
+        return out;
+    }
 #if PY315_PLUS
-static PyObject *
-mpack_decode_frozendict(
-    DecoderState *self, Py_ssize_t size, TypeNode *key_type,
-    TypeNode *val_type, PathNode *path
-) {
-    PyObject *dict = mpack_decode_dict(self, size, key_type, val_type, path);
-    return _PyFrozenDict_NewSteal(dict);
-}
+    if (MS_UNLIKELY(type->types & MS_TYPE_FROZENDICT)) {
+        return _PyFrozenDict_NewSteal(dict);
+    }
 #endif
+    return dict;
+}
 
 static PyObject *
 mpack_decode_typeddict(
@@ -16900,12 +16925,7 @@ mpack_decode_map(
         else {
             TypeNode_get_dict(type, &key, &val);
         }
-#if PY315_PLUS
-        if (type->types & MS_TYPE_FROZENDICT) {
-            return mpack_decode_frozendict(self, size, key, val, path);
-        }
-#endif
-        return mpack_decode_dict(self, size, key, val, path);
+        return finish_dict(mpack_decode_dict(self, size, key, val, path), type);
     }
     else if (type->types & MS_TYPE_STRUCT_UNION) {
         return mpack_decode_struct_union(self, size, type, path, is_key);
@@ -19152,16 +19172,6 @@ error:
     return NULL;
 }
 
-#if PY315_PLUS
-static PyObject *
-json_decode_frozendict(
-    JSONDecoderState *self, TypeNode *type, TypeNode *key_type, TypeNode *val_type, PathNode *path
-) {
-    PyObject *dict = json_decode_dict(self, type, key_type, val_type, path);
-    return _PyFrozenDict_NewSteal(dict);
-}
-#endif
-
 static PyObject *
 json_decode_typeddict(
     JSONDecoderState *self, TypeNode *type, PathNode *path
@@ -19563,12 +19573,7 @@ json_decode_object(
     else if (type->types & MS_ANY_DICT) {
         TypeNode *key, *val;
         TypeNode_get_dict(type, &key, &val);
-#if PY315_PLUS
-        if (type->types & MS_TYPE_FROZENDICT) {
-            return json_decode_frozendict(self, type, key, val, path);
-        }
-#endif
-        return json_decode_dict(self, type, key, val, path);
+        return finish_dict(json_decode_dict(self, type, key, val, path), type);
     }
     else if (type->types & MS_TYPE_TYPEDDICT) {
         return json_decode_typeddict(self, type, path);
@@ -20446,6 +20451,7 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
 #define MS_BUILTIN_DECIMAL    (1ull << 7)
 #define MS_BUILTIN_TIMEDELTA  (1ull << 8)
 #define MS_BUILTIN_FROZENDICT (1ull << 9)
+#define MS_BUILTIN_MAPPINGPROXY (1ull << 10)
 
 typedef struct {
     MsgspecState *mod;
@@ -20980,6 +20986,14 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     else if (PyDict_Check(obj)) {
         return to_builtins_dict(self, obj);
     }
+    else if (type == &PyDictProxy_Type) {
+        if (builtin_types & MS_BUILTIN_MAPPINGPROXY) goto builtin;
+        PyObject *dict = PyObject_CallOneArg((PyObject *)&PyDict_Type, obj);
+        if (dict == NULL) return NULL;
+        PyObject *out = to_builtins_dict(self, dict);
+        Py_DECREF(dict);
+        return out;
+    }
 #if PY315_PLUS
     else if (PyFrozenDict_Check(obj)) {
         return to_builtins_frozendict(self, obj);
@@ -21072,6 +21086,9 @@ ms_process_builtin_types(
         else if (type == (PyObject *)(&PyMemoryView_Type)) {
             *mask |= MS_BUILTIN_MEMORYVIEW;
         }
+        else if (type == (PyObject *)&PyDictProxy_Type && custom_types != NULL) {
+            *mask |= MS_BUILTIN_MAPPINGPROXY;
+        }
 #if PY315_PLUS
         else if (type == (PyObject *)(&PyFrozenDict_Type)) {
             *mask |= MS_BUILTIN_FROZENDICT;
@@ -21155,7 +21172,8 @@ PyDoc_STRVAR(msgspec_to_builtins__doc__,
 "builtin_types: Iterable[type], optional\n"
 "    An iterable of types to treat as additional builtin types. These types will\n"
 "    be passed through ``to_builtins`` unchanged. Currently supports `bytes`,\n"
-"    `bytearray`, `memoryview`, `frozendict`, `datetime.datetime`, `datetime.time`,\n"
+"    `bytearray`, `memoryview`, `frozendict`, `types.MappingProxyType`,\n"
+"    `datetime.datetime`, `datetime.time`,\n"
 "    `datetime.date`, `datetime.timedelta`, `uuid.UUID`, `decimal.Decimal`,\n"
 "    and custom types.\n"
 "str_keys: bool, optional\n"
@@ -22195,16 +22213,6 @@ error:
     return NULL;
 }
 
-#if PY315_PLUS
-static PyObject *
-convert_dict_to_frozendict(
-    ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
-) {
-    PyObject *dict = convert_dict_to_dict(self, obj, type, path);
-    return _PyFrozenDict_NewSteal(dict);
-}
-#endif
-
 static PyObject *
 convert_mapping_to_dict(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
@@ -22410,14 +22418,9 @@ convert_dict(
 ) {
     PyObject *res = NULL;
     Py_BEGIN_CRITICAL_SECTION(obj);
-    if (type->types & MS_TYPE_DICT) {
-        res = convert_dict_to_dict(self, obj, type, path);
+    if (type->types & MS_ANY_DICT) {
+        res = finish_dict(convert_dict_to_dict(self, obj, type, path), type);
     }
-#if PY315_PLUS
-    else if (type->types & MS_TYPE_FROZENDICT) {
-        res = convert_dict_to_frozendict(self, obj, type, path);
-    }
-#endif
     else if (type->types & MS_TYPE_STRUCT) {
         StructInfo *info = TypeNode_get_struct_info(type);
         res = convert_dict_to_struct(self, obj, info, path, false);
@@ -22818,15 +22821,7 @@ convert_other(
             return ms_validation_error(Py_TYPE(obj)->tp_name, type, path);
         }
 
-        if (type->types & MS_TYPE_DICT) {
-            return convert_mapping_to_dict(self, obj, type, path);
-        }
-#if PY315_PLUS
-        if (type->types & MS_TYPE_FROZENDICT) {
-            PyObject *dict = convert_mapping_to_dict(self, obj, type, path);
-            return _PyFrozenDict_NewSteal(dict);
-        }
-#endif
+        return finish_dict(convert_mapping_to_dict(self, obj, type, path), type);
     }
 
     if (is_mapping || self->from_attributes) {

@@ -6171,6 +6171,78 @@ class TestLax:
         assert_eq(proto.decode(msg, type=typ, strict=False), sol)
 
 
+class TestMappingProxy:
+    @pytest.mark.parametrize("order", [None, "deterministic", "sorted"])
+    def test_encode(self, proto, order):
+        values = {"b": 2, "a": 1}
+        proxy = types.MappingProxyType(collections.ChainMap(values))
+        enc = proto.Encoder(order=order)
+        assert enc.encode({"config": proxy}) == enc.encode({"config": values})
+        values["c"] = 3
+        assert enc.encode(proxy) == enc.encode(values)
+
+    def test_encode_mapping_values(self, proto):
+        class IntValues(dict):
+            def __getitem__(self, key):
+                return int(super().__getitem__(key))
+
+            def copy(self):
+                raise TypeError("copy is unsupported")
+
+        proxy = types.MappingProxyType(IntValues(x="42"))
+        assert proxy["x"] == 42
+        assert proto.encode(proxy) == proto.encode({"x": 42})
+        assert msgspec.to_builtins(proxy) == {"x": 42}
+
+    @pytest.mark.parametrize("annotations", [False, True])
+    def test_decode(self, proto, annotations):
+        typ = (
+            types.MappingProxyType[str, int] if annotations else types.MappingProxyType
+        )
+        dec = proto.Decoder(list[typ])
+        (out,) = dec.decode(proto.encode([{"x": 1}]))
+        assert type(out) is types.MappingProxyType
+        assert out == {"x": 1}
+        with pytest.raises(TypeError):
+            out["x"] = 2
+        if annotations:
+            with pytest.raises(ValidationError, match="Expected `int`, got `str`"):
+                dec.decode(proto.encode([{"x": "y"}]))
+
+    def test_decode_constraints(self, proto):
+        typ = Annotated[types.MappingProxyType[str, int], Meta(min_length=1)]
+        with pytest.raises(ValidationError, match="length >= 1"):
+            proto.decode(proto.encode({}), type=typ)
+        with pytest.raises(TypeError, match="dict"):
+            proto.Decoder(typ | dict)
+
+    def test_convert(self):
+        typ = types.MappingProxyType[int, float]
+        for mapping in ({"1": 2}, types.MappingProxyType({"1": 2})):
+            out = msgspec.convert(mapping, typ, str_keys=True)
+            assert type(out) is types.MappingProxyType
+            assert out == {1: 2.0}
+            assert type(out[1]) is float
+
+    def test_to_builtins(self):
+        proxy = types.MappingProxyType({1: datetime.date(2024, 1, 2)})
+        assert msgspec.to_builtins(proxy, str_keys=True) == {"1": "2024-01-02"}
+        assert (
+            msgspec.to_builtins(proxy, builtin_types=(types.MappingProxyType,)) is proxy
+        )
+
+    def test_schema(self):
+        typ = Annotated[types.MappingProxyType[str, int], Meta(min_length=1)]
+        assert msgspec.inspect.type_info(typ) == msgspec.inspect.MappingProxyType(
+            msgspec.inspect.StrType(), msgspec.inspect.IntType(), min_length=1
+        )
+        assert msgspec.json.schema(typ) == {
+            "type": "object",
+            "additionalProperties": {"type": "integer"},
+            "minProperties": 1,
+        }
+
+
 @py315_or_later_only
 class TestFrozendict:
     def test_decode_frozendict_not_object(self, proto):
