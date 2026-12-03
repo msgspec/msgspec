@@ -614,6 +614,33 @@ def test_struct_default_factory_default(factory, default):
     json.dumps(schema)
 
 
+@pytest.mark.parametrize("kind", ["struct", "dataclass"])
+def test_set_default_is_sorted(kind):
+    """Set defaults don't depend on the hash seed of the current process"""
+    names = ["e", "c", "a", "f", "b", "d"]
+    default = frozenset(names)
+    if kind == "struct":
+
+        class Example(msgspec.Struct):
+            x: frozenset[str] = default
+            y: frozenset = frozenset({"a", 1})
+            z: frozenset[int] = frozenset({2, 9})
+
+    else:
+
+        @dataclass
+        class Example:
+            x: frozenset[str] = default
+            y: frozenset = frozenset({"a", 1})
+            z: frozenset[int] = frozenset({2, 9})
+
+    props = msgspec.json.schema(Example)["$defs"]["Example"]["properties"]
+    assert props["x"]["default"] == sorted(names)
+    assert props["z"]["default"] == [2, 9]
+    # Items that can't be ordered are kept in iteration order
+    assert sorted(props["y"]["default"], key=str) == [1, "a"]
+
+
 @pytest.mark.parametrize("forbid_unknown_fields", [False, True])
 def test_struct_array_like(forbid_unknown_fields):
     class Example(

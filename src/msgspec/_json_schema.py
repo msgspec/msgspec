@@ -266,6 +266,15 @@ def _is_string_key_type(t: mi.Type) -> bool:
     return False
 
 
+def _default_to_builtins(default: Any) -> Any:
+    # Sort set items so the schema is the same on every run, whatever the
+    # hash seed. Items that can't be ordered keep their iteration order.
+    try:
+        return to_builtins(default, str_keys=True, order="deterministic")
+    except TypeError:
+        return to_builtins(default, str_keys=True)
+
+
 class _SchemaGenerator:
     def __init__(
         self,
@@ -456,7 +465,7 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(field.default, str_keys=True)
+                    field_schema["default"] = _default_to_builtins(field.default)
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
@@ -494,7 +503,7 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(field.default, str_keys=True)
+                    field_schema["default"] = _default_to_builtins(field.default)
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
