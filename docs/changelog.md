@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Fix structs being left untracked by the garbage collector when `__post_init__`
+  stores a container in them, which kept reference cycles through the struct
+  from ever being freed. This affected `msgspec.structs.force_setattr`, and
+  plain attribute assignment in `__post_init__` when decoding or converting
+  `array_like` structs, converting with `from_attributes=True`, and
+  `msgspec.structs.replace` ({pr}`1392`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
