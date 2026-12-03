@@ -834,6 +834,22 @@ class TestOrder:
         with pytest.raises(TypeError):
             to_builtins({"x", 1}, order="deterministic")
 
+    @pytest.mark.parametrize("typ", [set, frozenset])
+    @pytest.mark.parametrize("order", ["deterministic", "sorted"])
+    def test_order_set_enum(self, typ, order):
+        msg = typ([FruitStr.BANANA, FruitStr.APPLE])
+        assert to_builtins(msg, order=order) == ["apple", "banana"]
+
+        msg = typ([FruitInt.BANANA, FruitInt.APPLE])
+        assert to_builtins(msg, order=order) == [-1, 2]
+
+        class Level(enum.Enum):
+            HIGH = 3
+            LOW = 1
+            MID = 2
+
+        assert to_builtins(typ(Level), order=order) == [1, 2, 3]
+
     @pytest.mark.parametrize("n", [0, 1, 2])
     @pytest.mark.parametrize(
         "kind",
