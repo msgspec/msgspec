@@ -317,8 +317,19 @@ class TestEncoderMisc:
     @pytest.mark.parametrize("x", [-(2**63) - 1, 2**64])
     def test_encode_integer_limits(self, x):
         enc = msgspec.msgpack.Encoder()
-        with pytest.raises(OverflowError):
-            enc.encode(x)
+        for obj in (x, [x]):
+            with pytest.raises(OverflowError):
+                enc.encode(obj)
+        assert enc.encode([0]) == b"\x91\x00"
+
+    def test_encode_integer_list(self):
+        msgpack = pytest.importorskip("msgpack")
+        expected = msgpack.packb(INTS)
+        enc = msgspec.msgpack.Encoder()
+        assert enc.encode(INTS) == expected
+        buf = bytearray()
+        enc.encode_into(INTS, buf)
+        assert buf == expected
 
     def rec_obj1(self):
         o = []
@@ -1011,6 +1022,9 @@ class TestTypedDecoder:
         msg1 = msgspec.msgpack.encode({mystr("test"): 1})
         msg2 = msgspec.msgpack.encode({"test": 1})
         assert msg1 == msg2
+
+    def test_dict_bool_key(self):
+        assert msgspec.msgpack.encode({True: 1}) == b"\x81\xc3\x01"
 
     def test_dict_typed(self):
         enc = msgspec.msgpack.Encoder()
