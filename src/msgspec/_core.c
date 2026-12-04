@@ -5225,7 +5225,10 @@ is_namedtuple_class(TypeNodeCollectState *state, PyObject *t) {
         PyErr_Clear();
         return false;
     }
-    if (!PyTuple_CheckExact(fields)) return false;
+    if (!PyTuple_CheckExact(fields)) {
+        Py_DECREF(fields);
+        return false;
+    }
     Py_DECREF(fields);
 
     PyObject *defaults = PyObject_GetAttr(t, state->mod->str__field_defaults);
@@ -5965,6 +5968,7 @@ static PyObject*
 rename_mapping(PyObject *rename, PyObject *field) {
     PyObject *temp = PyObject_GetItem(rename, field);
     if (temp == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_KeyError)) return NULL;
         PyErr_Clear();
         Py_INCREF(field);
         return field;
