@@ -322,6 +322,16 @@ class TestEncoderMisc:
         out2 = enc.encode([1, 2, 3])
         assert out1 == out2
 
+    def test_encode_into_preserves_integer_prefix_on_error(self):
+        enc = msgspec.json.Encoder()
+        prefix = b"prefix:"
+        buf = bytearray(prefix + bytes(128))
+
+        with pytest.raises(TypeError):
+            enc.encode_into([1, 2, 3, object()], buf, len(prefix))
+
+        assert buf == prefix + b"[1,2,3,"
+
     @pytest.mark.parametrize("msg", [object(), [1, 2, object()]])
     def test_encode_into_offset_error_hides_stale_bytes(self, msg):
         enc = msgspec.json.Encoder()

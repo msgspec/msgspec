@@ -14436,6 +14436,7 @@ PyDoc_STRVAR(JSONEncoder__doc__,
 );
 
 static int json_encode_inline(EncoderState*, PyObject*);
+static int json_encode_inline_typed(EncoderState*, PyObject*, PyTypeObject*);
 static int json_encode(EncoderState*, PyObject*);
 
 static MS_NOINLINE int
@@ -14453,21 +14454,41 @@ json_encode_long_fallback(EncoderState *self, PyObject *obj) {
     return out;
 }
 
-static MS_NOINLINE int
-json_encode_long(EncoderState *self, PyObject *obj) {
+static MS_INLINE char *
+json_write_decimal(uint64_t value, bool negative, char *out) {
+    if (negative) *out++ = '-';
+    return write_u64(value, out);
+}
+
+static MS_INLINE int
+json_encode_long_impl(EncoderState *self, PyObject *obj, bool hold, bool comma) {
     uint64_t x;
     bool neg, overflow;
     overflow = fast_long_extract_parts(obj, &neg, &x);
     if (MS_UNLIKELY(overflow)) {
-        return json_encode_long_fallback(self, obj);
+        if (hold) Py_INCREF(obj);
+        int status = json_encode_long_fallback(self, obj);
+        if (hold) Py_DECREF(obj);
+        if (status < 0 || !comma) return status;
+        return ms_write(self, ",", 1);
     }
-    if (ms_ensure_space(self, 20) < 0) return -1;
-    char *p = self->output_buffer_raw + self->output_len;
-    if (neg) {
-        *p++ = '-';
-    }
-    self->output_len = write_u64(x, p) - self->output_buffer_raw;
-    return 0;
+    /* With less space, keep the original two step buffer growth. */
+    bool fused_comma = comma && self->max_output_len - self->output_len >= 21;
+    if (!fused_comma && ms_ensure_space(self, 20) < 0) return -1;
+    char *p = json_write_decimal(x, neg, self->output_buffer_raw + self->output_len);
+    if (fused_comma) *p++ = ',';
+    self->output_len = p - self->output_buffer_raw;
+    return comma && !fused_comma ? ms_write(self, ",", 1) : 0;
+}
+
+static MS_NOINLINE int
+json_encode_long(EncoderState *self, PyObject *obj) {
+    return json_encode_long_impl(self, obj, false, false);
+}
+
+static MS_NOINLINE int
+json_encode_list_long_comma(EncoderState *self, PyObject *obj) {
+    return json_encode_long_impl(self, obj, true, true);
 }
 
 static int
@@ -14860,6 +14881,28 @@ cleanup:
     return status;
 }
 
+/* Called with the list locked and room for at least one integer and comma.
+ * This loop does not resize the buffer or suspend the critical section. */
+static MS_INLINE Py_ssize_t
+json_encode_list_long_run(
+    EncoderState *self, PyObject *list, Py_ssize_t start, Py_ssize_t stop
+) {
+    char *base = self->output_buffer_raw;
+    char *out = base + self->output_len;
+    char *last = base + (self->max_output_len - 21);
+    for (; start < stop && out <= last; start++) {
+        PyObject *item = PyList_GET_ITEM(list, start);
+        bool negative;
+        uint64_t value;
+        if (!PyLong_CheckExact(item) ||
+            fast_long_extract_parts(item, &negative, &value)) break;
+        out = json_write_decimal(value, negative, out);
+        *out++ = ',';
+    }
+    self->output_len = out - base;
+    return start;
+}
+
 static MS_NOINLINE int
 json_encode_list(EncoderState *self, PyObject *obj)
 {
@@ -14878,14 +14921,31 @@ json_encode_list(EncoderState *self, PyObject *obj)
 
     if (ms_write(self, "[", 1) < 0) goto cleanup;
     if (Py_EnterRecursiveCall(" while serializing an object")) goto cleanup;
-    for (Py_ssize_t i = 0; i < len; i++) {
-        /* See mpack_encode_list */
-        if (MS_UNLIKELY(i >= PyList_GET_SIZE(obj))) {
+    for (Py_ssize_t i = 0; i < len;) {
+        Py_ssize_t live_size = PyList_GET_SIZE(obj);
+        if (MS_UNLIKELY(i >= live_size)) {
             ms_err_changed_during_encoding(MS_LIST_CHANGED_SIZE);
             goto fullclean;
         }
-        if (json_encode_inline(self, PyList_GET_ITEM(obj, i)) < 0) goto fullclean;
-        if (ms_write(self, ",", 1) < 0) goto fullclean;
+        PyObject *item = PyList_GET_ITEM(obj, i);
+        PyTypeObject *type = Py_TYPE(item);
+        if (type == &PyLong_Type) {
+            if (self->max_output_len - self->output_len >= 21) {
+                Py_ssize_t next = json_encode_list_long_run(
+                    self, obj, i, Py_MIN(len, live_size)
+                );
+                if (next != i) {
+                    i = next;
+                    continue;
+                }
+            }
+            if (json_encode_list_long_comma(self, item) < 0) goto fullclean;
+        }
+        else {
+            if (json_encode_inline_typed(self, item, type) < 0) goto fullclean;
+            if (ms_write(self, ",", 1) < 0) goto fullclean;
+        }
+        i++;
     }
     /* Overwrite trailing comma with ] */
     *(self->output_buffer_raw + self->output_len - 1) = ']';
@@ -15612,10 +15672,8 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
 }
 
 static MS_INLINE int
-json_encode_inline(EncoderState *self, PyObject *obj)
+json_encode_inline_typed(EncoderState *self, PyObject *obj, PyTypeObject *type)
 {
-    PyTypeObject *type = Py_TYPE(obj);
-
     if (type == &PyUnicode_Type) {
         return json_encode_str(self, obj);
     }
@@ -15639,6 +15697,12 @@ json_encode_inline(EncoderState *self, PyObject *obj)
     else {
         return json_encode_uncommon(self, type, obj);
     }
+}
+
+static MS_INLINE int
+json_encode_inline(EncoderState *self, PyObject *obj)
+{
+    return json_encode_inline_typed(self, obj, Py_TYPE(obj));
 }
 
 static int
@@ -20992,7 +21056,13 @@ to_builtins_list(ToBuiltinsState *self, PyObject *obj) {
             Py_CLEAR(out);
             goto cleanup;
         }
-        PyObject *new = to_builtins(self, PyList_GET_ITEM(obj, i), false);
+        PyObject *item = PyList_GET_ITEM(obj, i);
+        PyTypeObject *type = Py_TYPE(item);
+        if (type == &PyLong_Type || type == &PyUnicode_Type) {
+            PyList_SET_ITEM(out, i, Py_NewRef(item));
+            continue;
+        }
+        PyObject *new = to_builtins(self, item, false);
         if (new == NULL) {
             Py_CLEAR(out);
             goto cleanup;
