@@ -25,7 +25,15 @@ from typing import (
 import pytest
 
 import msgspec
-from msgspec import Meta, Struct, ValidationError, convert, to_builtins
+from msgspec import (
+    UNSET,
+    Meta,
+    Struct,
+    UnsetType,
+    ValidationError,
+    convert,
+    to_builtins,
+)
 
 from .utils import (
     emscripten_stack_limited,
@@ -2902,6 +2910,78 @@ class TestObjectFieldAccess:
         target = First | Second if union else First
         with pytest.raises(RuntimeError, match="could not read tag"):
             convert(Source(), target, from_attributes=True)
+
+
+class TestUnset:
+    def test_convert_dict_to_struct(self):
+        class Ex(Struct):
+            x: int
+            y: str | UnsetType = UNSET
+
+        assert convert({"x": 1}, Ex) == Ex(1, UNSET)
+        assert convert({"x": 1, "y": "a"}, Ex) == Ex(1, "a")
+        assert convert({"x": 1, "y": UNSET}, Ex) == Ex(1, UNSET)
+
+    def test_convert_object_to_struct(self):
+        class Ex(Struct):
+            x: int
+            y: str | UnsetType = UNSET
+
+        class Src(Struct):
+            x: int
+            y: str | UnsetType = UNSET
+
+        assert convert(Src(1, UNSET), Ex, from_attributes=True) == Ex(1, UNSET)
+        assert convert(Src(1, "a"), Ex, from_attributes=True) == Ex(1, "a")
+
+    def test_convert_dataclass(self):
+        @dataclass
+        class Ex:
+            x: int
+            y: str | UnsetType = UNSET
+
+        assert convert({"x": 1, "y": UNSET}, Ex) == Ex(1, UNSET)
+
+    def test_convert_attrs(self):
+        attrs = pytest.importorskip("attrs")
+
+        @attrs.define
+        class Ex:
+            x: int
+            y: str | UnsetType = UNSET
+
+        assert convert({"x": 1, "y": UNSET}, Ex) == Ex(1, UNSET)
+
+    def test_convert_optional_union(self):
+        class Ex(Struct):
+            x: int | None | UnsetType = UNSET
+
+        assert convert({"x": 1}, Ex) == Ex(1)
+        assert convert({"x": None}, Ex) == Ex(None)
+        assert convert({"x": UNSET}, Ex) == Ex(UNSET)
+
+    def test_convert_top_level_union(self):
+        assert convert(UNSET, int | UnsetType) is UNSET
+        assert convert(UNSET, int | None | UnsetType) is UNSET
+
+    def test_convert_not_allowed(self):
+        class Ex(Struct):
+            x: int
+
+        with pytest.raises(
+            ValidationError, match="Expected `int`, got `msgspec.UnsetType`"
+        ):
+            convert({"x": UNSET}, Ex)
+
+        with pytest.raises(
+            ValidationError, match="Expected `int`, got `msgspec.UnsetType`"
+        ):
+            convert(UNSET, int)
+
+        with pytest.raises(
+            ValidationError, match="Expected `int | null`, got `msgspec.UnsetType`"
+        ):
+            convert(UNSET, int | None)
 
 
 class TestLax:

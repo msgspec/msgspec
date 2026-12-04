@@ -2925,6 +2925,12 @@ AssocList_Sort(AssocList* list) {
 #define MS_CONSTR_TZ_NAIVE          (1ull << 60)
 /* Extra flag bit, used by TypedDict/dataclass implementations */
 #define MS_EXTRA_FLAG               (1ull << 63)
+/* Flag bit set on a type node when the annotation included `UnsetType` in a
+ * union (`int | UnsetType`). `UnsetType` itself is dropped from the type node
+ * (see `typenode_collect_type`), since for encoding and decoding `UNSET` is
+ * signaled by the absence of a field. `convert` has no such signal though, so
+ * it accepts `UNSET` for any type carrying this flag. */
+#define MS_FLAG_UNSET_TOLERANT      (1ull << 41)
 
 /* A TypeNode encodes information about all types at the same hierarchy in the
  * type tree. They can encode both single types (`int`) and unions of types
@@ -3528,7 +3534,7 @@ typenode_simple_repr(TypeNode *self) {
     if (self->types & (MS_TYPE_ANY | MS_TYPE_CUSTOM | MS_TYPE_CUSTOM_GENERIC)) {
         return PyUnicode_FromString("any");
     }
-    if ((self->types & ~MS_EXTRA_FLAG) == 0) {
+    if ((self->types & ~(MS_EXTRA_FLAG | MS_FLAG_UNSET_TOLERANT)) == 0) {
         /* Ignore TypedDict/dataclass field metadata when identifying Raw. */
         return PyUnicode_FromString("raw");
     }
@@ -4317,7 +4323,10 @@ typenode_collect_check_invariants(TypeNodeCollectState *state) {
     /* If a custom type is used, this node may only contain that type and `None */
     if (
         state->custom_obj != NULL &&
-        state->types & ~(MS_TYPE_CUSTOM | MS_TYPE_CUSTOM_GENERIC | MS_TYPE_NONE)
+        state->types & ~(
+            MS_TYPE_CUSTOM | MS_TYPE_CUSTOM_GENERIC | MS_TYPE_NONE |
+            MS_FLAG_UNSET_TOLERANT
+        )
     ) {
         PyErr_Format(
             PyExc_TypeError,
@@ -5404,8 +5413,12 @@ typenode_collect_type(TypeNodeCollectState *state, PyObject *obj) {
         }
         for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(args); i++) {
             PyObject *arg = PyTuple_GET_ITEM(args, i);
-            /* Ignore UnsetType in unions */
-            if (arg == (PyObject *)(&Unset_Type)) continue;
+            /* Ignore UnsetType in unions, but record that `UNSET` is an
+             * acceptable value for this type (see `MS_FLAG_UNSET_TOLERANT`) */
+            if (arg == (PyObject *)(&Unset_Type)) {
+                state->types |= MS_FLAG_UNSET_TOLERANT;
+                continue;
+            }
             out = typenode_collect_type(state, arg);
             if (out < 0) break;
         }
@@ -22867,6 +22880,13 @@ static PyObject *
 convert(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
 ) {
+    /* `UNSET` is only valid if the annotation explicitly allowed it
+     * (`int | UnsetType`), which is recorded on the type node */
+    if (MS_UNLIKELY(obj == UNSET) && (type->types & MS_FLAG_UNSET_TOLERANT)) {
+        Py_INCREF(obj);
+        return obj;
+    }
+
     if (MS_UNLIKELY(type->types & (MS_TYPE_CUSTOM | MS_TYPE_CUSTOM_GENERIC | MS_TYPE_ANY))) {
         Py_INCREF(obj);
         if (MS_UNLIKELY(type->types & (MS_TYPE_CUSTOM | MS_TYPE_CUSTOM_GENERIC))) {
