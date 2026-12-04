@@ -18,6 +18,17 @@ except Exception:
     except Exception:
         Required = NotRequired = None
 
+# `ReadOnly` (PEP 705) only marks a TypedDict key as read-only for type
+# checkers, it doesn't change how the value is decoded or encoded.
+try:
+    import typing_extensions as _typing_extensions
+except Exception:
+    _typing_extensions = None
+
+_READONLY = tuple(
+    {getattr(m, "ReadOnly", None) for m in (typing, _typing_extensions)} - {None}
+)
+
 
 def get_type_hints(obj):
     return _get_type_hints(obj, include_extras=True)
@@ -336,26 +347,42 @@ def get_typeddict_info(obj):
     # `__future__.annotations` is enabled, meaning the `__required_keys__`
     # isn't correct. This code block works around this issue by amending the
     # set of required keys as needed, while also stripping off any
-    # `Required`/`NotRequired` wrappers.
+    # `Required`/`NotRequired`/`ReadOnly` wrappers. These qualifiers may be
+    # nested in each other (`ReadOnly[NotRequired[int]]`).
     hints = {}
-    for k, v in raw_hints.items():
-        annotation = v
-        if isinstance(v, _AnnotatedAlias):
-            v = v.__origin__
-        origin = getattr(v, "__origin__", False)
-        if origin is Required:
-            required.add(k)
+    for k, annotation in raw_hints.items():
+        v = annotation
+        metadata = ()
+        stripped = False
+        while True:
+            if isinstance(v, _AnnotatedAlias):
+                # PEP 655 allows Annotated outside a qualifier. Preserve its
+                # metadata, including any Annotated nested inside the qualifier.
+                inner = v.__origin__
+                inner_origin = getattr(inner, "__origin__", False)
+                if not (
+                    inner_origin in _READONLY
+                    or inner_origin is Required
+                    or inner_origin is NotRequired
+                ):
+                    break
+                metadata = (*v.__metadata__, *metadata)
+                v = inner
+                continue
+            origin = getattr(v, "__origin__", False)
+            if origin is Required:
+                required.add(k)
+            elif origin is NotRequired:
+                required.discard(k)
+            elif origin not in _READONLY:
+                break
             v = v.__args__[0]
-        elif origin is NotRequired:
-            required.discard(k)
-            v = v.__args__[0]
-        else:
+            stripped = True
+        if not stripped:
             hints[k] = annotation
             continue
-        # PEP 655 allows Annotated outside Required/NotRequired. Preserve its
-        # metadata, including any Annotated nested inside the qualifier.
-        if isinstance(annotation, _AnnotatedAlias):
-            v = typing.Annotated[(v, *annotation.__metadata__)]
+        if metadata:
+            v = typing.Annotated[(v, *metadata)]
         hints[k] = v
 
     # This can happen if there is a bug in the TypedDict implementation;
