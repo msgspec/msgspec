@@ -3130,6 +3130,15 @@ class TestTypedDict:
             dec.decode(proto.encode({"a": 1, "b": 2}))
         assert "Expected `str`, got `int` - at `$.b`" == str(rec.value)
 
+    @pytest.mark.parametrize("total", [False, True])
+    def test_raw_field(self, proto, total):
+        class Ex(TypedDict, total=total):
+            x: msgspec.Raw
+
+        res = proto.decode(proto.encode({"x": [1, 2]}), type=Ex)
+        assert type(res["x"]) is msgspec.Raw
+        assert bytes(res["x"]) == proto.encode([1, 2])
+
     def test_duplicate_keys(self, proto):
         """Validating if all required keys are present is done with a count. We
         need to ensure that duplicate required keys don't increment the count,
@@ -4166,6 +4175,22 @@ class TestDataclass:
 
         with pytest.raises(ValueError, match="Oh no!"):
             proto.decode(proto.encode({}), type=Example)
+
+    @pytest.mark.parametrize("default_factory", [False, True])
+    def test_decode_dataclass_raw_field(self, proto, default_factory):
+        @dataclass
+        class Ex:
+            x: msgspec.Raw = (
+                field(default_factory=msgspec.Raw) if default_factory else field()
+            )
+
+        res = proto.decode(proto.encode({"x": [1, 2]}), type=Ex)
+        assert type(res.x) is msgspec.Raw
+        assert bytes(res.x) == proto.encode([1, 2])
+
+        if default_factory:
+            res = proto.decode(proto.encode({}), type=Ex)
+            assert res.x == msgspec.Raw()
 
     def test_decode_dataclass_frozen(self, proto):
         @dataclass(frozen=True)
