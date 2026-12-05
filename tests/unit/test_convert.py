@@ -125,6 +125,10 @@ class SubFrozenSet(frozenset):
     pass
 
 
+class SubFloat(float):
+    pass
+
+
 class SubDict(dict):
     pass
 
@@ -1004,6 +1008,28 @@ class TestSequences:
             ValidationError, match=r"Expected `int`, got `str` - at `\$\[0\]`"
         ):
             assert convert(in_type(["bad"]), out_annot)
+
+    @pytest.mark.parametrize(
+        "item_annot, msg, err_msg",
+        [
+            (Annotated[int, Meta(ge=0)], [-1], r"Expected `int` >= 0 - at `\$\[0\]`"),
+            (
+                Annotated[float, Meta(ge=0)],
+                [-1.5],
+                r"Expected `float` >= 0.0 - at `\$\[0\]`",
+            ),
+            (
+                Annotated[str, Meta(max_length=1)],
+                ["ab"],
+                r"Expected `str` of length <= 1 - at `\$\[0\]`",
+            ),
+            (int, [True], r"Expected `int`, got `bool` - at `\$\[0\]`"),
+            (float, [SubFloat(1)], r"Expected `float`, got `SubFloat` - at `\$\[0\]`"),
+        ],
+    )
+    def test_sequence_item_validated(self, item_annot, msg, err_msg):
+        with pytest.raises(ValidationError, match=err_msg):
+            convert(msg, list[item_annot])
 
     @pytest.mark.parametrize("out_type", [list, tuple, set, frozenset])
     def test_sequence_wrong_type(self, out_type):

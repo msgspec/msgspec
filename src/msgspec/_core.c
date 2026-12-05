@@ -21691,7 +21691,10 @@ convert_raw(
     return ms_validation_error("raw", type, path);
 }
 
-/* True if `convert` returns `item` unchanged without running Python code */
+/* True if `convert` returns `item` unchanged without running Python code.
+ * Such items are returned directly to keep lists and tuples of `int`, `float`
+ * and `str` fast. No Python code runs for them, so a list item of this kind
+ * needs no reference to keep it alive either. */
 static bool
 convert_returns_item(PyObject *item, TypeNode *type) {
     PyTypeObject *item_type = Py_TYPE(item);
