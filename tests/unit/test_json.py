@@ -1328,6 +1328,71 @@ class TestLiteral:
 
 class TestFloat:
     @pytest.mark.parametrize("sign", ["", "-"])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "0e308",
+            "1e289",
+            "1e308",
+            "1.7976931348623157e308",
+            "1.7976931348623158e308",
+            "9.999999999999999999e307",
+            "9999999999999999999e289",
+            "1.797693134862315700000000000000001e308",
+        ],
+    )
+    def test_decode_large_float_shared_paths(self, sign, text):
+        text = sign + text
+        expected = float(text).hex()
+        assert msgspec.json.decode(text).hex() == expected
+        assert msgspec.json.decode(text, type=float).hex() == expected
+        key = next(
+            iter(msgspec.json.decode(f'{{"{text}": null}}', type=dict[float, None]))
+        )
+        assert key.hex() == expected
+        assert msgspec.convert(text, type=float, strict=False).hex() == expected
+        assert msgspec.json.decode(text, type=Decimal) == Decimal(text)
+        assert msgspec.json.Decoder(float_hook=str).decode(text) == text
+
+    @pytest.mark.parametrize("sign", ["", "-"])
+    @pytest.mark.parametrize("lower", [2**53 - 3, 2**53 - 2, 2**53 - 1])
+    def test_decode_large_float_rounding_boundaries(self, sign, lower):
+        # Exact halfway at the top of the finite range, including the overflow
+        # boundary. The full mantissa must decide ties and their neighbours.
+        halfway = (2 * lower + 1) << 970
+        for offset in [-1, 0, 1]:
+            text = f"{sign}{halfway + offset}e0"
+            expected = float(text)
+            if math.isinf(expected):
+                with pytest.raises(
+                    msgspec.ValidationError, match="Number out of range"
+                ):
+                    msgspec.json.decode(text)
+                with pytest.raises(
+                    msgspec.ValidationError, match="Number out of range"
+                ):
+                    msgspec.convert(text, type=float, strict=False)
+            else:
+                assert msgspec.json.decode(text).hex() == expected.hex()
+                assert (
+                    msgspec.convert(text, type=float, strict=False).hex()
+                    == expected.hex()
+                )
+
+    @pytest.mark.parametrize("sign", ["", "-"])
+    @pytest.mark.parametrize(
+        "text", ["1.7976931348623159e308", "2e308", "9999999999999999999e308", "1e309"]
+    )
+    def test_decode_large_float_overflow(self, sign, text):
+        text = sign + text
+        with pytest.raises(msgspec.ValidationError, match="Number out of range"):
+            msgspec.json.decode(text)
+        with pytest.raises(msgspec.ValidationError, match="Number out of range"):
+            msgspec.convert(text, type=float, strict=False)
+        assert msgspec.json.decode(text, type=Decimal) == Decimal(text)
+        assert msgspec.json.Decoder(float_hook=str).decode(text) == text
+
+    @pytest.mark.parametrize("sign", ["", "-"])
     @pytest.mark.parametrize("exponent", range(-343, -306))
     @pytest.mark.parametrize(
         "mantissa",
