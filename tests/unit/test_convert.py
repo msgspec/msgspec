@@ -5,11 +5,12 @@ import gc
 import math
 import sys
 import uuid
+import weakref
 from base64 import b64encode
 from collections import UserDict
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from threading import Event
 from typing import (
     Annotated,
@@ -3263,6 +3264,68 @@ class TestCustom:
             assert type(rec.value.__cause__) is err_cls
         else:
             assert str(rec.value) == "Oops!"
+
+    def test_custom_dict_keys_hook_clears_input(self):
+        class Custom:
+            pass
+
+        msg = {"x": Custom()}
+        ref = weakref.ref(msg["x"])
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert ref() is not None
+            return Custom()
+
+        res = convert(msg, dict[Custom, Any], dec_hook=dec_hook)
+        assert list(res.values()) == [ref()]
+
+    def test_custom_tuple_dict_keys_hook_clears_input(self):
+        class Custom:
+            pass
+
+        key = (Custom(), Custom())
+        value = Custom()
+        refs = [weakref.ref(x) for x in [*key, value]]
+        msg = {key: value}
+        del key, value
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert all(ref() is not None for ref in refs)
+            return Custom()
+
+        res = convert(msg, dict[tuple[Custom, Custom], Any], dec_hook=dec_hook)
+        assert list(res.values()) == [refs[-1]()]
+
+    @pytest.mark.parametrize(
+        "make_type",
+        [
+            lambda c: dict[str, list[c]],
+            lambda c: msgspec.defstruct("Ex", [("x", list[c])]),
+            lambda c: TypedDict("Ex", {"x": list[c]}),
+            lambda c: make_dataclass("Ex", [("x", list[c])]),
+        ],
+        ids=["dict", "struct", "typeddict", "dataclass"],
+    )
+    def test_custom_hook_clears_input_dict(self, make_type):
+        class Custom:
+            pass
+
+        class Item:
+            pass
+
+        msg = {"x": [Item(), Item()]}
+        items = [weakref.ref(x) for x in msg["x"]]
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert all(item() is not None for item in items)
+            return Custom()
+
+        res = convert(msg, make_type(Custom), dec_hook=dec_hook)
+        x = res["x"] if isinstance(res, dict) else res.x
+        assert [type(i) for i in x] == [Custom, Custom]
 
     def test_custom(self):
         def dec_hook(typ, x):
