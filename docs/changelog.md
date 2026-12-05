@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Accept `UNSET` in `convert` for types whose annotation includes `UnsetType`,
+  instead of raising a `ValidationError` ({issue}`758`, {pr}`1395`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
