@@ -20,6 +20,13 @@ def check_exceptions() -> None:
     assert_type(msgspec.DecodeError, type[msgspec.DecodeError])
     assert_type(msgspec.ValidationError, type[msgspec.ValidationError])
 
+    # `DecodeError` (and therefore `ValidationError`) is a subclass of
+    # `ValueError` at runtime, so instances must be assignable to a
+    # `ValueError`-typed slot.
+    decode_as_value_error: ValueError = msgspec.DecodeError("boom")
+    validation_as_value_error: ValueError = msgspec.ValidationError("boom")
+    del decode_as_value_error, validation_as_value_error
+
 
 def check_unset() -> None:
     assert_type(msgspec.UNSET, Literal[msgspec.UnsetType.UNSET])
