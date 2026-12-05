@@ -21713,7 +21713,7 @@ convert_seq_item(
     TypeNode *type, PathNode *path
 ) {
     PyObject *item;
-    if (!PyList_Check(seq)) {
+    if (PyTuple_Check(seq)) {
         /* Tuples cannot be modified, their items live as long as the tuple */
         item = PyTuple_GET_ITEM(seq, i);
         if (convert_returns_item(item, type)) return Py_NewRef(item);

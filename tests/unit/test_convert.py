@@ -3265,27 +3265,35 @@ class TestCustom:
         else:
             assert str(rec.value) == "Oops!"
 
+    class Ex(NamedTuple):
+        a: complex
+        b: complex
+
+    class Point(Struct, array_like=True):
+        a: complex
+        b: complex
+
     @pytest.mark.parametrize(
-        "target",
+        "target, expected",
         [
-            list[complex],
-            tuple[complex, ...],
-            tuple[complex, complex],
-            set[complex],
-            NamedTuple("Ex", [("a", complex), ("b", complex)]),
-            msgspec.defstruct("Ex", [("a", complex), ("b", complex)], array_like=True),
+            (list[complex], [1 + 0j, 3 + 0j]),
+            (tuple[complex, ...], (1 + 0j, 3 + 0j)),
+            (tuple[complex, complex], (1 + 0j, 3 + 0j)),
+            (set[complex], {1 + 0j, 3 + 0j}),
+            (Ex, Ex(1 + 0j, 3 + 0j)),
+            (Point, Point(1 + 0j, 3 + 0j)),
         ],
         ids=["list", "vartuple", "fixtuple", "set", "namedtuple", "array_like"],
     )
-    def test_custom_hook_shrinks_input_list(self, target):
+    def test_custom_hook_grows_input_list(self, target, expected):
         msg = [1, 2]
 
         def dec_hook(typ, x):
-            del msg[1:]
+            msg.extend([0] * 1000)
+            msg[1] = 3
             return complex(x)
 
-        with pytest.raises(RuntimeError, match="list changed size during conversion"):
-            convert(msg, target, dec_hook=dec_hook)
+        assert convert(msg, target, dec_hook=dec_hook) == expected
 
     def test_custom_hook_clears_input_list(self):
         class MyList(list):  # weakref support
