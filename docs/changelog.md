@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fix an inner `Meta` taking precedence over an outer one in `msgspec.inspect`
+  and JSON Schema when the inner one is in a union with `UnsetType`, such as
+  `Annotated[UserId | UnsetType, Meta(description="...")]`, or is the bound of
+  a `TypeVar` ({pr}`1374`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
