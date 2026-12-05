@@ -391,12 +391,13 @@ def get_dataclass_info(obj):
             typ = hints[name]
             if field.default is not MISSING:
                 defaults.append(field.default)
-                optional.append((name, typ, False))
+                # Without `init`, `__init__` may leave this to the class attribute
+                optional.append((name, typ, False, not field.init))
             elif field.default_factory is not MISSING:
                 defaults.append(field.default_factory)
-                optional.append((name, typ, True))
+                optional.append((name, typ, True, False))
             else:
-                required.append((name, typ, False))
+                required.append((name, typ, False, False))
 
         required.extend(optional)
 
@@ -437,12 +438,12 @@ def get_dataclass_info(obj):
                             "this feature!"
                         )
                     defaults.append(default.factory)
-                    optional.append((name, typ, True))
+                    optional.append((name, typ, True, False))
                 else:
                     defaults.append(default)
-                    optional.append((name, typ, False))
+                    optional.append((name, typ, False, False))
             else:
-                required.append((name, typ, False))
+                required.append((name, typ, False, False))
 
             if field.validator is not None:
                 fields_with_validators.append(field)

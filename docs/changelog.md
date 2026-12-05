@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Store the plain default values of dataclass fields missing from the input on
+  decoded instances, so that encoding such an instance keeps those fields.
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
