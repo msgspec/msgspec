@@ -6,6 +6,8 @@ import datetime
 import decimal
 import enum
 import gc
+import inspect
+import subprocess
 import sys
 import textwrap
 import types
@@ -34,6 +36,8 @@ from typing import (
 import pytest
 
 from .utils import (
+    CustomRow,
+    DescriptorRow,
     emscripten_stack_limited,
     max_call_depth,
     py315_or_later_only,
@@ -176,6 +180,18 @@ class TestDecoder:
         assert isinstance(dec, proto.Decoder)
         msg = proto.encode(2)
         assert dec.decode(msg) == 2
+
+    def test_decoder_unhashable_origin(self, proto):
+        class Origin:
+            def __hash__(self):
+                raise RuntimeError("hash failed")
+
+        class Ex:
+            __origin__ = Origin()
+            __args__ = ()
+
+        with pytest.raises(TypeError, match="not supported"):
+            proto.Decoder(Ex())
 
     def test_decoder_dec_hook_attribute(self, proto):
         def dec_hook(typ, obj):
@@ -327,6 +343,63 @@ class TestDecoder:
 
         with pytest.raises(MyError, match="custom message"):
             dec.decode(b"[]")
+
+
+class TestInvalidUTF8:
+    @pytest.mark.parametrize("raw", [b"\xff", b"\xed\xa0\x80"])
+    def test_invalid_utf8_strings(self, proto, raw):
+        marker = "x" * len(raw)
+        buf = proto.encode(marker).replace(marker.encode(), raw)
+        decoder = proto.Decoder()
+        for decode in [proto.decode, decoder.decode]:
+            with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+                decode(buf)
+        assert decoder.decode(proto.encode("caf\u00e9")) == "caf\u00e9"
+
+    def test_invalid_utf8_releases_buffer(self, proto):
+        buf = bytearray(proto.encode("x").replace(b"x", b"\xff"))
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            proto.decode(buf)
+        # Resizing a bytearray fails while its buffer is still exported
+        buf.extend(b"x")
+
+    @pytest.mark.parametrize(
+        "obj, target",
+        [
+            ("MARKER", str),
+            ("MARKER", decimal.Decimal),
+            ("MARKER", Literal["apple", "banana"]),
+            ("MARKER", FruitStr),
+            ({"MARKER": 1}, dict),
+            ({"MARKER": 1}, dict[Literal["apple"], int]),
+            ({"value": ["MARKER"]}, dict[str, list[str]]),
+        ],
+    )
+    def test_invalid_utf8_typed(self, proto, obj, target):
+        buf = proto.encode(obj).replace(b"MARKER", b"\xffXXXXX")
+        decoder = proto.Decoder(target)
+        for decode in [lambda b: proto.decode(b, type=target), decoder.decode]:
+            with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+                decode(buf)
+
+    def test_invalid_utf8_unknown_field(self, proto):
+        class Ex(Struct, forbid_unknown_fields=True):
+            x: int = 0
+
+        buf = proto.encode({"MARKER": 1}).replace(b"MARKER", b"\xffXXXXX")
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            proto.decode(buf, type=Ex)
+
+    def test_invalid_utf8_union_tag(self, proto):
+        class A(Struct, tag="a"):
+            x: int
+
+        class B(Struct, tag="b"):
+            x: int
+
+        buf = proto.encode({"type": "MARKER", "x": 1}).replace(b"MARKER", b"\xffXXXXX")
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            proto.decode(buf, type=A | B)
 
 
 @pytest.mark.skipif(
@@ -807,7 +880,7 @@ class TestEnum:
     def test_random_enum_different_lengths(self, rand, nitems):
         def strgen():
             """Yields unique random strings"""
-            seen = set()
+            seen = {"mro"}  # names that `Enum` does not allow, see #1286
             while True:
                 x = rand.str(1, 32)
                 if x in seen:
@@ -1185,6 +1258,27 @@ class TestUnionTypeErrors:
             assert dec.decode(proto.encode(1.5))
 
 
+class _UnionLeakCustom:
+    pass
+
+
+class _UnionLeakPoint(msgspec.Struct):
+    x: int
+
+
+@pytest.mark.skipif(not hasattr(sys, "getrefcount"), reason="needs refcounts")
+@pytest.mark.parametrize(
+    "member, other", [(_UnionLeakCustom, type(None)), (_UnionLeakPoint, int)]
+)
+def test_resolving_a_union_does_not_leak_its_args(member, other):
+    msgspec.json.Decoder(member | other)
+    before = sys.getrefcount(member)
+    for _ in range(10):
+        msgspec.json.Decoder(member | other)
+        msgspec.convert(1 if other is int else None, member | other)
+    assert sys.getrefcount(member) == before
+
+
 class TestStructUnion:
     def test_err_union_struct_mix_array_like(self, proto):
         class Test1(Struct, tag=True, array_like=True):
@@ -1469,6 +1563,24 @@ class TestStructUnion:
         assert len(cache) == 1
         assert frozenset((Test1, Test2)) in cache
 
+    def test_failed_recursive_schema_does_not_cache_struct_union(self):
+        from msgspec._core import _struct_lookup_cache as cache
+
+        source = """
+        from msgspec import Struct
+
+        class Leaf(Struct, tag=True):
+            pass
+
+        class Node(Struct, tag=True):
+            child: "Node | Leaf"
+            bad: list | tuple
+        """
+        with temp_module(source) as mod:
+            with pytest.raises(TypeError, match="more than one array-like"):
+                msgspec.json.Decoder(mod.Node)
+            assert frozenset((mod.Node, mod.Leaf)) not in cache
+
     def test_struct_union_cache_evicted(self, proto):
         from msgspec._core import _struct_lookup_cache as cache
 
@@ -1490,7 +1602,7 @@ class TestStructUnion:
             return frozenset(typ)
 
         first = call_with_new_types()
-        assert first in cache
+        first_lookup = cache[first]
 
         # Fill up the cache
         for _ in range(MAX_CACHE_SIZE - 1):
@@ -1507,6 +1619,12 @@ class TestStructUnion:
         assert len(cache) == MAX_CACHE_SIZE
         assert first not in cache
         assert frozenset(new) in cache
+
+        # An already oversized cache must return to its limit in FIFO order.
+        cache[first] = first_lookup
+        before = list(cache)
+        latest = call_with_new_types()
+        assert list(cache) == before[2:] + [latest]
 
 
 class TestGenericStruct:
@@ -2790,6 +2908,131 @@ class TestStructDefaults:
 
 
 class TestTypedDict:
+    def test_failed_recursive_type_releases_field_types(self):
+        source = """
+        from typing import TypedDict
+
+        class Custom:
+            pass
+
+        class A(TypedDict, total=False):
+            first: Custom
+            child: "B"
+            bad: list | tuple
+
+        class B(TypedDict):
+            parent: A
+        """
+        with temp_module(source) as mod:
+            ref = weakref.ref(mod.Custom)
+            with pytest.raises(TypeError, match="more than one array-like"):
+                msgspec.convert({}, mod.A)
+        del mod
+        gc.collect()
+        assert ref() is None
+
+    @pytest.mark.parametrize("module", ["typing", "typing_extensions"])
+    @pytest.mark.parametrize("operation", ["json", "msgpack", "convert"])
+    @pytest.mark.parametrize("value", [{}, {"x": 1}, {"child": {}}])
+    def test_failed_recursive_type_does_not_decode_partial_cache(
+        self, module, operation, value
+    ):
+        if sys.platform == "emscripten":
+            pytest.skip("Subprocesses are not available on Emscripten")
+        ns = pytest.importorskip(module)
+        if not hasattr(ns, "NotRequired"):
+            pytest.skip(f"{module}.NotRequired is not available")
+
+        # Run against the real extension in a child process: on the broken
+        # implementation, nonempty objects can dereference uninitialized keys.
+        source = textwrap.dedent(
+            f"""
+            from {module} import TypedDict, NotRequired
+            import msgspec
+
+            class A(TypedDict):
+                child: NotRequired["B"]
+                bad: list | tuple
+
+            class B(TypedDict):
+                parent: A
+
+            try:
+                msgspec.convert({{}}, A)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("Unsupported union was accepted")
+
+            value = {{"parent": {value!r}}}
+            if {operation!r} == "convert":
+                def decode(value):
+                    return msgspec.convert(value, B)
+            else:
+                proto = getattr(msgspec, {operation!r})
+                def decode(value):
+                    return proto.decode(proto.encode(value), type=B)
+
+            for _ in range(2):
+                try:
+                    decode(value)
+                except TypeError:
+                    pass
+                else:
+                    raise AssertionError("Incomplete TypedDict was decoded")
+
+            assert msgspec.convert({{"x": 1}}, dict[str, int]) == {{"x": 1}}
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", source], capture_output=True, text=True, timeout=30
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_postponed_annotations(self, proto):
+        # Regression test for Python 3.12.0-3.12.3, where the fourth argument
+        # to typing._eval_type is recursive_guard rather than type_params.
+        source = """
+        from __future__ import annotations
+        from typing import TypedDict
+
+        class Ex(TypedDict):
+            x: int
+        """
+
+        with temp_module(source) as mod:
+            msg = proto.encode({"x": 1})
+            assert proto.decode(msg, type=mod.Ex) == {"x": 1}
+
+    # typing.TypedDict can't be generic before 3.11.
+    @py311_plus
+    def test_generic_subclass_keeps_type_argument(self, proto):
+        # TypedDict drops a parametrized base from the MRO and copies its
+        # annotations unchanged, so Sub(Base[int]) used to accept any value
+        # for the inherited field.
+        source = """
+        from typing import Generic, TypedDict, TypeVar
+
+        L = TypeVar("L")
+
+        class Base(TypedDict, Generic[L]):
+            b: L
+
+        class Sub(Base[int]):
+            n: str
+        """
+        with temp_module(source) as mod:
+            msg = proto.encode({"b": 1, "n": "a"})
+            assert proto.decode(msg, type=mod.Sub) == {"b": 1, "n": "a"}
+            bad = proto.encode({"b": "not an int", "n": "a"})
+            with pytest.raises(ValidationError):
+                proto.decode(bad, type=mod.Sub)
+
+            base_msg = proto.encode({"b": 1})
+            assert proto.decode(base_msg, type=mod.Base[int]) == {"b": 1}
+            with pytest.raises(ValidationError):
+                proto.decode(proto.encode({"b": "x"}), type=mod.Base[int])
+
     def test_types_generic_alias_non_generic_errors(self):
         # mostly a smoke test to weed out some bogus stuff that may get passed to us.
         # parametrising a non-generic TypedDict via a manually-built
@@ -2950,9 +3193,10 @@ class TestTypedDict:
         x2 = {"a": 1, "b": "two"}
         assert dec.decode(proto.encode(x2)) == x2
 
-        with pytest.raises(ValidationError) as rec:
-            dec.decode(proto.encode({"b": "two"}))
-        assert "Object missing required field `a`" == str(rec.value)
+        for msg in [{"b": "two"}, {"b": "two", "c": "extra"}]:
+            with pytest.raises(ValidationError) as rec:
+                dec.decode(proto.encode(msg))
+            assert "Object missing required field `a`" == str(rec.value)
 
     @pytest.mark.parametrize("use_typing_extensions", [False, True])
     def test_broken_typeddict(self, proto, use_typing_extensions):
@@ -3014,6 +3258,70 @@ class TestTypedDict:
             with pytest.raises(ValidationError) as rec:
                 dec.decode(proto.encode({"a": 2}))
             assert "Object missing required field `d`" == str(rec.value)
+
+    @pytest.mark.parametrize("module", ["typing", "typing_extensions"])
+    @pytest.mark.parametrize("future_annotations", [False, True])
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            "{qualifier}[Annotated[int, Meta(ge=0), Meta(le=10, title='Bounded')]]",
+            "Annotated[{qualifier}[int], Meta(ge=0), Meta(le=10, title='Bounded')]",
+            "Annotated[{qualifier}[Annotated[int, Meta(ge=0)]], Meta(le=10, title='Bounded')]",
+        ],
+        ids=["inner", "outer", "both"],
+    )
+    def test_annotated_required_and_notrequired(
+        self, proto, module, future_annotations, annotation
+    ):
+        ns = pytest.importorskip(module)
+        if not hasattr(ns, "Required"):
+            pytest.skip(f"{module}.Required is not available")
+
+        header = "from __future__ import annotations" if future_annotations else ""
+        source = f"""
+        {header}
+        from typing import Annotated
+        from {module} import TypedDict, Required, NotRequired
+        from msgspec import Meta
+
+        class Base(TypedDict):
+            x: {annotation.format(qualifier="NotRequired")}
+
+        class Ex(Base, total=False):
+            y: {annotation.format(qualifier="Required")}
+            z: Annotated[int, Meta(ge=0)]
+        """
+
+        with temp_module(source) as mod:
+            dec = proto.Decoder(mod.Ex)
+            for value in ({"y": 1}, {"x": 0, "y": 10, "z": 2}):
+                assert dec.decode(proto.encode(value)) == value
+                assert msgspec.convert(value, mod.Ex) == value
+
+            with pytest.raises(ValidationError, match="missing required field `y`"):
+                dec.decode(proto.encode({"x": 1}))
+
+            for field in ("x", "y"):
+                for invalid in (-1, 11):
+                    value = {"y": 1, field: invalid}
+                    with pytest.raises(ValidationError, match=rf"\$\.{field}"):
+                        dec.decode(proto.encode(value))
+                    with pytest.raises(ValidationError, match=rf"\$\.{field}"):
+                        msgspec.convert(value, mod.Ex)
+
+            schema = msgspec.json.schema(mod.Ex)["$defs"]["Ex"]
+            assert schema["required"] == ["y"]
+            field_schema = {
+                "title": "Bounded",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10,
+            }
+            assert schema["properties"] == {
+                "x": field_schema,
+                "y": field_schema,
+                "z": {"type": "integer", "minimum": 0},
+            }
 
     def test_keys_are_their_interned_values(self, proto):
         """Ensure that we're not allocating new keys here, but reusing the
@@ -3086,6 +3394,37 @@ class TestTypedDict:
 
         with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
             proto.decode(msg, type=Ex[str])
+
+    @py312_plus
+    def test_generic_with_typevar_syntax(self, proto):
+        # `from __future__ import annotations` is load-bearing: it triggers the
+        # module-bound ForwardRefs that previously failed to resolve `T`.
+        source = """
+        from __future__ import annotations
+        from typing import TypedDict
+        class Ex[T](TypedDict):
+            x: T
+            y: list[T]
+        """
+
+        with temp_module(source) as mod:
+            sol = mod.Ex(x=1, y=[1, 2])
+            msg = proto.encode(sol)
+
+            res = proto.decode(msg, type=mod.Ex)
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[int])
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[Union[int, str]])
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[float])
+            assert type(res["x"]) is float
+
+            with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
+                proto.decode(msg, type=mod.Ex[str])
 
     def test_recursive_generic_typeddict(self, proto):
         pytest.importorskip("typing_extensions")
@@ -3370,6 +3709,90 @@ class TestNamedTuple:
 
 
 class TestDataclass:
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_dataclass_partial_values_released(self, proto, order):
+        class Payload(list):
+            pass
+
+        class Leaf:
+            pass
+
+        leaf = Leaf()
+        first = Payload([leaf])
+        first_ref = weakref.ref(first)
+        leaf_ref = weakref.ref(leaf)
+        error = RuntimeError("field failure")
+        row = DescriptorRow(first, error)
+        with pytest.raises(RuntimeError) as caught:
+            proto.encode(row, order=order, enc_hook=lambda obj: None)
+        assert caught.value is error
+        # Tracebacks retain the call's frame and its arguments until cleared.
+        error.__traceback__ = None
+        del caught, error, row, first, leaf
+        gc.collect()
+        assert first_ref() is None
+        assert leaf_ref() is None
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize(
+        "error_type", [ValueError, RuntimeError, MemoryError, KeyboardInterrupt]
+    )
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_field_exception_identity(self, proto, row_type, error_type, order):
+        error = error_type("field access failed")
+        row = row_type([1, 2], error)
+        with pytest.raises(error_type) as caught:
+            proto.encode(row, order=order)
+        assert caught.value is error
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_attribute_error_key_error_and_unset_still_omitted(
+        self, proto, row_type, order
+    ):
+        for value in [AttributeError("missing"), KeyError("missing"), msgspec.UNSET]:
+            assert proto.decode(proto.encode(row_type(1, value), order=order)) == {
+                "first": 1,
+                "last": 3,
+            }
+
+    @pytest.mark.parametrize("slots", [False, True])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_deleted_fields_still_omitted(self, proto, slots, order):
+        row_type = make_dataclass(
+            "DeletedRow", [("first", int), ("value", int)], slots=slots
+        )
+        row = row_type(1, 2)
+        del row.value
+        assert proto.decode(proto.encode(row, order=order)) == {"first": 1}
+
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_encoder_reuse_after_partial_field_failure(self, proto, order):
+        encoder = proto.Encoder(order=order)
+        error = RuntimeError("field failure")
+        row = DescriptorRow(list(range(100)), error)
+        for _ in range(3):
+            with pytest.raises(RuntimeError) as caught:
+                encoder.encode(row)
+            assert caught.value is error
+            assert proto.decode(encoder.encode(DescriptorRow([1], 2))) == {
+                "first": [1],
+                "value": 2,
+                "last": 3,
+            }
+            error.__traceback__ = None
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_key_error_subclass_compatibility(self, proto, row_type, order):
+
+        class MissingKey(KeyError):
+            pass
+
+        assert proto.decode(
+            proto.encode(row_type(1, MissingKey("missing")), order=order)
+        ) == {"first": 1, "last": 3}
+
     def test_encode_dataclass_err_invalid_dataclass_fields(self, proto):
         @dataclass
         class Ex:
@@ -3387,6 +3810,24 @@ class TestDataclass:
 
         with pytest.raises(TypeError, match="Encoding objects of type type"):
             proto.encode(Ex)
+
+    def test_encode_dataclass_dict_key_eq_error(self, proto):
+        class Key:
+            def __hash__(self):
+                return hash("x")  # matches the field name
+
+            def __eq__(self, other):
+                raise RuntimeError("eq failed")
+
+        @dataclass
+        class Ex:
+            x: int
+
+        obj = Ex(1)
+        obj.__dict__ = {Key(): 2}
+
+        with pytest.raises(RuntimeError, match="eq failed"):
+            proto.encode(obj)
 
     def test_encode_dataclass_no_slots(self, proto):
         @dataclass
@@ -3521,6 +3962,18 @@ class TestDataclass:
         res = proto.encode(x)
         sol = proto.encode(msg)
         assert res == sol
+
+    def test_encode_non_dataclass_skips_instance_getattr(self, proto):
+        calls = []
+
+        class Ex:
+            def __getattr__(self, key):
+                calls.append(key)
+                raise AttributeError(key)
+
+        res = proto.encode([Ex()], enc_hook=lambda x: "hook")
+        assert res == proto.encode(["hook"])
+        assert calls == []
 
     @pytest.mark.parametrize("field", "xyz")
     def test_encode_dataclass_invalid_field_errors(self, proto, field):
@@ -3885,6 +4338,72 @@ class TestAttrs:
         ):
             dec.decode(proto.encode({"a": "bad"}))
 
+    @pytest.mark.parametrize("kind", ["field", "type", "make_class"])
+    def test_decode_attrs_without_annotations(self, proto, kind):
+        if kind == "field":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field()
+
+        elif kind == "type":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field(type=int)
+
+        else:
+            Example = attrs.make_class("Example", ["a"])
+
+        dec = proto.Decoder(Example)
+        assert dec.decode(proto.encode({"a": 1})) == Example(1)
+
+        # Missing fields error
+        with pytest.raises(ValidationError, match="missing required field `a`"):
+            dec.decode(proto.encode({}))
+
+        msg = proto.encode({"a": "bad"})
+        if kind == "type":
+            with pytest.raises(
+                ValidationError, match=r"Expected `int`, got `str` - at `\$.a`"
+            ):
+                dec.decode(msg)
+        else:
+            # No annotation means `Any`
+            assert dec.decode(msg) == Example("bad")
+
+    def test_decode_attrs_mixed_annotations(self, proto):
+        @attrs.define(auto_attribs=False)
+        class Example:
+            a: int = attrs.field()
+            b = attrs.field(default="x")
+            c = attrs.field(type=str, default="y")
+
+        dec = proto.Decoder(Example)
+        res = dec.decode(proto.encode({"a": 1, "b": [2]}))
+        assert res == Example(1, [2], "y")
+
+        with pytest.raises(
+            ValidationError, match=r"Expected `int`, got `str` - at `\$.a`"
+        ):
+            dec.decode(proto.encode({"a": "bad"}))
+        with pytest.raises(
+            ValidationError, match=r"Expected `str`, got `int` - at `\$.c`"
+        ):
+            dec.decode(proto.encode({"a": 1, "c": 2}))
+
+    def test_decode_attrs_generic_without_annotation(self, proto):
+        @attrs.define(auto_attribs=False)
+        class G(Generic[T]):
+            x = attrs.field(type=T)
+
+        dec = proto.Decoder(G[int])
+        assert dec.decode(proto.encode({"x": 1})) == G(1)
+        with pytest.raises(
+            ValidationError, match=r"Expected `int`, got `str` - at `\$.x`"
+        ):
+            dec.decode(proto.encode({"x": "s"}))
+
     @pytest.mark.parametrize("frozen", [False, True])
     @pytest.mark.parametrize("slots", [False, True])
     def test_decode_attrs_defaults(self, proto, frozen, slots):
@@ -4128,10 +4647,6 @@ class TestTime:
         "offset",
         [
             datetime.timedelta(0),
-            datetime.timedelta(days=1, microseconds=-1),
-            datetime.timedelta(days=-1, microseconds=1),
-            datetime.timedelta(days=1, seconds=-29),
-            datetime.timedelta(days=-1, seconds=29),
             datetime.timedelta(days=0, seconds=30),
             datetime.timedelta(days=0, seconds=-30),
         ],
@@ -4156,6 +4671,22 @@ class TestTime:
             (
                 datetime.timedelta(minutes=19, seconds=32, microseconds=130000),
                 "14:56:27.123456+00:20",
+            ),
+            (
+                datetime.timedelta(days=1, seconds=-29),
+                "14:56:27.123456+23:59",
+            ),
+            (
+                datetime.timedelta(days=-1, seconds=29),
+                "14:56:27.123456-23:59",
+            ),
+            (
+                datetime.timedelta(days=1, microseconds=-1),
+                "14:56:27.123456+23:59",
+            ),
+            (
+                datetime.timedelta(days=-1, microseconds=1),
+                "14:56:27.123456-23:59",
             ),
         ],
     )
@@ -4286,6 +4817,10 @@ class TestTime:
             "01:02:03.0000004+00:000",
             "01:02:03.0000004+00000",
             "01:02:03.0000004Z0",
+            # NUL byte
+            "01:02:03\x00",
+            "01:02:03\x00Z",
+            "01:02:03.004\x00+05:06",
             # Truncated
             "01:02:3",
             # Missing +/-
@@ -4478,6 +5013,10 @@ class TestTimeDelta:
         "msg",
         [
             "P1000000000D",
+            "P106751991167301D",
+            "-P106751991167301D",
+            "P140737488355328D",
+            "-P140737488355328D",
             "PT140737488355329S",
             "P999999999DT86399.9999995S",
             "-P999999999DT0.0000005S",
@@ -5089,6 +5628,28 @@ class TestSet:
 
         assert all(ref() is None for ref in refs)
 
+    @pytest.mark.parametrize("type", [set, frozenset])
+    def test_decode_unhashable_item(self, proto, type):
+        """Unhashable items can't be added to a set. This should raise a
+        `ValidationError` (a `DecodeError`), not a bare `TypeError`."""
+        msg = proto.encode([{"a": 1}])
+        with pytest.raises(
+            msgspec.ValidationError,
+            match=r"Expected a hashable value, got `dict` - at `\$\[0\]`",
+        ):
+            proto.decode(msg, type=type)
+
+    def test_decode_unhashable_item_nested_path(self, proto):
+        class Ex(msgspec.Struct):
+            values: set
+
+        msg = proto.encode({"values": [{"a": 1}]})
+        with pytest.raises(
+            msgspec.ValidationError,
+            match=r"Expected a hashable value, got `dict` - at `\$\.values\[0\]`",
+        ):
+            proto.decode(msg, type=Ex)
+
 
 class TestOrder:
     def test_encoder_order_attribute(self, proto):
@@ -5482,7 +6043,7 @@ class TestLax:
             with pytest.raises(ValidationError, match="Invalid epoch timestamp"):
                 proto.decode(msg, type=datetime.datetime, strict=False)
 
-    @pytest.mark.parametrize("val", [-62135596801, 253402300801])
+    @pytest.mark.parametrize("val", [-62135596801, 253402300800, 253402300801])
     @pytest.mark.parametrize("type", [int, float, str])
     def test_lax_datetime_out_of_range(self, val, type, proto):
         msg = proto.encode(type(val))
@@ -5629,3 +6190,62 @@ class TestFrozendict:
         msg = proto.encode(frozendict({"abc": "xyz"}))
         with pytest.raises(ValidationError, match="Expected `int`, got `str`"):
             dec.decode(msg)
+
+
+@pytest.mark.parametrize(
+    "func, expected",
+    [
+        pytest.param(msgspec.Raw, "(msg=b'', /)", id="Raw"),
+        pytest.param(msgspec.msgpack.Ext, "(code, data, /)", id="Ext"),
+        pytest.param(msgspec.structs.replace, "(struct, /, **changes)", id="replace"),
+        pytest.param(msgspec.structs.asdict, "(struct, /)", id="asdict"),
+        pytest.param(msgspec.structs.astuple, "(struct, /)", id="astuple"),
+        pytest.param(
+            msgspec.structs.force_setattr,
+            "(struct, name, value, /)",
+            id="force_setattr",
+        ),
+        pytest.param(msgspec.Raw(b"1").copy, "()", id="Raw.copy"),
+        pytest.param(
+            msgspec.json.Encoder().encode, "(obj, /)", id="json.Encoder.encode"
+        ),
+        pytest.param(
+            msgspec.json.Encoder().encode_into,
+            "(obj, buffer, offset=0, /)",
+            id="json.Encoder.encode_into",
+        ),
+        pytest.param(
+            msgspec.json.Encoder().encode_lines,
+            "(items, /)",
+            id="json.Encoder.encode_lines",
+        ),
+        pytest.param(
+            msgspec.json.Decoder().decode, "(buf, /)", id="json.Decoder.decode"
+        ),
+        pytest.param(
+            msgspec.json.Decoder().decode_lines,
+            "(buf, /)",
+            id="json.Decoder.decode_lines",
+        ),
+        pytest.param(
+            msgspec.msgpack.Encoder().encode, "(obj, /)", id="msgpack.Encoder.encode"
+        ),
+        pytest.param(
+            msgspec.msgpack.Encoder().encode_into,
+            "(obj, buffer, offset=0, /)",
+            id="msgpack.Encoder.encode_into",
+        ),
+        pytest.param(
+            msgspec.msgpack.Decoder().decode, "(buf, /)", id="msgpack.Decoder.decode"
+        ),
+    ],
+)
+def test_reported_signature(func, expected):
+    """The reported signature must match how the callable is really called"""
+    assert str(inspect.signature(func)) == expected
+
+
+def test_structmeta_text_signature_is_valid():
+    """`StructMeta` has a `__signature__` getset, so only the text form is checkable"""
+    text_signature = msgspec.StructMeta.__text_signature__
+    exec(compile(f"def _f{text_signature}: pass", "<signature>", "exec"), {})
