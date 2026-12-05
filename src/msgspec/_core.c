@@ -6950,6 +6950,7 @@ StructMeta_new_inner(
     /* Cache access to __post_init__ (if defined). */
     cls->post_init = PyObject_GetAttr((PyObject *)cls, mod->str___post_init__);
     if (cls->post_init == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) goto cleanup;
         PyErr_Clear();
     }
 
