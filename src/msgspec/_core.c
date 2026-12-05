@@ -22169,6 +22169,7 @@ convert_dict_to_dict(
         Py_INCREF(val_obj);
         PyObject *key;
         if (PyUnicode_CheckExact(key_obj)) {
+            /* `convert_str` holds `key_obj` itself while the decode hook runs */
             key = convert_str(self, key_obj, true, key_type, &key_path);
         }
         else {
