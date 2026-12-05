@@ -5745,6 +5745,41 @@ class TestOrder:
         with pytest.raises(TypeError):
             proto.encode({"x", 1}, order="deterministic")
 
+    @pytest.mark.parametrize("typ", [set, frozenset])
+    @pytest.mark.parametrize("order", ["deterministic", "sorted"])
+    def test_order_set_enum(self, typ, proto, order):
+        class Color(enum.Enum):
+            RED = "red"
+            GREEN = "green"
+            BLUE = "blue"
+
+        class Level(enum.Enum):
+            HIGH = 3
+            LOW = 1
+            MID = 2
+
+        res = proto.encode(typ(Color), order=order)
+        assert res == proto.encode(["blue", "green", "red"])
+
+        res = proto.encode(typ(Level), order=order)
+        assert res == proto.encode([1, 2, 3])
+
+    @pytest.mark.parametrize("order", ["deterministic", "sorted"])
+    def test_order_set_enum_mixin_custom_value(self, proto, order):
+        class Planet(int, enum.Enum):
+            def __new__(cls, n, label):
+                obj = int.__new__(cls, n)
+                obj._value_ = label
+                return obj
+
+            EARTH = (3, "earth")
+            MARS = (4, "aardvark")
+
+        # int members encode as ints whatever their `_value_`
+        res = proto.encode({Planet.MARS, Planet.EARTH}, order=order)
+        assert res == proto.encode([3, 4])
+        assert res == proto.encode({Planet.MARS, Planet.EARTH})
+
     @pytest.mark.parametrize("n", [0, 1, 2])
     @pytest.mark.parametrize(
         "kind",
