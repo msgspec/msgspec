@@ -3044,7 +3044,6 @@ typedef struct {
 typedef struct {
     PyObject *key;
     TypeNode *type;
-    bool class_default;
 } DataclassField;
 
 typedef struct {
@@ -3053,6 +3052,7 @@ typedef struct {
     PyObject *pre_init;
     PyObject *post_init;
     PyObject *defaults;
+    uint8_t *class_defaults;
     DataclassField fields[];
 } DataclassInfo;
 
@@ -9110,6 +9110,7 @@ DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
     Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
     info = PyObject_GC_NewVar(DataclassInfo, &DataclassInfo_Type, nfields);
     if (info == NULL) goto cleanup;
+    info->class_defaults = NULL;
     for (Py_ssize_t i = 0; i < nfields; i++) {
         info->fields[i].key = NULL;
         info->fields[i].type = NULL;
@@ -9150,7 +9151,17 @@ DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
         Py_INCREF(info->fields[i].key);
         int class_default = PyObject_IsTrue(PyTuple_GET_ITEM(field, 3));
         if (class_default == -1) goto cleanup;
-        info->fields[i].class_default = class_default;
+        if (class_default) {
+            if (info->class_defaults == NULL) {
+                size_t nbytes = nfields / 8 + (nfields % 8 != 0);
+                info->class_defaults = PyMem_Calloc(nbytes, sizeof(uint8_t));
+                if (info->class_defaults == NULL) {
+                    PyErr_NoMemory();
+                    goto cleanup;
+                }
+            }
+            info->class_defaults[i / 8] |= 1u << (i % 8);
+        }
     }
 
     succeeded = true;
@@ -9207,45 +9218,60 @@ DataclassInfo_lookup_key(
 }
 
 
+static MS_INLINE int
+DataclassInfo_fill_defaults(
+    DataclassInfo *self, PyObject *obj, const uint64_t *fields_set,
+    Py_ssize_t nrequired, bool check_attrs
+) {
+    Py_ssize_t nfields = Py_SIZE(self);
+    PyObject *defaults = self->defaults;
+    bool has_pre_init = self->pre_init != NULL;
+    const uint8_t *class_defaults = self->class_defaults;
+
+    for (Py_ssize_t i = nrequired; i < nfields; i++) {
+        if (fields_set[i / 64] & (1ull << (i % 64))) continue;
+        const DataclassField *field = &self->fields[i];
+        PyObject *name = field->key;
+        /* Keep class defaults and values set by `__attrs_pre_init__`. */
+        if (check_attrs &&
+            (has_pre_init ||
+             (class_defaults != NULL && (class_defaults[i / 8] & (1u << (i % 8))))) &&
+            PyObject_HasAttr(obj, name)) {
+            continue;
+        }
+        PyObject *value = PyTuple_GET_ITEM(defaults, i - nrequired);
+        bool is_factory = field->type->types & MS_EXTRA_FLAG;
+        if (is_factory) {
+            value = PyObject_CallNoArgs(value);
+            if (value == NULL) return -1;
+        }
+        int status = PyObject_GenericSetAttr(obj, name, value);
+        if (is_factory) {
+            Py_DECREF(value);
+        }
+        if (status < 0) return -1;
+    }
+    return 0;
+}
+
 static int
 DataclassInfo_post_decode(
     DataclassInfo *self, PyObject *obj, uint64_t *fields_set, PathNode *path
 ) {
-    Py_ssize_t nfields = Py_SIZE(self);
-    Py_ssize_t ndefaults = PyTuple_GET_SIZE(self->defaults);
-
-    for (Py_ssize_t i = 0; i < nfields; i++) {
+    Py_ssize_t nrequired = Py_SIZE(self) - PyTuple_GET_SIZE(self->defaults);
+    for (Py_ssize_t i = 0; i < nrequired; i++) {
         if (fields_set[i / 64] & (1ull << (i % 64))) continue;
         PyObject *name = self->fields[i].key;
-        /* Like `__init__`, set defaults even if the type provides a value,
-         * unless `__init__` leaves the default to the class attribute. Values
-         * set by `__attrs_pre_init__` are kept. */
-        bool check_attr = (
-            i < (nfields - ndefaults) ||
-            self->fields[i].class_default ||
-            self->pre_init != NULL
-        );
-        if (!check_attr || !PyObject_HasAttr(obj, name)) {
-            if (i < (nfields - ndefaults)) {
-                ms_missing_required_field(name, path);
-                return -1;
-            }
-            else {
-                PyObject *default_value = PyTuple_GET_ITEM(
-                    self->defaults, i - (nfields - ndefaults)
-                );
-                bool is_factory = self->fields[i].type->types & MS_EXTRA_FLAG;
-                if (is_factory) {
-                    default_value = PyObject_CallNoArgs(default_value);
-                    if (default_value == NULL) return -1;
-                }
-                int status = PyObject_GenericSetAttr(obj, name, default_value);
-                if (is_factory) {
-                    Py_DECREF(default_value);
-                }
-                if (status < 0) return -1;
-            }
+        if (!PyObject_HasAttr(obj, name)) {
+            ms_missing_required_field(name, path);
+            return -1;
         }
+    }
+    if (self->pre_init == NULL && self->class_defaults == NULL) {
+        if (DataclassInfo_fill_defaults(self, obj, fields_set, nrequired, false) < 0) return -1;
+    }
+    else {
+        if (DataclassInfo_fill_defaults(self, obj, fields_set, nrequired, true) < 0) return -1;
     }
     if (self->post_init != NULL) {
         PyObject *res = PyObject_CallOneArg(self->post_init, obj);
@@ -9295,6 +9321,7 @@ DataclassInfo_dealloc(DataclassInfo *self)
 {
     PyObject_GC_UnTrack(self);
     DataclassInfo_clear(self);
+    PyMem_Free(self->class_defaults);
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 

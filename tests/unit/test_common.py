@@ -4176,6 +4176,17 @@ class TestDataclass:
         res = proto.decode(proto.encode({"a": 2, "b": [3]}), type=Example)
         assert (res.a, res.b) == (2, [3])
 
+    def test_decode_dataclass_class_defaults_across_mask_bytes(self, proto):
+        fields = [
+            (f"x{i}", int, field(default=i, init=i not in (7, 8, 64, 65)))
+            for i in range(66)
+        ]
+        Example = make_dataclass("Example", fields)
+        payload = {"x64": 164}
+        result = proto.decode(proto.encode(payload), type=Example)
+        assert vars(result) == (vars(Example()) | payload)
+        assert (result.x7, result.x8, result.x64, result.x65) == (7, 8, 164, 65)
+
     def test_decode_dataclass_defaults_many_fields(self, proto):
         fields = [("a", int)] + [(f"x{i}", int, field(default=i)) for i in range(100)]
         Example = make_dataclass("Example", fields)
@@ -4190,6 +4201,29 @@ class TestDataclass:
         # Missing fields error
         with pytest.raises(ValidationError, match="missing required field `a`"):
             dec.decode(proto.encode({"x64": 1}))
+
+    def test_decode_dataclass_checks_required_before_default_factory(self, proto):
+        calls = []
+
+        def factory():
+            calls.append("factory")
+            return 2
+
+        @dataclass
+        class Example:
+            required: int
+            optional: int = field(default_factory=factory)
+
+        dec = proto.Decoder(Example)
+        with pytest.raises(ValidationError, match="missing required field `required`"):
+            dec.decode(proto.encode({}))
+        assert calls == []
+
+        assert vars(dec.decode(proto.encode({"required": 1}))) == {
+            "required": 1,
+            "optional": 2,
+        }
+        assert calls == ["factory"]
 
     def test_decode_dataclass_default_factory_errors(self, proto):
         def bad():
