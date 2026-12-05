@@ -2980,6 +2980,28 @@ class TestPostInit:
         with pytest.raises(TypeError):
             Bad2()
 
+    def test_post_init_lookup_error_propagates(self):
+        class Raises:
+            def __get__(self, obj, typ=None):
+                raise ZeroDivisionError("oops")
+
+        class Missing:
+            def __get__(self, obj, typ=None):
+                raise AttributeError("missing")
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+
+            class Ex(Struct):
+                x: int
+                __post_init__ = Raises()
+
+        # AttributeError still means "no __post_init__ defined"
+        class Ex2(Struct):
+            x: int
+            __post_init__ = Missing()
+
+        assert Ex2(1).x == 1
+
     def test_post_init_inheritance(self):
         called = False
 
