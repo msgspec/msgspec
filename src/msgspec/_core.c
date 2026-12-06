@@ -19452,7 +19452,8 @@ DupSet_to_tree(JSONDecoderState *self, DupSet *ds) {
         PyMem_Free(ds->slots);
         ds->slots = NULL;
     }
-    ms_dupkeys_tree_fallbacks++;
+    /* Saturating, so a long-lived thread can't overflow the counter */
+    if (ms_dupkeys_tree_fallbacks < PY_SSIZE_T_MAX) ms_dupkeys_tree_fallbacks++;
     ds->tree_root = -1;
     for (Py_ssize_t i = 0; i < ds->count; i++) {
         if (DupSet_tree_add(self, ds, i) < 0) return -1;

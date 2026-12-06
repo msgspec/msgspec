@@ -117,9 +117,11 @@ unknown fields and values decoded as `msgspec.Raw`. The error message names
 the repeated member as decoded, and the path points at the object containing
 it. The path keeps msgspec's usual format for decoded values: ``.name`` for
 known fields (using the encoded name of renamed fields) and ``[...]`` for
-``dict`` values. Only members that the decoder skips, the values of ignored or
-unknown fields and the contents of `msgspec.Raw` values, are shown as quoted
-subscripts, for example ``$['a.b'][0]``; bytes in those names that aren't valid
+``dict`` values. Members that the decoder skips are shown as quoted
+subscripts instead, for example ``$['a.b'][0]``: the values of ignored or
+unknown fields, the contents of `msgspec.Raw` values, and the members a tagged
+``Struct`` union scans before its tag (see below), even those that turn out to
+be known fields of the selected type. Bytes in those names that aren't valid
 UTF-8 are shown as escaped surrogates (``'\udcff'``).
 
 **Error precedence.** A repeated name is refused as soon as it has been read:
