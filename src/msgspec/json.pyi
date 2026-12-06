@@ -48,6 +48,7 @@ class Decoder(Generic[_T]):
     strict: Final[bool]
     dec_hook: Final[_DecHookSig]
     float_hook: Final[_FloatHookSig]
+    forbid_duplicate_keys: Final[bool]
 
     @overload
     def __init__(
@@ -57,6 +58,7 @@ class Decoder(Generic[_T]):
         strict: bool = True,
         dec_hook: _DecHookSig = None,
         float_hook: _FloatHookSig = None,
+        forbid_duplicate_keys: bool = False,
     ) -> None: ...
     @overload
     def __init__(
@@ -66,6 +68,7 @@ class Decoder(Generic[_T]):
         strict: bool = True,
         dec_hook: _DecHookSig = None,
         float_hook: _FloatHookSig = None,
+        forbid_duplicate_keys: bool = False,
     ) -> None: ...
     def decode(self, buf: Buffer | str, /) -> _T: ...
     def decode_lines(self, buf: Buffer | str, /) -> list[_T]: ...
@@ -82,6 +85,7 @@ def decode(
     type: TypeForm[_T],
     strict: bool = True,
     dec_hook: _DecHookSig = None,
+    forbid_duplicate_keys: bool = False,
 ) -> _T: ...
 @overload
 def decode(
@@ -91,6 +95,7 @@ def decode(
     type: Any = Any,
     strict: bool = True,
     dec_hook: _DecHookSig = None,
+    forbid_duplicate_keys: bool = False,
 ) -> Any: ...
 def encode(
     obj: Any,

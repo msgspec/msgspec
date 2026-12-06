@@ -3401,3 +3401,460 @@ class TestFormat:
     def test_format_malformed(self, msg, err):
         with pytest.raises(msgspec.DecodeError, match=err):
             msgspec.json.format(msg)
+
+
+class DupInner(msgspec.Struct):
+    a: int
+
+
+class DupOuter(msgspec.Struct):
+    inner: DupInner
+    items: list[DupInner] = []
+
+
+class TestForbidDuplicateKeys:
+    """Tests for ``forbid_duplicate_keys=True``"""
+
+    @staticmethod
+    def decode(msg, type=Any, *, use_function=False, forbid=True):
+        if use_function:
+            return msgspec.json.decode(msg, type=type, forbid_duplicate_keys=forbid)
+        return msgspec.json.Decoder(type, forbid_duplicate_keys=forbid).decode(msg)
+
+    @staticmethod
+    def check_dup(msg, type=Any, key="a", path=None):
+        """Assert both entrypoints reject `msg`, naming `key` (at `path`)"""
+        for use_function in [False, True]:
+            with pytest.raises(msgspec.ValidationError) as rec:
+                TestForbidDuplicateKeys.decode(msg, type, use_function=use_function)
+            msg_str = str(rec.value)
+            assert msg_str.startswith(f"Object contains duplicate key `{key}`")
+            if path is None:
+                assert " - at " not in msg_str
+            else:
+                assert msg_str.endswith(f" - at `{path}`")
+            # ValidationError is a subclass of DecodeError
+            assert isinstance(rec.value, msgspec.DecodeError)
+
+    # ---- options ----
+
+    def test_decoder_attribute(self):
+        assert msgspec.json.Decoder().forbid_duplicate_keys is False
+        dec = msgspec.json.Decoder(forbid_duplicate_keys=True)
+        assert dec.forbid_duplicate_keys is True
+
+    def test_function_option_truthiness(self):
+        with pytest.raises(msgspec.ValidationError):
+            msgspec.json.decode(b'{"a": 1, "a": 2}', forbid_duplicate_keys=1)
+        assert msgspec.json.decode(b'{"a": 1, "a": 2}', forbid_duplicate_keys=0) == {
+            "a": 2
+        }
+
+    def test_decoder_option_must_be_keyword(self):
+        with pytest.raises(TypeError):
+            msgspec.json.Decoder(Any, True, None, None, True)
+
+    # ---- option off keeps last-wins ----
+
+    @pytest.mark.parametrize("use_function", [False, True])
+    def test_off_keeps_last_wins(self, use_function):
+        class S(msgspec.Struct):
+            a: int
+
+        class TD(TypedDict):
+            a: int
+
+        @dataclass
+        class DC:
+            a: int
+
+        msg = b'{"a": 1, "x": 1, "a": 2, "x": 2}'
+        for typ, expected in [
+            (Any, {"a": 2, "x": 2}),
+            (dict[str, int], {"a": 2, "x": 2}),
+            (S, S(2)),
+            (TD, {"a": 2}),
+            (DC, DC(2)),
+        ]:
+            res = self.decode(msg, typ, use_function=use_function, forbid=False)
+            assert res == expected
+
+    def test_off_nested_ignored_duplicates_accepted(self):
+        class S(msgspec.Struct):
+            count: int
+
+        msg = b'{"count": 1, "x": {"a": 1, "a": 2}, "x": [{"b": 1, "b": 2}]}'
+        assert self.decode(msg, S, forbid=False) == S(1)
+        assert msgspec.json.decode(msg, type=S) == S(1)
+
+    # ---- untyped / dict ----
+
+    def test_untyped_root(self):
+        self.check_dup(b'{"a": 1, "b": 2, "a": 3}')
+
+    def test_untyped_ok(self):
+        msg = b'{"a": 1, "b": {"a": 2, "b": 3}, "c": [{"a": 1}, {"a": 2}]}'
+        assert self.decode(msg) == msgspec.json.decode(msg)
+        assert self.decode(b"{}") == {}
+
+    def test_untyped_nested(self):
+        self.check_dup(b'{"x": {"y": {"a": 1, "a": 2}}}', path="$[...][...]")
+
+    def test_untyped_array_of_objects(self):
+        self.check_dup(b'[{"a": 1}, {"b": 1}, {"a": 1, "a": 2}]', path="$[2]")
+
+    def test_sibling_objects_with_same_keys_accepted(self):
+        msg = b'[{"a": 1, "b": 2}, {"a": 3, "b": 4}]'
+        assert self.decode(msg) == [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+
+    def test_many_keys(self):
+        keys = [f"k{i}" for i in range(1000)]
+        obj = {k: i for i, k in enumerate(keys)}
+        msg = msgspec.json.encode(obj)
+        assert self.decode(msg) == obj
+        dup = msg[:-1] + b', "k500": 0}'
+        self.check_dup(dup, key="k500")
+
+    @pytest.mark.parametrize(
+        "msg, key",
+        [
+            (b'{"a": 1, "\\u0061": 2}', "a"),
+            (b'{"\\u0061": 1, "a": 2}', "a"),
+            (b'{"\\u0061": 1, "\\u0061": 2}', "a"),
+            (b'{"a\\"b": 1, "a\\u0022b": 2}', 'a"b'),
+            (b'{"\\/": 1, "/": 2}', "/"),
+            # non-ascii: escaped vs raw utf-8
+            ('{"é": 1, "\\u00e9": 2}'.encode(), "é"),
+            # surrogate pairs vs raw 4 byte utf-8
+            ('{"\U0001f600": 1, "\\ud83d\\ude00": 2}'.encode(), "\U0001f600"),
+            ('{"\\ud83d\\ude00": 1, "\\uD83D\\uDE00": 2}'.encode(), "\U0001f600"),
+        ],
+    )
+    def test_escaped_spellings_untyped(self, msg, key):
+        self.check_dup(msg, key=key)
+
+    def test_different_keys_with_escapes_accepted(self):
+        msg = '{"a": 1, "\\u0062": 2, "\\u00e9": 3, "è": 4, "\\ud83d\\ude00": 5}'
+        assert self.decode(msg.encode()) == {
+            "a": 1,
+            "b": 2,
+            "é": 3,
+            "è": 4,
+            "\U0001f600": 5,
+        }
+
+    def test_typed_dict_keys(self):
+        self.check_dup(b'{"a": 1, "a": 2}', dict[str, int])
+        self.check_dup(b'{"1": 1, "1": 2}', dict[int, int], key="1")
+        # Keys that are distinct as text but equal once decoded also collide
+        self.check_dup(b'{"1": 1, "1.0": 2}', dict[float, int], key="1.0")
+        assert self.decode(b'{"1": 1, "2": 2}', dict[int, int]) == {1: 1, 2: 2}
+
+    def test_typed_dict_nested_values(self):
+        self.check_dup(
+            b'{"x": [{"a": 1, "a": 2}]}', dict[str, list[dict]], path="$[...][0]"
+        )
+
+    def test_decode_lines(self):
+        dec = msgspec.json.Decoder(forbid_duplicate_keys=True)
+        assert dec.decode_lines(b'{"a": 1}\n{"a": 2}\n') == [{"a": 1}, {"a": 2}]
+        with pytest.raises(msgspec.ValidationError, match=r"duplicate key `a`.*\$\[1\]"):
+            dec.decode_lines(b'{"a": 1}\n{"a": 1, "a": 2}\n')
+
+    # ---- Struct ----
+
+    def test_struct_known_field(self):
+        class S(msgspec.Struct):
+            a: int
+            b: int = 0
+
+        assert self.decode(b'{"b": 2, "a": 1}', S) == S(1, 2)
+        self.check_dup(b'{"a": 1, "b": 2, "a": 3}', S)
+        self.check_dup(b'{"a": 1, "\\u0061": 3}', S)
+
+    def test_struct_renamed_field(self):
+        class S(msgspec.Struct, rename="camel"):
+            field_one: int
+
+        assert self.decode(b'{"fieldOne": 1, "field_one": 2}', S) == S(1)
+        self.check_dup(b'{"fieldOne": 1, "fieldOne": 2}', S, key="fieldOne")
+
+    def test_struct_ignored_keys(self):
+        class S(msgspec.Struct):
+            count: int
+
+        assert self.decode(b'{"count": 1, "x": 1, "y": 2}', S) == S(1)
+        self.check_dup(b'{"count": 1, "x": 1, "x": 2}', S, key="x")
+        self.check_dup(b'{"x": 1, "count": 1, "\\u0078": 2}', S, key="x")
+        self.check_dup(
+            '{"count": 1, "\U0001f600": 1, "\\ud83d\\ude00": 2}'.encode(),
+            S,
+            key="\U0001f600",
+        )
+
+    def test_struct_many_ignored_keys(self):
+        class S(msgspec.Struct):
+            count: int
+
+        keys = ", ".join(f'"k{i}": {i}' for i in range(500))
+        assert self.decode(f'{{"count": 1, {keys}}}'.encode(), S) == S(1)
+        self.check_dup(f'{{"count": 1, {keys}, "k0": 1}}'.encode(), S, key="k0")
+        self.check_dup(
+            f'{{"count": 1, {keys}, "k\\u0034\\u0039\\u0039": 1}}'.encode(),
+            S,
+            key="k499",
+        )
+        # many escaped (owned) names
+        esc = ", ".join(f'"\\u006b{i}": {i}' for i in range(500))
+        assert self.decode(f'{{"count": 1, {esc}}}'.encode(), S) == S(1)
+        self.check_dup(f'{{"count": 1, {esc}, "k250": 1}}'.encode(), S, key="k250")
+
+    @pytest.mark.parametrize("nkeys", [16383, 16384, 16385, 40000])
+    def test_struct_huge_number_of_ignored_keys(self, nkeys):
+        # Objects with more than 16384 ignored keys check the later keys at the
+        # end of the object (sorted by hash), test around that boundary.
+        class S(msgspec.Struct):
+            count: int
+
+        keys = ", ".join(f'"k{i}": {i}' for i in range(nkeys))
+        head = f'{{"count": 1, {keys}'
+        assert self.decode((head + "}").encode(), S) == S(1)
+        for dup in [0, 100, nkeys // 2, nkeys - 2, nkeys - 1]:
+            self.check_dup(f'{head}, "k{dup}": 1}}'.encode(), S, key=f"k{dup}")
+        # duplicates only amongst late keys, escaped spelling
+        self.check_dup(
+            f'{head}, "z": 1, "\\u007a": 2}}'.encode(), S, key="z"
+        )
+        # nested in a skipped value
+        self.check_dup(
+            f'{{"count": 1, "x": {{{keys}, "k{nkeys - 1}": 0}}}}'.encode(),
+            S,
+            key=f"k{nkeys - 1}",
+            path="$.x",
+        )
+        # The earliest repeated key (in input order) is reported
+        self.check_dup(
+            f'{head}, "late": 1, "k{nkeys - 1}": 1, "late": 2}}'.encode(),
+            S,
+            key=f"k{nkeys - 1}",
+        )
+
+    def test_untyped_huge_object(self):
+        obj = {f"k{i}": i for i in range(20000)}
+        msg = msgspec.json.encode(obj)
+        assert self.decode(msg) == obj
+        self.check_dup(msg[:-1] + b', "k19999": 1}', key="k19999")
+
+    def test_struct_ignored_nested_values_checked(self):
+        class S(msgspec.Struct):
+            count: int
+
+        self.check_dup(b'{"count": 1, "x": {"a": 1, "a": 2}}', S, path="$.x")
+        self.check_dup(
+            b'{"count": 1, "x": {"y": [0, {"z": {"a": 1, "a": 2}}]}}',
+            S,
+            path="$.x.y[1].z",
+        )
+        self.check_dup(
+            b'{"count": 1, "x\\u00e9": [{"a": 1, "a": 2}]}', S, path="$.xé[0]"
+        )
+        # Sibling skipped objects with the same keys are fine
+        msg = b'{"count": 1, "x": [{"a": 1, "b": 2}, {"a": 1, "b": 2}], "y": {"a": {}}}'
+        assert self.decode(msg, S) == S(1)
+
+    def test_struct_nested(self):
+        Inner, Outer = DupInner, DupOuter
+        assert self.decode(
+            b'{"inner": {"a": 1}, "items": [{"a": 1}, {"a": 2}]}', Outer
+        ) == Outer(Inner(1), [Inner(1), Inner(2)])
+        self.check_dup(b'{"inner": {"a": 1, "a": 2}}', Outer, path="$.inner")
+        self.check_dup(
+            b'{"inner": {"a": 1}, "items": [{"a": 1}, {"a": 1, "a": 2}]}',
+            Outer,
+            path="$.items[1]",
+        )
+
+    def test_struct_forbid_unknown_fields_takes_precedence(self):
+        class S(msgspec.Struct, forbid_unknown_fields=True):
+            a: int
+
+        with pytest.raises(msgspec.ValidationError, match="unknown field `x`"):
+            self.decode(b'{"a": 1, "x": 1, "x": 2}', S)
+
+    def test_struct_tag_field(self):
+        class S(msgspec.Struct, tag=True):
+            a: int
+
+        assert self.decode(b'{"type": "S", "a": 1}', S) == S(1)
+        self.check_dup(b'{"type": "S", "a": 1, "type": "S"}', S, key="type")
+        self.check_dup(b'{"a": 1, "type": "S", "type": "S"}', S, key="type")
+        self.check_dup(b'{"type": "S", "\\u0074ype": "S"}', S, key="type")
+
+    def test_struct_array_like_trailing_values_checked(self):
+        class S(msgspec.Struct, array_like=True):
+            a: int
+
+        assert self.decode(b'[1, {"x": 1}]', S) == S(1)
+        self.check_dup(b'[1, 2, {"x": 1, "x": 2}]', S, key="x", path="$[2]")
+
+    # ---- Struct unions (tag lookup may rewind and rescan) ----
+
+    def test_struct_union(self):
+        class A(msgspec.Struct, tag=True):
+            x: int
+
+        class B(msgspec.Struct, tag=True):
+            y: int
+
+        typ = Union[A, B]
+        assert self.decode(b'{"type": "A", "x": 1}', typ) == A(1)
+        assert self.decode(b'{"x": 1, "type": "A"}', typ) == A(1)
+        assert self.decode(b'{"y": 1, "z": 2, "type": "B"}', typ) == B(1)
+        # tag first
+        self.check_dup(b'{"type": "A", "x": 1, "x": 2}', typ, key="x")
+        self.check_dup(b'{"type": "A", "x": 1, "type": "A"}', typ, key="type")
+        self.check_dup(b'{"type": "A", "x": 1, "q": 1, "q": 2}', typ, key="q")
+        # tag not first (rewind)
+        self.check_dup(b'{"x": 1, "x": 2, "type": "A"}', typ, key="x")
+        self.check_dup(b'{"x": 1, "type": "A", "x": 2}', typ, key="x")
+        self.check_dup(b'{"x": 1, "type": "A", "type": "A"}', typ, key="type")
+        self.check_dup(b'{"q": 1, "q": 2, "x": 1, "type": "A"}', typ, key="q")
+        self.check_dup(
+            b'{"q": {"a": 1, "a": 2}, "x": 1, "type": "A"}', typ, key="a", path="$.q"
+        )
+
+    def test_struct_union_tag_errors_unchanged(self):
+        class A(msgspec.Struct, tag=True):
+            x: int
+
+        class B(msgspec.Struct, tag=True):
+            y: int
+
+        with pytest.raises(msgspec.ValidationError, match="missing required field"):
+            self.decode(b'{"x": 1, "x": 2}', Union[A, B])
+
+    # ---- TypedDict ----
+
+    def test_typeddict(self):
+        class TD(TypedDict, total=False):
+            a: int
+            b: int
+
+        assert self.decode(b'{"a": 1, "b": 2, "c": 3}', TD) == {"a": 1, "b": 2}
+        self.check_dup(b'{"a": 1, "a": 2}', TD)
+        self.check_dup(b'{"a": 1, "\\u0061": 2}', TD)
+        self.check_dup(b'{"a": 1, "c": 1, "c": 2}', TD, key="c")
+        self.check_dup(b'{"a": 1, "c": {"d": 1, "d": 2}}', TD, key="d", path="$.c")
+
+    def test_typeddict_required(self):
+        class TD(TypedDict):
+            a: int
+            b: int
+
+        self.check_dup(b'{"a": 1, "a": 2, "b": 1}', TD)
+
+    # ---- dataclass / attrs ----
+
+    def test_dataclass(self):
+        @dataclass
+        class DC:
+            a: int
+            b: int = 0
+
+        assert self.decode(b'{"b": 2, "a": 1, "c": 3}', DC) == DC(1, 2)
+        self.check_dup(b'{"a": 1, "a": 2}', DC)
+        self.check_dup(b'{"b": 1, "a": 1, "b": 2}', DC, key="b")
+        self.check_dup(b'{"a": 1, "\\u0061": 2}', DC)
+        self.check_dup(b'{"a": 1, "c": 1, "c": 2}', DC, key="c")
+        self.check_dup(b'{"a": 1, "c": [{"d": 1, "d": 2}]}', DC, key="d", path="$.c[0]")
+
+    def test_dataclass_many_fields(self):
+        fields = [f"f{i}" for i in range(300)]
+        DC = dataclasses_make(fields)
+        obj = {f: i for i, f in enumerate(fields)}
+        msg = msgspec.json.encode(obj)
+        assert self.decode(msg, DC) == DC(**obj)
+        self.check_dup(msg[:-1] + b', "f299": 1}', DC, key="f299")
+        self.check_dup(msg[:-1] + b', "f0": 1}', DC, key="f0")
+
+    def test_attrs(self):
+        attrs = pytest.importorskip("attrs")
+
+        @attrs.define
+        class A:
+            a: int
+            b: int = 0
+
+        assert self.decode(b'{"b": 2, "a": 1}', A) == A(1, 2)
+        self.check_dup(b'{"a": 1, "b": 2, "a": 3}', A)
+        self.check_dup(b'{"a": 1, "c": 1, "c": 2}', A, key="c")
+
+    # ---- other paths ----
+
+    def test_raw_values_checked(self):
+        class S(msgspec.Struct):
+            raw: msgspec.Raw
+
+        assert bytes(self.decode(b'{"raw": {"a": 1}}', S).raw) == b'{"a": 1}'
+        self.check_dup(b'{"raw": {"a": 1, "a": 2}}', S, path="$.raw")
+        self.check_dup(b'{"a": 1, "a": 2}', msgspec.Raw)
+
+    def test_dec_hook_custom_type(self):
+        class Custom:
+            def __init__(self, x):
+                self.x = x
+
+        def dec_hook(typ, obj):
+            return typ(obj)
+
+        dec = msgspec.json.Decoder(
+            Custom, dec_hook=dec_hook, forbid_duplicate_keys=True
+        )
+        assert dec.decode(b'{"a": 1}').x == {"a": 1}
+        with pytest.raises(msgspec.ValidationError, match="duplicate key `a`"):
+            dec.decode(b'{"a": 1, "a": 2}')
+
+    def test_wrong_type_error_unchanged(self):
+        with pytest.raises(msgspec.ValidationError, match="Expected `int`, got `object`"):
+            self.decode(b'{"a": 1}', int)
+
+    # ---- invalid keys behave as before ----
+
+    @pytest.mark.parametrize(
+        "key, err",
+        [
+            (b'"\\ud800"', "unexpected end of hex escape"),
+            (b'"\\udc00"', "invalid utf-16 surrogate pair"),
+            (b'"\\ud800\\u0041"', "invalid utf-16 surrogate pair"),
+            (b'"\\q"', "invalid escaped character"),
+        ],
+    )
+    def test_skipped_invalid_keys_error_unchanged(self, key, err):
+        class S(msgspec.Struct):
+            count: int
+
+        msg = b'{"count": 1, "x": {' + key + b": 1}}"
+        with pytest.raises(msgspec.DecodeError, match=err):
+            msgspec.json.decode(msg, type=S)
+        with pytest.raises(msgspec.DecodeError, match=err):
+            self.decode(msg, S)
+
+    def test_invalid_utf8_keys(self):
+        class S(msgspec.Struct):
+            count: int
+
+        # Invalid utf-8 in keys that are never decoded to `str` is accepted, as
+        # before; identical byte sequences still count as duplicates.
+        assert self.decode(b'{"count": 1, "\xff": 1, "\xfe": 2}', S) == S(1)
+        self.check_dup(b'{"count": 1, "\xff": 1, "\xff": 2}', S, key="\\xff")
+        # Untyped decoding still raises for invalid utf-8, as before
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(b'{"\xff": 1}')
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            self.decode(b'{"\xff": 1}')
+
+
+def dataclasses_make(fields):
+    import dataclasses
+
+    return dataclasses.make_dataclass("DC", [(f, int) for f in fields])
