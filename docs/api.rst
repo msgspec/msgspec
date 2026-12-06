@@ -64,7 +64,7 @@ JSON
     :members: encode, encode_lines, encode_into
 
 .. autoclass:: Decoder
-    :members: decode, decode_lines
+    :members: decode, decode_lines, forbid_duplicate_keys
 
 .. autofunction:: encode
 

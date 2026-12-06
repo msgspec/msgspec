@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### New features
+
+- Add a `forbid_duplicate_keys` option to `msgspec.json.decode` and
+  `msgspec.json.Decoder` (default `False`, JSON only). When enabled, any JSON
+  object that repeats a member name raises a `ValidationError`, including
+  objects inside ignored fields and `Raw` values. Names are compared as decoded
+  strings, before conversion to typed keys, and a repeat is reported as soon as
+  it is read. See {ref}`forbid-duplicate-keys` for the comparison rule and
+  error precedence. With the option disabled, decoding is unchanged.
+
+### Bug fixes
+
+- Fix a NULL decref when allocating the output dict fails while decoding a JSON
+  `TypedDict`.
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features

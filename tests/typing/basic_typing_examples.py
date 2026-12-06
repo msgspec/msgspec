@@ -1031,8 +1031,10 @@ def check_json_Decoder_forbid_duplicate_keys() -> None:
 
 
 def check_json_decode_forbid_duplicate_keys() -> None:
-    out = msgspec.json.decode(b'', type=list[int], forbid_duplicate_keys=True)
+    out = msgspec.json.decode(b"[1, 2]", type=list[int], forbid_duplicate_keys=True)
     assert_type(out, list[int])
+    out2 = msgspec.json.decode(b"{}", forbid_duplicate_keys=False)
+    assert_type(out2, Any)
 
 
 def check_json_format() -> None:
