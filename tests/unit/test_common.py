@@ -2769,19 +2769,31 @@ class TestStructForbidUnknownFields:
         with pytest.raises(ValidationError, match="Object contains unknown field `z`"):
             proto.decode(bad, type=Test)
 
-    def test_forbid_unknown_fields_array_like(self, proto):
-        class Test(Struct, forbid_unknown_fields=True, array_like=True):
+    @pytest.mark.parametrize(
+        "tag, max_length, actual_length", [(False, 2, 4), (True, 3, 5)]
+    )
+    def test_forbid_unknown_fields_array_like(
+        self, proto, tag, max_length, actual_length
+    ):
+        class Test(Struct, forbid_unknown_fields=True, array_like=True, tag=tag):
             x: int
             y: int
 
         good = Test(1, 2)
         assert proto.decode(proto.encode(good), type=Test) == good
 
-        bad = proto.encode([1, 2, 3])
-        with pytest.raises(
-            ValidationError, match="Expected `array` of at most length 2"
-        ):
-            proto.decode(bad, type=Test)
+        values = ["Test", 1, 2] if tag else [1, 2]
+        bad = [*values, {"nested": [3, 4]}, [5, 6]]
+        message = (
+            f"Expected `array` of at most length {max_length}, got {actual_length}"
+        )
+        with pytest.raises(ValidationError) as exc:
+            proto.decode(proto.encode(bad), type=Test)
+        assert str(exc.value) == message
+
+        with pytest.raises(ValidationError) as exc:
+            proto.decode(proto.encode([bad]), type=list[Test])
+        assert str(exc.value) == f"{message} - at `$[0]`"
 
 
 class PointUpper(Struct, rename="upper"):
