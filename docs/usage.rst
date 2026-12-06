@@ -115,9 +115,12 @@ duplicates even when the converted keys would compare unequal, as for
 Every object in the message is checked, including the values of ignored or
 unknown fields and values decoded as `msgspec.Raw`. The error message names
 the repeated member as decoded, and the path points at the object containing
-it. Path segments for members that aren't known fields are shown as quoted
-subscripts, for example ``$['a.b'][0]``; bytes that aren't valid UTF-8 are
-shown as escaped surrogates (``'\udcff'``).
+it. The path keeps msgspec's usual format for decoded values: ``.name`` for
+known fields (using the encoded name of renamed fields) and ``[...]`` for
+``dict`` values. Only members that the decoder skips, the values of ignored or
+unknown fields and the contents of `msgspec.Raw` values, are shown as quoted
+subscripts, for example ``$['a.b'][0]``; bytes in those names that aren't valid
+UTF-8 are shown as escaped surrogates (``'\udcff'``).
 
 **Error precedence.** A repeated name is refused as soon as it has been read:
 before its ``:`` separator, before the name is converted to a key or matched
@@ -141,14 +144,20 @@ find it. That scan checks member names (including those inside the scanned
 values) but not value types, so a repeated name before the tag is reported
 instead of a type error in an earlier member.
 
-Each member name is copied as it is read, so later changes to a writable input
-buffer (for example by a ``dec_hook``) can't affect detection. Names are
+Each member name is copied as it is read, so a later change to a writable
+input buffer (for example by a ``dec_hook``) can't alter a name that has
+already been recorded. This is not a snapshot of the input: bytes are read as
+they are when the decoder reaches them, and a tagged union whose tag isn't the
+first member reads the members before the tag a second time. Names are
 tracked in a hash table keyed with Python's per-process randomized hash (the
 one used for ``bytes``, see :envvar:`PYTHONHASHSEED`). If an object's names
 collide unusually often, its tracking switches to a balanced tree, which bounds
 the work for adversarial input at :math:`O(n \log n)` name comparisons for an
-object with :math:`n` members. Tracking uses memory proportional to the names
-of the objects currently being decoded, and releases it as each object ends.
+object with :math:`n` members. Tracking keeps a copy of the names of every
+object currently being decoded. An object's lookup table is freed when the
+object ends, while the name storage is reused for later objects and freed when
+the decode call returns (for ``decode_lines``, after the last line), so it
+stays at the size needed by the largest set of objects open at the same time.
 With the option disabled (the default) decoding is unchanged.
 
 

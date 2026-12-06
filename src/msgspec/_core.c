@@ -17745,14 +17745,31 @@ json_scratch_resize(JSONDecoderState *state, Py_ssize_t size) {
     return 0;
 }
 
+/* Grow the scratch buffer to hold at least `required` bytes: 1.5x, at least
+ * 8, capped at PY_SSIZE_T_MAX. Integer arithmetic only, checked against
+ * overflow for any width of Py_ssize_t. */
 static MS_NOINLINE int
 json_scratch_expand(JSONDecoderState *state, Py_ssize_t required) {
-    size_t new_size = Py_MAX(8, 1.5 * required);
+    if (MS_UNLIKELY(required < 0)) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    Py_ssize_t new_size;
+    if (required > (PY_SSIZE_T_MAX / 3) * 2) {
+        new_size = PY_SSIZE_T_MAX;
+    }
+    else {
+        new_size = Py_MAX(8, required + required / 2);
+    }
     return json_scratch_resize(state, new_size);
 }
 
 static int
 json_scratch_extend(JSONDecoderState *state, const void *buf, Py_ssize_t size) {
+    if (MS_UNLIKELY(size > PY_SSIZE_T_MAX - state->scratch_len)) {
+        PyErr_NoMemory();
+        return -1;
+    }
     Py_ssize_t required = state->scratch_len + size;
     if (MS_UNLIKELY(required >= state->scratch_capacity)) {
         if (MS_UNLIKELY(json_scratch_expand(state, required) < 0)) return -1;
@@ -17917,6 +17934,10 @@ top:
         /* Write the current block to scratch */
         Py_ssize_t block_size = self->input_pos - start;
         /* An escape string requires at most 4 bytes to decode */
+        if (MS_UNLIKELY(block_size > PY_SSIZE_T_MAX - 4 - self->scratch_len)) {
+            PyErr_NoMemory();
+            return -1;
+        }
         Py_ssize_t required = self->scratch_len + block_size + 4;
         if (MS_UNLIKELY(required >= self->scratch_capacity)) {
             if (MS_UNLIKELY(json_scratch_expand(self, required) < 0)) return -1;
@@ -19185,10 +19206,23 @@ json_decode_array(
 #define MS_DUP_TABLE_MAX ((Py_ssize_t)1 << 30)
 #define MS_DUP_TABLE_MIN_LOG2 5
 
-/* Testing hooks (see `_testing_dupkeys_constant_hash`). Not thread safe; only
- * the test suite changes them. */
-static int ms_dupkeys_constant_hash = 0;
-static Py_ssize_t ms_dupkeys_tree_fallbacks = 0;
+/* Thread-local storage, used only for the private testing hooks below */
+#if defined(_MSC_VER)
+#define MS_THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define MS_THREAD_LOCAL __thread
+#else
+#define MS_THREAD_LOCAL _Thread_local
+#endif
+
+/* Private testing hooks (see `_testing_dupkeys_constant_hash`). Both are
+ * thread-local, so they're race free on free-threaded builds and only affect
+ * decodes running on the thread that set them. The hash setting is read once
+ * when an object starts tracking names (`DupSet_begin`), so changing it while
+ * a decode is in progress (e.g. from a hook) never changes the hash function
+ * of a table that already holds names. */
+static MS_THREAD_LOCAL int ms_dupkeys_constant_hash = 0;
+static MS_THREAD_LOCAL Py_ssize_t ms_dupkeys_tree_fallbacks = 0;
 
 typedef struct DupTreeNode {
     Py_ssize_t left;
@@ -19206,6 +19240,7 @@ typedef struct DupSet {
     DupTreeNode *tree;       /* tree mode: one node per name, by index */
     Py_ssize_t tree_capacity;
     Py_ssize_t tree_root;
+    int constant_hash;       /* testing only: fixed when the set starts */
 } DupSet;
 
 static MS_INLINE void
@@ -19219,6 +19254,7 @@ DupSet_begin(JSONDecoderState *self, DupSet *ds) {
     ds->tree = NULL;
     ds->tree_capacity = 0;
     ds->tree_root = -1;
+    ds->constant_hash = ms_dupkeys_constant_hash;
 }
 
 /* Release a set, popping its names. Safe to call after any error. */
@@ -19277,8 +19313,8 @@ ms_dup_grow_array(
 
 /* Top 32 bits of Python's keyed hash of the name bytes */
 static MS_INLINE uint32_t
-dup_name_hash32(const char *name, Py_ssize_t size) {
-    if (MS_UNLIKELY(ms_dupkeys_constant_hash)) return 0x9e3779b9u;
+dup_name_hash32(DupSet *ds, const char *name, Py_ssize_t size) {
+    if (MS_UNLIKELY(ds->constant_hash)) return 0x9e3779b9u;
 #if PY314_PLUS
     Py_uhash_t h = (Py_uhash_t)Py_HashBuffer(name, size);
 #else
@@ -19470,7 +19506,7 @@ DupSet_rebuild_table(JSONDecoderState *self, DupSet *ds, int log2cap) {
         for (Py_ssize_t j = 0; ok && j < ds->count; j++) {
             Py_ssize_t size;
             const char *name = DupSet_name(self, ds, j, &size);
-            uint64_t v = ((uint64_t)dup_name_hash32(name, size) << 32) | (uint64_t)(j + 1);
+            uint64_t v = ((uint64_t)dup_name_hash32(ds, name, size) << 32) | (uint64_t)(j + 1);
             ok = DupSet_place(ds, slots, log2cap, v);
         }
     }
@@ -19515,7 +19551,7 @@ DupSet_table_add(JSONDecoderState *self, DupSet *ds, Py_ssize_t index) {
 
     Py_ssize_t size;
     const char *name = DupSet_name(self, ds, index, &size);
-    uint32_t hash = dup_name_hash32(name, size);
+    uint32_t hash = dup_name_hash32(ds, name, size);
     size_t mask = ((size_t)1 << ds->log2cap) - 1;
     size_t i = (size_t)(hash >> (32 - ds->log2cap));
     uint64_t v;
@@ -23994,8 +24030,9 @@ msgspec_convert(PyObject *self, PyObject *args, PyObject *kwargs)
  * Module Setup                                                          *
  *************************************************************************/
 
-/* Private testing hooks for forbid_duplicate_keys. Not part of the public API
- * and not thread safe. */
+/* Private testing hooks for forbid_duplicate_keys. Not part of the public API.
+ * Their state is thread-local: they only affect (and report on) decodes running
+ * on the calling thread. */
 static PyObject *
 msgspec_testing_dupkeys_constant_hash(PyObject *self, PyObject *arg) {
     int enable = PyObject_IsTrue(arg);
@@ -24028,13 +24065,14 @@ static struct PyMethodDef msgspec_methods[] = {
         "_testing_dupkeys_constant_hash",
         (PyCFunction) msgspec_testing_dupkeys_constant_hash, METH_O,
         "Testing only: give every member name the same hash in "
-        "forbid_duplicate_keys tracking. Returns the previous setting.",
+        "forbid_duplicate_keys tracking, for objects that start tracking on "
+        "the calling thread from now on. Returns the previous setting.",
     },
     {
         "_testing_dupkeys_tree_fallbacks",
         (PyCFunction) msgspec_testing_dupkeys_tree_fallbacks, METH_NOARGS,
-        "Testing only: the number of objects whose forbid_duplicate_keys "
-        "tracking fell back to tree mode.",
+        "Testing only: the number of objects on the calling thread whose "
+        "forbid_duplicate_keys tracking fell back to tree mode.",
     },
     {
         "_testing_dupkeys_grow_capacity",
