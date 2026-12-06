@@ -738,7 +738,8 @@ ms_get_annotate_from_class_namespace(PyObject *namespace) {
 #define PATH_ELLIPSIS -1
 #define PATH_STR -2
 #define PATH_KEY -3
-/* `object` points to a `PathCStr` (a utf-8 key name that has no Python str) */
+/* `object` points to a `PathCStr`: the decoded name of an object member that
+ * isn't a known field (only used with `forbid_duplicate_keys`) */
 #define PATH_CSTR -4
 
 typedef struct PathNode {
@@ -747,8 +748,12 @@ typedef struct PathNode {
     PyObject *object;
 } PathNode;
 
+/* A decoded member name stored at `*base + offset`. The base is read only
+ * when an error message is built, since the storage may move while decoding
+ * the member's value. */
 typedef struct PathCStr {
-    const char *buf;
+    char *const *base;
+    Py_ssize_t offset;
     Py_ssize_t size;
 } PathCStr;
 
@@ -788,16 +793,23 @@ PathNode_ErrSuffix(PathNode *path) {
 
     while (path != NULL) {
         if (path->index == PATH_CSTR) {
+            /* An arbitrary member name, rendered unambiguously as a quoted
+             * subscript: `$['a.b']`, `$['']`, `$['\n']`. Bytes that aren't
+             * valid UTF-8 are shown as escaped surrogates (`'\udcff'`). */
             PathCStr *cstr = (PathCStr *)(path->object);
             PyObject *name = PyUnicode_DecodeUTF8(
-                cstr->buf, cstr->size, "backslashreplace"
+                *(cstr->base) + cstr->offset, cstr->size, "surrogateescape"
             );
             if (name == NULL) goto cleanup;
-            bool ok = (
-                strbuilder_extend_literal(&parts, ".") &&
-                strbuilder_extend_unicode(&parts, name)
-            );
+            PyObject *name_repr = PyObject_Repr(name);
             Py_DECREF(name);
+            if (name_repr == NULL) goto cleanup;
+            bool ok = (
+                strbuilder_extend_literal(&parts, "[") &&
+                strbuilder_extend_unicode(&parts, name_repr) &&
+                strbuilder_extend_literal(&parts, "]")
+            );
+            Py_DECREF(name_repr);
             if (!ok) goto cleanup;
         }
         else if (path->object != NULL) {
@@ -17386,6 +17398,13 @@ msgspec_msgpack_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, 
  * JSON Decoder                                                          *
  *************************************************************************/
 
+/* A copy of a decoded object member name, stored at `offset` in
+ * `JSONDecoderState.dup_arena` (only used with `forbid_duplicate_keys`) */
+typedef struct DupName {
+    Py_ssize_t offset;
+    Py_ssize_t size;
+} DupName;
+
 typedef struct JSONDecoderState {
     /* Configuration */
     TypeNode *type;
@@ -17398,6 +17417,16 @@ typedef struct JSONDecoderState {
     unsigned char *scratch;
     Py_ssize_t scratch_capacity;
     Py_ssize_t scratch_len;
+
+    /* Member names of the objects currently being decoded, used only with
+     * `forbid_duplicate_keys`. Objects nest, so these are stacks: each open
+     * object owns the names at the top (see `DupSet`). */
+    DupName *dup_names;
+    Py_ssize_t dup_names_len;
+    Py_ssize_t dup_names_capacity;
+    char *dup_arena;
+    Py_ssize_t dup_arena_len;
+    Py_ssize_t dup_arena_capacity;
 
     /* Per-message attributes */
     PyObject *buffer_obj;
@@ -17450,12 +17479,14 @@ PyDoc_STRVAR(JSONDecoder__doc__,
 "    decoded as python floats. Specifying ``float_hook=decimal.Decimal``\n"
 "    will decode all untyped JSON floats as decimals instead.\n"
 "forbid_duplicate_keys : bool, optional\n"
-"    Whether to reject JSON objects that contain the same key more than once.\n"
-"    Keys are compared after decoding escapes, so ``\"a\"`` and ``\"\\u0061\"``\n"
-"    are duplicates. Applies to every object in the message, including keys\n"
-"    and values that are otherwise ignored (e.g. unknown ``Struct`` fields).\n"
-"    If True, a duplicate key raises a ``ValidationError``. Default is False,\n"
-"    where the last occurrence of a key wins.\n"
+"    Whether to reject JSON objects that repeat a member name. Names are\n"
+"    compared as decoded JSON strings, after escapes are processed and before\n"
+"    any conversion to a typed key: ``\"a\"`` and ``\"\\u0061\"`` are the same\n"
+"    name, while ``\"0\"`` and ``\"-0\"`` stay distinct even when decoding into\n"
+"    ``dict[int, ...]``. Every object in the message is checked, including\n"
+"    ignored fields and values decoded as ``Raw``. A repeated name raises a\n"
+"    ``ValidationError`` when it is read, before its value is decoded. Default\n"
+"    is False, where repeated names are not detected.\n"
 );
 static int
 JSONDecoder_init(JSONDecoder *self, PyObject *args, PyObject *kwds)
@@ -18344,14 +18375,12 @@ json_decode_dict_key_fallback(
     }
 }
 
-static PyObject *
-json_decode_dict_key(JSONDecoderState *self, TypeNode *type, PathNode *path) {
-    bool is_ascii = true;
-    char *view = NULL;
-    Py_ssize_t size;
-
-    size = json_decode_string_view(self, &view, &is_ascii);
-    if (size < 0) return NULL;
+/* Convert an already parsed key string to a dict key of type `type` */
+static MS_INLINE PyObject *
+json_decode_dict_key_from_view(
+    JSONDecoderState *self, char *view, Py_ssize_t size, bool is_ascii,
+    TypeNode *type, PathNode *path
+) {
 #ifndef Py_GIL_DISABLED
     bool is_str = type->types == MS_TYPE_ANY || type->types == MS_TYPE_STR;
     bool cacheable = is_str && is_ascii && size > 0 && size <= STRING_CACHE_MAX_STRING_LENGTH;
@@ -18385,6 +18414,17 @@ json_decode_dict_key(JSONDecoderState *self, TypeNode *type, PathNode *path) {
 #else
     return json_decode_dict_key_fallback(self, view, size, is_ascii, type, path);
 #endif
+}
+
+static PyObject *
+json_decode_dict_key(JSONDecoderState *self, TypeNode *type, PathNode *path) {
+    bool is_ascii = true;
+    char *view = NULL;
+    Py_ssize_t size;
+
+    size = json_decode_string_view(self, &view, &is_ascii);
+    if (size < 0) return NULL;
+    return json_decode_dict_key_from_view(self, view, size, is_ascii, type, path);
 }
 
 static PyObject *
@@ -18910,9 +18950,9 @@ end_integer:
     return 0;
 
 error_not_int:
-    /* Use skip to catch malformed JSON */
+    /* Use skip to catch malformed JSON (and duplicate keys, if forbidden) */
     self->input_pos = orig_input_pos;
-    if (json_skip(self) < 0) return -1;
+    if (json_skip_at(self, path) < 0) return -1;
 
     ms_error_with_path("Expected `int`%U", path);
     return -1;
@@ -18923,8 +18963,8 @@ json_decode_cstr(JSONDecoderState *self, char **out, PathNode *path) {
     unsigned char c;
     if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) return -1;
     if (c != '"') {
-        /* Use skip to catch malformed JSON */
-        if (json_skip(self) < 0) return -1;
+        /* Use skip to catch malformed JSON (and duplicate keys, if forbidden) */
+        if (json_skip_at(self, path) < 0) return -1;
         /* JSON is valid but the wrong type */
         ms_error_with_path("Expected `str`%U", path);
         return -1;
@@ -19108,164 +19148,397 @@ json_decode_array(
 }
 
 /*************************************************************************
- * Duplicate key detection (forbid_duplicate_keys=True)                  *
+ * Duplicate member names (forbid_duplicate_keys=True)                   *
  *************************************************************************/
 
-/* A per-object set of decoded key names, used for keys that don't map to a
- * known field (and for every key in skipped objects). No Python objects are
- * allocated. Names that are verbatim in the input (no escapes) are stored as
- * (offset, size) into the input buffer; names containing escapes are decoded
- * into scratch space, so they're copied into a small per-set `owned` buffer.
+/* With `forbid_duplicate_keys=True` every JSON object read by the decoder
+ * (decoded, ignored, skipped or kept as `Raw`) tracks the member names it has
+ * seen in a `DupSet`. Names are compared as decoded JSON strings (UTF-8 bytes
+ * after escape processing), independent of what a name maps to: a field, a
+ * converted dict key, or nothing at all. A repeated name is refused as soon
+ * as it has been read, before its ':' and value.
  *
- * - The first `MS_DUPSET_INLINE` names are kept in an inline array and
- *   compared linearly (no hashing, no allocation).
- * - Up to `MS_DUPSET_TABLE_MAX` names are kept in an open-addressing hash
- *   table (murmur2, linear probing, load factor <= 0.5). The table stays small
- *   enough to be cache resident.
- * - Names past that are still checked against the table immediately, and are
- *   also appended to a `deferred` array of (hash, index). When the object
- *   ends, `DupSet_finish` radix sorts that array by hash and compares names
- *   with equal hashes. This keeps huge objects linear time with sequential
- *   memory access, instead of a cache miss per key in a huge table.
+ * Storage. Every name is copied into `JSONDecoderState.dup_arena`, so stored
+ * names never alias the input buffer (which a callback could mutate) or the
+ * scratch buffer. Objects nest, so the names of all open objects share one
+ * stack; a `DupSet` owns the names at the top and pops them when its object
+ * ends. Positions are stored as offsets, since the stacks may be reallocated.
  *
- * Names are compared as decoded utf-8 bytes. Since utf-8 is a unique encoding
- * this is the same as comparing decoded text for all valid keys; keys with
- * invalid utf-8 (only possible for keys that are never decoded to `str`) are
- * compared bytewise. */
+ * Lookup has three modes, chosen per object:
+ * - inline: the first `MS_DUP_INLINE` names are compared linearly.
+ * - table: an open-addressing hash table with linear probing, load <= 1/2.
+ *   Names are hashed with Python's keyed, per-process randomized hash
+ *   (`Py_HashBuffer`, the hash used for `bytes`), so collisions can't be
+ *   chosen by the sender. Each slot packs 32 bits of the hash with the
+ *   name's index. The home slot comes from the top hash bits, so growing the
+ *   table reinserts names in (nearly) sequential order.
+ * - tree: a left-leaning red-black tree ordered by (size, bytes), with a
+ *   deterministic O(log n) bound per name.
+ * Table mode charges one unit of work per probe step (plus the bytes of any
+ * name comparison) and switches the object to tree mode once the total work
+ * exceeds `MS_DUP_WORK_LIMIT(count)`, a bound that well-distributed hashes
+ * stay far below. Tree mode is also used past `MS_DUP_TABLE_MAX` names, so
+ * the packed slot index can't overflow. Worst-case work per object is
+ * therefore O(B log n) for n names totalling B bytes, whatever the hashes. */
 
-#define MS_DUPSET_INLINE 8
-#define MS_DUPSET_TABLE_MAX 16384
+#define MS_DUP_INLINE 8
+#define MS_DUP_TABLE_MAX ((Py_ssize_t)1 << 30)
+#define MS_DUP_TABLE_MIN_LOG2 5
 
-typedef struct DupKey {
-    Py_ssize_t pos;     /* >= 0: offset into input; < 0: -(offset + 1) into owned */
-    Py_ssize_t size;
-} DupKey;
+/* Testing hooks (see `_testing_dupkeys_constant_hash`). Not thread safe; only
+ * the test suite changes them. */
+static int ms_dupkeys_constant_hash = 0;
+static Py_ssize_t ms_dupkeys_tree_fallbacks = 0;
+
+typedef struct DupTreeNode {
+    Py_ssize_t left;
+    Py_ssize_t right;
+    int red;
+} DupTreeNode;
 
 typedef struct DupSet {
-    Py_ssize_t count;
-    Py_ssize_t entries_capacity;
-    DupKey *entries;      /* inline_entries, or heap once count > INLINE */
-    uint64_t *slots;      /* (hash << 32) | (entry index + 1); 0 is empty */
-    size_t slots_mask;    /* nslots - 1 */
-    uint64_t *deferred;   /* (hash << 32) | entry index, for entries >= TABLE_MAX */
-    Py_ssize_t deferred_len;
-    Py_ssize_t deferred_capacity;
-    unsigned char *owned;
-    Py_ssize_t owned_len;
-    Py_ssize_t owned_capacity;
-    DupKey inline_entries[MS_DUPSET_INLINE];
+    Py_ssize_t names_start;  /* index of this object's first name */
+    Py_ssize_t arena_start;  /* arena offset of this object's first name */
+    Py_ssize_t count;        /* number of names in this object */
+    uint64_t *slots;         /* table mode: (hash32 << 32) | (index + 1), 0 if empty */
+    int log2cap;             /* table mode: log2 of the number of slots */
+    size_t work;             /* table mode: probe work so far */
+    DupTreeNode *tree;       /* tree mode: one node per name, by index */
+    Py_ssize_t tree_capacity;
+    Py_ssize_t tree_root;
 } DupSet;
 
 static MS_INLINE void
-DupSet_init(DupSet *ds) {
+DupSet_begin(JSONDecoderState *self, DupSet *ds) {
+    ds->names_start = self->dup_names_len;
+    ds->arena_start = self->dup_arena_len;
     ds->count = 0;
-    ds->entries_capacity = MS_DUPSET_INLINE;
-    ds->entries = ds->inline_entries;
     ds->slots = NULL;
-    ds->slots_mask = 0;
-    ds->deferred = NULL;
-    ds->deferred_len = 0;
-    ds->deferred_capacity = 0;
-    ds->owned = NULL;
-    ds->owned_len = 0;
-    ds->owned_capacity = 0;
+    ds->log2cap = 0;
+    ds->work = 0;
+    ds->tree = NULL;
+    ds->tree_capacity = 0;
+    ds->tree_root = -1;
 }
 
+/* Release a set, popping its names. Safe to call after any error. */
 static MS_INLINE void
-DupSet_free(DupSet *ds) {
-    if (ds->entries != ds->inline_entries) PyMem_Free(ds->entries);
-    PyMem_Free(ds->slots);
-    PyMem_Free(ds->deferred);
-    PyMem_Free(ds->owned);
+DupSet_end(JSONDecoderState *self, DupSet *ds) {
+    if (ds->slots != NULL) PyMem_Free(ds->slots);
+    if (ds->tree != NULL) PyMem_Free(ds->tree);
+    self->dup_names_len = ds->names_start;
+    self->dup_arena_len = ds->arena_start;
+}
+
+static void
+json_dup_state_free(JSONDecoderState *self) {
+    PyMem_Free(self->dup_names);
+    PyMem_Free(self->dup_arena);
+    self->dup_names = NULL;
+    self->dup_arena = NULL;
+}
+
+/* The capacity to grow an array of `itemsize` byte items with `capacity`
+ * items to, so it holds at least `required` items: double it (at least 16),
+ * capped so the size in bytes stays <= PY_SSIZE_T_MAX. Every computation is
+ * checked, for any width of `Py_ssize_t` and `size_t`. Returns -1 if
+ * `required` items can't be represented. */
+static Py_ssize_t
+ms_dup_grow_capacity(Py_ssize_t capacity, Py_ssize_t required, size_t itemsize) {
+    if (itemsize == 0 || capacity < 0 || required < 0) return -1;
+    Py_ssize_t max_items = (Py_ssize_t)((size_t)PY_SSIZE_T_MAX / itemsize);
+    if (required > max_items) return -1;
+    Py_ssize_t new_cap = (capacity > max_items / 2) ? max_items : Py_MAX(capacity * 2, 16);
+    if (new_cap > max_items) new_cap = max_items;
+    if (new_cap < required) new_cap = required;
+    return new_cap;
+}
+
+/* Grow an array to hold at least `required` items (see
+ * `ms_dup_grow_capacity`). Returns the new buffer and updates `*capacity`, or
+ * returns NULL with a MemoryError set (the old buffer is left untouched). */
+static MS_NOINLINE void *
+ms_dup_grow_array(
+    void *buf, Py_ssize_t *capacity, Py_ssize_t required, size_t itemsize
+) {
+    Py_ssize_t new_cap = ms_dup_grow_capacity(*capacity, required, itemsize);
+    if (new_cap < 0) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    void *out = PyMem_Realloc(buf, (size_t)new_cap * itemsize);
+    if (out == NULL) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    *capacity = new_cap;
+    return out;
+}
+
+/* Top 32 bits of Python's keyed hash of the name bytes */
+static MS_INLINE uint32_t
+dup_name_hash32(const char *name, Py_ssize_t size) {
+    if (MS_UNLIKELY(ms_dupkeys_constant_hash)) return 0x9e3779b9u;
+#if PY314_PLUS
+    Py_uhash_t h = (Py_uhash_t)Py_HashBuffer(name, size);
+#else
+    Py_uhash_t h = (Py_uhash_t)_Py_HashBytes(name, size);
+#endif
+    return (uint32_t)(h >> (8 * sizeof(Py_uhash_t) - 32));
 }
 
 static MS_INLINE const char *
-DupSet_key_ptr(JSONDecoderState *self, DupSet *ds, DupKey *e) {
-    if (e->pos >= 0) return (const char *)(self->input_start + e->pos);
-    return (const char *)(ds->owned + (-(e->pos) - 1));
+DupSet_name(JSONDecoderState *self, DupSet *ds, Py_ssize_t index, Py_ssize_t *size) {
+    DupName *n = self->dup_names + ds->names_start + index;
+    *size = n->size;
+    return self->dup_arena + n->offset;
 }
+
+/* Order names by size, then bytes */
+static MS_INLINE int
+dup_name_compare(const char *a, Py_ssize_t a_size, const char *b, Py_ssize_t b_size) {
+    if (a_size != b_size) return a_size < b_size ? -1 : 1;
+    return memcmp(a, b, (size_t)a_size);
+}
+
+/* The table-mode work allowed for an object with `count` names: probe steps
+ * plus compared bytes / 16. Saturates rather than overflowing. */
+static MS_INLINE size_t
+MS_DUP_WORK_LIMIT(Py_ssize_t count) {
+    size_t n = (size_t)count;
+    if (n > (SIZE_MAX - 1024) / 16) return SIZE_MAX;
+    return 16 * n + 1024;
+}
+
+/* Charge `cost` units of table-mode work. Returns true if that exceeds the
+ * limit (the work is then left unchanged). */
+static MS_INLINE bool
+DupSet_charge(DupSet *ds, size_t cost) {
+    size_t limit = MS_DUP_WORK_LIMIT(ds->count);
+    if (ds->work > limit || cost > limit - ds->work) return true;
+    ds->work += cost;
+    return false;
+}
+
+/* ---- tree mode ---- */
 
 static MS_INLINE bool
-DupSet_key_equal(
-    JSONDecoderState *self, DupSet *ds, DupKey *e, const char *key, Py_ssize_t size
+DupTree_is_red(DupTreeNode *nodes, Py_ssize_t h) {
+    return h >= 0 && nodes[h].red;
+}
+
+/* Insert name `index` into the subtree rooted at `h`, returning the new
+ * subtree root. Sets `*found` (and leaves the tree unchanged) if an equal
+ * name is already present. Recursion depth is <= 2 log2(n). */
+static Py_ssize_t
+DupTree_insert(
+    JSONDecoderState *self, DupSet *ds, Py_ssize_t h,
+    Py_ssize_t index, const char *name, Py_ssize_t size, bool *found
 ) {
-    return e->size == size && memcmp(DupSet_key_ptr(self, ds, e), key, size) == 0;
-}
-
-static MS_INLINE void
-DupSet_slot_insert(DupSet *ds, uint32_t hash, uint64_t idx1) {
-    size_t i = hash & ds->slots_mask;
-    while (ds->slots[i] != 0) {
-        i = (i + 1) & ds->slots_mask;
+    DupTreeNode *nodes = ds->tree;
+    if (h < 0) {
+        nodes[index].left = -1;
+        nodes[index].right = -1;
+        nodes[index].red = 1;
+        return index;
     }
-    ds->slots[i] = ((uint64_t)hash << 32) | idx1;
+    Py_ssize_t other_size;
+    const char *other = DupSet_name(self, ds, h, &other_size);
+    int cmp = dup_name_compare(name, size, other, other_size);
+    if (cmp == 0) {
+        *found = true;
+        return h;
+    }
+    if (cmp < 0) {
+        Py_ssize_t child = DupTree_insert(self, ds, nodes[h].left, index, name, size, found);
+        if (*found) return h;
+        nodes[h].left = child;
+    }
+    else {
+        Py_ssize_t child = DupTree_insert(self, ds, nodes[h].right, index, name, size, found);
+        if (*found) return h;
+        nodes[h].right = child;
+    }
+    if (DupTree_is_red(nodes, nodes[h].right) && !DupTree_is_red(nodes, nodes[h].left)) {
+        /* rotate left */
+        Py_ssize_t x = nodes[h].right;
+        nodes[h].right = nodes[x].left;
+        nodes[x].left = h;
+        nodes[x].red = nodes[h].red;
+        nodes[h].red = 1;
+        h = x;
+    }
+    if (DupTree_is_red(nodes, nodes[h].left) &&
+        DupTree_is_red(nodes, nodes[nodes[h].left].left)) {
+        /* rotate right */
+        Py_ssize_t x = nodes[h].left;
+        nodes[h].left = nodes[x].right;
+        nodes[x].right = h;
+        nodes[x].red = nodes[h].red;
+        nodes[h].red = 1;
+        h = x;
+    }
+    if (DupTree_is_red(nodes, nodes[h].left) && DupTree_is_red(nodes, nodes[h].right)) {
+        /* flip colors */
+        nodes[h].red = 1;
+        nodes[nodes[h].left].red = 0;
+        nodes[nodes[h].right].red = 0;
+    }
+    return h;
 }
 
+/* Add name `index` (== ds->count) in tree mode. Returns 1 if it repeats an
+ * earlier name, 0 if added, -1 on error. */
+static int
+DupSet_tree_add(JSONDecoderState *self, DupSet *ds, Py_ssize_t index) {
+    if (index >= ds->tree_capacity) {
+        DupTreeNode *tree = ms_dup_grow_array(
+            ds->tree, &(ds->tree_capacity), index + 1, sizeof(DupTreeNode)
+        );
+        if (tree == NULL) return -1;
+        ds->tree = tree;
+    }
+    Py_ssize_t size;
+    const char *name = DupSet_name(self, ds, index, &size);
+    bool found = false;
+    Py_ssize_t root = DupTree_insert(self, ds, ds->tree_root, index, name, size, &found);
+    if (found) return 1;
+    ds->tree_root = root;
+    ds->tree[root].red = 0;
+    return 0;
+}
+
+/* Switch to tree mode, inserting the `ds->count` names added so far (which
+ * are known to be distinct) */
 static MS_NOINLINE int
-DupSet_resize_slots(JSONDecoderState *self, DupSet *ds, size_t nslots) {
-    uint64_t *old = ds->slots;
-    size_t old_n = old == NULL ? 0 : ds->slots_mask + 1;
+DupSet_to_tree(JSONDecoderState *self, DupSet *ds) {
+    if (ds->slots != NULL) {
+        PyMem_Free(ds->slots);
+        ds->slots = NULL;
+    }
+    ms_dupkeys_tree_fallbacks++;
+    ds->tree_root = -1;
+    for (Py_ssize_t i = 0; i < ds->count; i++) {
+        if (DupSet_tree_add(self, ds, i) < 0) return -1;
+    }
+    return 0;
+}
+
+/* ---- table mode ---- */
+
+/* Allocate a zeroed table of 2**log2cap slots */
+static uint64_t *
+DupSet_alloc_slots(int log2cap) {
+    if (log2cap >= (int)(8 * sizeof(size_t)) - 1) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    size_t nslots = (size_t)1 << log2cap;
+    if (nslots > (size_t)PY_SSIZE_T_MAX / sizeof(uint64_t)) {
+        PyErr_NoMemory();
+        return NULL;
+    }
     uint64_t *slots = PyMem_Calloc(nslots, sizeof(uint64_t));
-    if (slots == NULL) {
-        PyErr_NoMemory();
-        return -1;
+    if (slots == NULL) PyErr_NoMemory();
+    return slots;
+}
+
+/* Place a packed slot value in a table being (re)built, where all names are
+ * distinct. Returns false if the work limit was exceeded. */
+static MS_INLINE bool
+DupSet_place(DupSet *ds, uint64_t *slots, int log2cap, uint64_t v) {
+    size_t mask = ((size_t)1 << log2cap) - 1;
+    size_t i = (size_t)((uint32_t)(v >> 32) >> (32 - log2cap));
+    while (slots[i] != 0) {
+        if (DupSet_charge(ds, 1)) return false;
+        i = (i + 1) & mask;
     }
+    slots[i] = v;
+    return true;
+}
+
+/* Build a table of 2**log2cap slots holding the `ds->count` names added so
+ * far. Returns 0 on success, 1 if the work limit was exceeded (the set has
+ * then switched to tree mode), -1 on error. */
+static MS_NOINLINE int
+DupSet_rebuild_table(JSONDecoderState *self, DupSet *ds, int log2cap) {
+    uint64_t *slots = DupSet_alloc_slots(log2cap);
+    if (slots == NULL) return -1;
+    bool ok = true;
+    if (ds->slots == NULL) {
+        /* Promoting from inline mode, hash the existing names */
+        for (Py_ssize_t j = 0; ok && j < ds->count; j++) {
+            Py_ssize_t size;
+            const char *name = DupSet_name(self, ds, j, &size);
+            uint64_t v = ((uint64_t)dup_name_hash32(name, size) << 32) | (uint64_t)(j + 1);
+            ok = DupSet_place(ds, slots, log2cap, v);
+        }
+    }
+    else {
+        size_t old_n = (size_t)1 << ds->log2cap;
+        for (size_t j = 0; ok && j < old_n; j++) {
+            uint64_t v = ds->slots[j];
+            if (v != 0) ok = DupSet_place(ds, slots, log2cap, v);
+        }
+    }
+    if (!ok) {
+        PyMem_Free(slots);
+        if (DupSet_to_tree(self, ds) < 0) return -1;
+        return 1;
+    }
+    PyMem_Free(ds->slots);
     ds->slots = slots;
-    ds->slots_mask = nslots - 1;
-    if (old == NULL) {
-        /* Promoting from the inline array, hash all existing entries */
-        for (Py_ssize_t j = 0; j < ds->count; j++) {
-            DupKey *e = ds->entries + j;
-            uint32_t h = murmur2(DupSet_key_ptr(self, ds, e), e->size);
-            DupSet_slot_insert(ds, h, (uint64_t)j + 1);
-        }
-    }
-    else {
-        for (size_t j = 0; j < old_n; j++) {
-            uint64_t v = old[j];
-            if (v != 0) DupSet_slot_insert(ds, (uint32_t)(v >> 32), v & 0xFFFFFFFFull);
-        }
-        PyMem_Free(old);
-    }
+    ds->log2cap = log2cap;
     return 0;
 }
 
-static MS_NOINLINE int
-DupSet_grow(void **buf, Py_ssize_t *capacity, Py_ssize_t itemsize, void *inline_buf, Py_ssize_t len) {
-    Py_ssize_t cap = Py_MAX(*capacity * 2, 64);
-    void *out;
-    if (*buf == inline_buf) {
-        out = PyMem_Malloc(cap * itemsize);
-        if (out != NULL && len > 0) memcpy(out, inline_buf, len * itemsize);
+/* Add name `index` (== ds->count, already stored) in table mode, building or
+ * growing the table first if needed. Returns 1 if it repeats an earlier name,
+ * 0 if added, -1 on error. Falls back to tree mode if the work limit is
+ * exceeded. */
+static int
+DupSet_table_add(JSONDecoderState *self, DupSet *ds, Py_ssize_t index) {
+    if (MS_UNLIKELY(index >= MS_DUP_TABLE_MAX)) {
+        if (DupSet_to_tree(self, ds) < 0) return -1;
+        return DupSet_tree_add(self, ds, index);
     }
-    else {
-        out = PyMem_Realloc(*buf, cap * itemsize);
+    /* Keep the load factor <= 1/2. `index` < 2**30, so log2cap <= 31 */
+    if (MS_UNLIKELY(
+        ds->slots == NULL ||
+        (size_t)index + 1 > (((size_t)1 << ds->log2cap) >> 1)
+    )) {
+        int log2cap = ds->slots == NULL ? MS_DUP_TABLE_MIN_LOG2 : ds->log2cap + 1;
+        int status = DupSet_rebuild_table(self, ds, log2cap);
+        if (status < 0) return -1;
+        if (status > 0) return DupSet_tree_add(self, ds, index);
     }
-    if (out == NULL) {
-        PyErr_NoMemory();
-        return -1;
-    }
-    *buf = out;
-    *capacity = cap;
-    return 0;
-}
 
-static MS_NOINLINE int
-DupSet_own(DupSet *ds, const char *key, Py_ssize_t size, Py_ssize_t *pos) {
-    Py_ssize_t required = ds->owned_len + size;
-    if (required > ds->owned_capacity) {
-        Py_ssize_t cap = Py_MAX(64, required * 2);
-        unsigned char *owned = PyMem_Realloc(ds->owned, cap);
-        if (owned == NULL) {
-            PyErr_NoMemory();
-            return -1;
+    Py_ssize_t size;
+    const char *name = DupSet_name(self, ds, index, &size);
+    uint32_t hash = dup_name_hash32(name, size);
+    size_t mask = ((size_t)1 << ds->log2cap) - 1;
+    size_t i = (size_t)(hash >> (32 - ds->log2cap));
+    uint64_t v;
+    while ((v = ds->slots[i]) != 0) {
+        size_t cost = 1;
+        bool compare = false;
+        Py_ssize_t other_size = 0;
+        const char *other = NULL;
+        if ((uint32_t)(v >> 32) == hash) {
+            other = DupSet_name(self, ds, (Py_ssize_t)(v & 0xFFFFFFFFu) - 1, &other_size);
+            if (other_size == size) {
+                compare = true;
+                cost += (size_t)size / 16;
+            }
         }
-        ds->owned = owned;
-        ds->owned_capacity = cap;
+        if (MS_UNLIKELY(DupSet_charge(ds, cost))) {
+            if (DupSet_to_tree(self, ds) < 0) return -1;
+            return DupSet_tree_add(self, ds, index);
+        }
+        if (compare && memcmp(name, other, (size_t)size) == 0) return 1;
+        i = (i + 1) & mask;
     }
-    memcpy(ds->owned + ds->owned_len, key, size);
-    *pos = -(ds->owned_len + 1);
-    ds->owned_len += size;
+    ds->slots[i] = ((uint64_t)hash << 32) | (uint64_t)(index + 1);
     return 0;
 }
 
@@ -19278,199 +19551,85 @@ ms_error_duplicate_key(const char *key, Py_ssize_t size, PathNode *path) {
     return -1;
 }
 
-/* Add `key` to the set. Returns 0 on success, -1 on error (including a
- * duplicate key, which raises a ValidationError at `path`). On success
- * `stable` (if not NULL) is set to a copy of the key that remains valid
- * until the next call to `DupSet_add` on this set. */
+/* Record member name `key` in `ds`. Raises a ValidationError (at the object's
+ * `path`) if the object already has a member with that name. Returns 0 on
+ * success, -1 on error. On success, if `name_path` is not NULL it's set to
+ * refer to the stored copy of the name. */
 static int
 DupSet_add(
     JSONDecoderState *self, DupSet *ds, const char *key, Py_ssize_t size,
-    PathNode *path, const char **stable
+    PathNode *path, PathCStr *name_path
 ) {
-    Py_ssize_t count = ds->count;
-
-    if (count < MS_DUPSET_INLINE) {
-        for (Py_ssize_t j = 0; j < count; j++) {
-            if (DupSet_key_equal(self, ds, ds->entries + j, key, size)) {
-                return ms_error_duplicate_key(key, size, path);
-            }
-        }
-    }
-    else {
-        if (MS_UNLIKELY(count >= 0xFFFFFFFE)) {
-            PyErr_SetString(PyExc_MemoryError, "Too many keys for duplicate detection");
+    /* Push a copy of the name onto the shared stacks */
+    if (MS_UNLIKELY(self->dup_names_len >= self->dup_names_capacity)) {
+        if (self->dup_names_len == PY_SSIZE_T_MAX) {
+            PyErr_NoMemory();
             return -1;
         }
-        bool in_table = count < MS_DUPSET_TABLE_MAX;
-        if (MS_UNLIKELY(
-            ds->slots == NULL ||
-            (in_table && (size_t)(count + 1) * 2 > ds->slots_mask + 1)
-        )) {
-            size_t nslots = ds->slots == NULL ? 64 : (ds->slots_mask + 1) * 2;
-            if (DupSet_resize_slots(self, ds, nslots) < 0) return -1;
-        }
-        uint32_t hash = murmur2(key, size);
-        size_t i = hash & ds->slots_mask;
-        uint64_t v;
-        while ((v = ds->slots[i]) != 0) {
-            if ((uint32_t)(v >> 32) == hash) {
-                DupKey *e = ds->entries + ((v & 0xFFFFFFFFull) - 1);
-                if (DupSet_key_equal(self, ds, e, key, size)) {
-                    return ms_error_duplicate_key(key, size, path);
-                }
-            }
-            i = (i + 1) & ds->slots_mask;
-        }
-        if (MS_LIKELY(in_table)) {
-            ds->slots[i] = ((uint64_t)hash << 32) | ((uint64_t)count + 1);
-        }
-        else {
-            if (MS_UNLIKELY(ds->deferred_len == ds->deferred_capacity)) {
-                if (DupSet_grow(
-                    (void **)&(ds->deferred), &(ds->deferred_capacity),
-                    sizeof(uint64_t), NULL, ds->deferred_len) < 0
-                ) return -1;
-            }
-            ds->deferred[ds->deferred_len++] = ((uint64_t)hash << 32) | (uint64_t)count;
-        }
+        DupName *names = ms_dup_grow_array(
+            self->dup_names, &(self->dup_names_capacity),
+            self->dup_names_len + 1, sizeof(DupName)
+        );
+        if (names == NULL) return -1;
+        self->dup_names = names;
     }
+    if (MS_UNLIKELY(
+        self->dup_arena == NULL ||
+        size > self->dup_arena_capacity - self->dup_arena_len
+    )) {
+        if (size > PY_SSIZE_T_MAX - self->dup_arena_len) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        char *arena = ms_dup_grow_array(
+            self->dup_arena, &(self->dup_arena_capacity),
+            Py_MAX(self->dup_arena_len + size, 256), 1
+        );
+        if (arena == NULL) return -1;
+        self->dup_arena = arena;
+    }
+    Py_ssize_t offset = self->dup_arena_len;
+    char *name = self->dup_arena + offset;
+    if (size > 0) memcpy(name, key, (size_t)size);
+    self->dup_arena_len += size;
+    DupName *entry = self->dup_names + self->dup_names_len;
+    entry->offset = offset;
+    entry->size = size;
+    self->dup_names_len++;
 
-    if (MS_UNLIKELY(count == ds->entries_capacity)) {
-        if (DupSet_grow(
-            (void **)&(ds->entries), &(ds->entries_capacity), sizeof(DupKey),
-            ds->inline_entries, count) < 0
-        ) return -1;
-    }
-    DupKey *e = ds->entries + count;
-    e->size = size;
-    const unsigned char *ukey = (const unsigned char *)key;
-    if (ukey >= self->input_start && ukey + size <= self->input_end) {
-        e->pos = ukey - self->input_start;
-    }
-    else if (DupSet_own(ds, key, size, &(e->pos)) < 0) {
-        /* The set is only freed after an error, never queried again */
-        return -1;
-    }
-    ds->count = count + 1;
-    if (stable != NULL) *stable = DupSet_key_ptr(self, ds, e);
-    return 0;
-}
-
-/* Called once all keys of an object were added. Checks the deferred keys (if
- * any) for duplicates amongst themselves. Returns 0 if none, -1 on error. */
-static int
-DupSet_finish(JSONDecoderState *self, DupSet *ds, PathNode *path) {
-    Py_ssize_t n = ds->deferred_len;
-    if (MS_LIKELY(n < 2)) return 0;
-
-    /* LSD radix sort by the 32 bit hash (stable, so equal hashes stay in
-     * index order) */
-    uint64_t *tmp = PyMem_Malloc(n * sizeof(uint64_t));
-    if (tmp == NULL) {
-        PyErr_NoMemory();
-        return -1;
-    }
-    Py_ssize_t (*counts)[256] = PyMem_Calloc(4, 256 * sizeof(Py_ssize_t));
-    if (counts == NULL) {
-        PyMem_Free(tmp);
-        PyErr_NoMemory();
-        return -1;
-    }
-    uint64_t *src = ds->deferred, *dst = tmp;
-    for (Py_ssize_t i = 0; i < n; i++) {
-        uint64_t v = src[i];
-        counts[0][(v >> 32) & 0xFF]++;
-        counts[1][(v >> 40) & 0xFF]++;
-        counts[2][(v >> 48) & 0xFF]++;
-        counts[3][(v >> 56) & 0xFF]++;
-    }
-    for (int pass = 0; pass < 4; pass++) {
-        Py_ssize_t total = 0;
-        for (int b = 0; b < 256; b++) {
-            Py_ssize_t c = counts[pass][b];
-            counts[pass][b] = total;
-            total += c;
-        }
-        int shift = 32 + 8 * pass;
-        for (Py_ssize_t i = 0; i < n; i++) {
-            uint64_t v = src[i];
-            dst[counts[pass][(v >> shift) & 0xFF]++] = v;
-        }
-        uint64_t *t = src;
-        src = dst;
-        dst = t;
-    }
-    /* After an even number of passes the sorted data is back in `deferred` */
-    PyMem_Free(counts);
-    PyMem_Free(tmp);
-
-    /* Find the earliest (in input order) key that repeats an earlier one */
-    uint64_t *sorted = ds->deferred;
-    Py_ssize_t found = -1;
-    for (Py_ssize_t a = 0; a < n; ) {
-        Py_ssize_t b = a + 1;
-        uint64_t hash = sorted[a] >> 32;
-        while (b < n && (sorted[b] >> 32) == hash) b++;
-        for (Py_ssize_t j = a + 1; j < b; j++) {
-            Py_ssize_t idx_j = (Py_ssize_t)(sorted[j] & 0xFFFFFFFFull);
-            if (found >= 0 && idx_j >= found) continue;
-            DupKey *ej = ds->entries + idx_j;
-            const char *kj = DupSet_key_ptr(self, ds, ej);
-            for (Py_ssize_t k = a; k < j; k++) {
-                DupKey *ek = ds->entries + (sorted[k] & 0xFFFFFFFFull);
-                if (DupSet_key_equal(self, ds, ek, kj, ej->size)) {
-                    found = idx_j;
-                    break;
-                }
+    Py_ssize_t index = ds->count;
+    int found = 0;
+    if (MS_LIKELY(index < MS_DUP_INLINE && ds->slots == NULL && ds->tree == NULL)) {
+        for (Py_ssize_t j = 0; j < index; j++) {
+            Py_ssize_t other_size;
+            const char *other = DupSet_name(self, ds, j, &other_size);
+            if (other_size == size && memcmp(other, name, (size_t)size) == 0) {
+                found = 1;
+                break;
             }
         }
-        a = b;
     }
-    if (found >= 0) {
-        DupKey *e = ds->entries + found;
-        return ms_error_duplicate_key(DupSet_key_ptr(self, ds, e), e->size, path);
+    else if (ds->tree != NULL) {
+        found = DupSet_tree_add(self, ds, index);
+    }
+    else {
+        found = DupSet_table_add(self, ds, index);
+    }
+    if (MS_UNLIKELY(found != 0)) {
+        if (found < 0) return -1;
+        /* `name` may have moved if the arena grew, reload it */
+        return ms_error_duplicate_key(self->dup_arena + offset, size, path);
+    }
+    ds->count = index + 1;
+    if (name_path != NULL) {
+        name_path->base = &(self->dup_arena);
+        name_path->offset = offset;
+        name_path->size = size;
     }
     return 0;
 }
 
-/* A bitmap over known field indices, used to detect a known field being set
- * twice. Small field counts use inline storage. */
-typedef struct FieldBits {
-    uint64_t *bits;
-    uint64_t inline_bits[4];
-} FieldBits;
-
-static MS_INLINE int
-FieldBits_init(FieldBits *fb, Py_ssize_t nfields) {
-    if (nfields <= 256) {
-        memset(fb->inline_bits, 0, sizeof(fb->inline_bits));
-        fb->bits = fb->inline_bits;
-        return 0;
-    }
-    fb->bits = PyMem_Calloc((nfields + 63) / 64, sizeof(uint64_t));
-    if (fb->bits == NULL) {
-        PyErr_NoMemory();
-        return -1;
-    }
-    return 0;
-}
-
-static MS_INLINE void
-FieldBits_free(FieldBits *fb) {
-    if (fb->bits != fb->inline_bits) PyMem_Free(fb->bits);
-}
-
-/* Returns true if index was already set, then sets it */
-static MS_INLINE bool
-FieldBits_test_and_set(FieldBits *fb, Py_ssize_t index) {
-    uint64_t mask = 1ull << (index & 63);
-    uint64_t *word = fb->bits + (index >> 6);
-    bool out = (*word & mask) != 0;
-    *word |= mask;
-    return out;
-}
-
-/* Skip a value while checking every object inside it for duplicate keys.
+/* Skip a value while checking every object inside it for duplicate names.
  * Behaves exactly like `json_skip` otherwise (the same validation and the same
  * errors for malformed input). Only used when forbid_duplicate_keys=True. */
 static int json_skip_checked(JSONDecoderState *self, PathNode *path);
@@ -19520,15 +19679,12 @@ json_skip_object_checked(JSONDecoderState *self, PathNode *path) {
     unsigned char c;
     bool first = true;
     int out = -1;
-    DupSet ds;
-    DupSet_init(&ds);
+    DupSet names;
 
     self->input_pos++; /* Skip '{' */
 
-    if (Py_EnterRecursiveCall(" while deserializing an object")) {
-        DupSet_free(&ds);
-        return -1; /* cpylint-ignore */
-    }
+    if (Py_EnterRecursiveCall(" while deserializing an object")) return -1;
+    DupSet_begin(self, &names);
     while (true) {
         if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) break;
         if (c == '}') {
@@ -19548,7 +19704,8 @@ json_skip_object_checked(JSONDecoderState *self, PathNode *path) {
             break;
         }
 
-        /* Skip key, then get a view of its decoded value */
+        /* Skip key (with the same validation as `json_skip_object`), then get
+         * its decoded value */
         const char *key;
         Py_ssize_t key_size;
         if (c == '"') {
@@ -19556,7 +19713,7 @@ json_skip_object_checked(JSONDecoderState *self, PathNode *path) {
             if (json_skip_string(self) < 0) break;
             key = (const char *)(start + 1);
             key_size = self->input_pos - start - 2;
-            if (MS_UNLIKELY(memchr(key, '\\', key_size) != NULL)) {
+            if (MS_UNLIKELY(memchr(key, '\\', (size_t)key_size) != NULL)) {
                 /* Has escapes, decode into scratch (already validated) */
                 unsigned char *end = self->input_pos;
                 bool is_ascii = true;
@@ -19578,8 +19735,7 @@ json_skip_object_checked(JSONDecoderState *self, PathNode *path) {
         }
 
         PathCStr key_name;
-        if (DupSet_add(self, &ds, key, key_size, path, &(key_name.buf)) < 0) break;
-        key_name.size = key_size;
+        if (DupSet_add(self, &names, key, key_size, path, &key_name) < 0) break;
 
         /* Parse colon */
         if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) break;
@@ -19593,9 +19749,8 @@ json_skip_object_checked(JSONDecoderState *self, PathNode *path) {
         PathNode val_path = {path, PATH_CSTR, (PyObject *)&key_name};
         if (json_skip_checked(self, &val_path) < 0) break;
     }
-    if (out == 0) out = DupSet_finish(self, &ds, path);
+    DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
-    DupSet_free(&ds);
     return out;
 }
 
@@ -19614,7 +19769,7 @@ json_skip_checked(JSONDecoderState *self, PathNode *path)
 }
 
 /* Skip a value. If forbid_duplicate_keys=True, also checks every object in
- * the skipped value for duplicate keys. */
+ * the skipped value for duplicate names. */
 static int
 json_skip_at(JSONDecoderState *self, PathNode *path)
 {
@@ -19624,25 +19779,25 @@ json_skip_at(JSONDecoderState *self, PathNode *path)
     return json_skip(self);
 }
 
-static MS_NOINLINE void
-json_err_duplicate_dict_key(PyObject *key, PathNode *path) {
-    if (PyUnicode_Check(key)) {
-        ms_raise_validation_error(path, "Object contains duplicate key `%U`%U", key);
-    }
-    else {
-        ms_raise_validation_error(path, "Object contains duplicate key `%S`%U", key);
-    }
-}
+/* The object decoders below are each written once as an `MS_INLINE` `_impl`
+ * function taking a constant `check` flag, and instantiated twice: with
+ * `check = false` (the default, compiled without any duplicate tracking) and
+ * with `check = true` (forbid_duplicate_keys). The choice is made once per
+ * object. With `check`, every member name is recorded right after it's read,
+ * before the ':' and the value, so a repeated name is refused at that point
+ * whatever the member maps to. */
 
-static PyObject *
-json_decode_dict(
-    JSONDecoderState *self, TypeNode *type, TypeNode *key_type, TypeNode *val_type, PathNode *path
+static MS_INLINE PyObject *
+json_decode_dict_impl(
+    JSONDecoderState *self, TypeNode *type, TypeNode *key_type, TypeNode *val_type,
+    PathNode *path, const bool check
 ) {
     PyObject *out, *key = NULL, *val = NULL;
     unsigned char c;
     bool first = true;
     PathNode key_path = {path, PATH_KEY, NULL};
     PathNode val_path = {path, PATH_ELLIPSIS, NULL};
+    DupSet names;
 
     self->input_pos++; /* Skip '{' */
 
@@ -19653,6 +19808,7 @@ json_decode_dict(
         Py_DECREF(out);
         return NULL; /* cpylint-ignore */
     }
+    if (check) DupSet_begin(self, &names);
     while (true) {
         /* Parse '}' or ',', then peek the next character */
         if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) goto error;
@@ -19675,7 +19831,20 @@ json_decode_dict(
 
         /* Parse a string key */
         if (c == '"') {
-            key = json_decode_dict_key(self, key_type, &key_path);
+            if (check) {
+                /* Check the decoded name before converting it to a key */
+                bool is_ascii = true;
+                char *view = NULL;
+                Py_ssize_t size = json_decode_string_view(self, &view, &is_ascii);
+                if (size < 0) goto error;
+                if (DupSet_add(self, &names, view, size, path, NULL) < 0) goto error;
+                key = json_decode_dict_key_from_view(
+                    self, view, size, is_ascii, key_type, &key_path
+                );
+            }
+            else {
+                key = json_decode_dict_key(self, key_type, &key_path);
+            }
             if (key == NULL) goto error;
         }
         else if (c == '}') {
@@ -19700,16 +19869,7 @@ json_decode_dict(
         if (val == NULL) goto error;
 
         /* Add item to dict */
-        if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-            Py_ssize_t cur_size = PyDict_GET_SIZE(out);
-            if (MS_UNLIKELY(PyDict_SetItem(out, key, val) < 0))
-                goto error;
-            if (MS_UNLIKELY(PyDict_GET_SIZE(out) == cur_size)) {
-                json_err_duplicate_dict_key(key, path);
-                goto error;
-            }
-        }
-        else if (MS_UNLIKELY(PyDict_SetItem(out, key, val) < 0))
+        if (MS_UNLIKELY(PyDict_SetItem(out, key, val) < 0))
             goto error;
         Py_CLEAR(key);
         Py_CLEAR(val);
@@ -19717,15 +19877,34 @@ json_decode_dict(
 
     if (MS_UNLIKELY(!ms_passes_map_constraints(PyDict_GET_SIZE(out), type, path))) goto error;
 
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     return out;
 
 error:
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     Py_XDECREF(key);
     Py_XDECREF(val);
     Py_DECREF(out);
     return NULL;
+}
+
+static MS_NOINLINE PyObject *
+json_decode_dict_checked(
+    JSONDecoderState *self, TypeNode *type, TypeNode *key_type, TypeNode *val_type, PathNode *path
+) {
+    return json_decode_dict_impl(self, type, key_type, val_type, path, true);
+}
+
+static PyObject *
+json_decode_dict(
+    JSONDecoderState *self, TypeNode *type, TypeNode *key_type, TypeNode *val_type, PathNode *path
+) {
+    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
+        return json_decode_dict_checked(self, type, key_type, val_type, path);
+    }
+    return json_decode_dict_impl(self, type, key_type, val_type, path, false);
 }
 
 #if PY315_PLUS
@@ -19738,9 +19917,22 @@ json_decode_frozendict(
 }
 #endif
 
-static PyObject *
-json_decode_typeddict(
-    JSONDecoderState *self, TypeNode *type, PathNode *path
+/* Skip the value of an unknown member named `key_name` (with `check`, while
+ * checking the objects inside it) */
+static MS_INLINE int
+json_skip_member(
+    JSONDecoderState *self, PathNode *path, PathCStr *key_name, const bool check
+) {
+    if (check) {
+        PathNode val_path = {path, PATH_CSTR, (PyObject *)key_name};
+        return json_skip_checked(self, &val_path);
+    }
+    return json_skip(self);
+}
+
+static MS_INLINE PyObject *
+json_decode_typeddict_impl(
+    JSONDecoderState *self, TypeNode *type, PathNode *path, const bool check
 ) {
     PyObject *out;
     unsigned char c;
@@ -19749,13 +19941,13 @@ json_decode_typeddict(
     Py_ssize_t key_size, nrequired = 0, pos = 0;
     TypedDictInfo *info = TypeNode_get_typeddict_info(type);
     if (TypedDictInfo_check_initialized(info) < 0) return NULL;
-    /* Only initialized & used if forbid_duplicate_keys */
-    DupSet unknown_keys;
+    DupSet names;
+    PathCStr key_name;
 
     self->input_pos++; /* Skip '{' */
 
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) DupSet_init(&unknown_keys);
+    if (check) DupSet_begin(self, &names);
 
     out = PyDict_New();
     if (out == NULL) goto error;
@@ -19785,6 +19977,9 @@ json_decode_typeddict(
             bool is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
+            if (check && DupSet_add(self, &names, key, key_size, path, &key_name) < 0) {
+                goto error;
+            }
         }
         else if (c == '}') {
             json_err_invalid(self, "trailing comma in object");
@@ -19821,51 +20016,46 @@ json_decode_typeddict(
              * reference. */
             Py_DECREF(val);
             if (status < 0) goto error;
-            if (PyDict_GET_SIZE(out) != cur_size) {
-                if (field_type->types & MS_EXTRA_FLAG) nrequired++;
+            if ((PyDict_GET_SIZE(out) != cur_size) && (field_type->types & MS_EXTRA_FLAG)) {
+                nrequired++;
             }
-            else if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-                ms_raise_validation_error(
-                    path, "Object contains duplicate key `%U`%U", field
-                );
-                goto error;
-            }
-        }
-        else if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-            /* Check & skip unknown fields */
-            PathCStr key_name = {NULL, key_size};
-            if (DupSet_add(self, &unknown_keys, key, key_size, path, &(key_name.buf)) < 0) {
-                goto error;
-            }
-            PathNode val_path = {path, PATH_CSTR, (PyObject *)&key_name};
-            if (json_skip_checked(self, &val_path) < 0) goto error;
         }
         else {
             /* Skip unknown fields */
-            if (json_skip(self) < 0) goto error;
+            if (json_skip_member(self, path, &key_name, check) < 0) goto error;
         }
-    }
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-        if (DupSet_finish(self, &unknown_keys, path) < 0) goto error;
     }
     if (nrequired < info->nrequired) {
         /* A required field is missing, determine which one and raise */
         TypedDictInfo_error_missing(info, out, path);
         goto error;
     }
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) DupSet_free(&unknown_keys);
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     return out;
 error:
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) DupSet_free(&unknown_keys);
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
 }
 
+static MS_NOINLINE PyObject *
+json_decode_typeddict_checked(JSONDecoderState *self, TypeNode *type, PathNode *path) {
+    return json_decode_typeddict_impl(self, type, path, true);
+}
+
 static PyObject *
-json_decode_dataclass(
-    JSONDecoderState *self, TypeNode *type, PathNode *path
+json_decode_typeddict(JSONDecoderState *self, TypeNode *type, PathNode *path) {
+    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
+        return json_decode_typeddict_checked(self, type, path);
+    }
+    return json_decode_typeddict_impl(self, type, path, false);
+}
+
+static MS_INLINE PyObject *
+json_decode_dataclass_impl(
+    JSONDecoderState *self, TypeNode *type, PathNode *path, const bool check
 ) {
     PyObject *out;
     unsigned char c;
@@ -19873,22 +20063,11 @@ json_decode_dataclass(
     bool first = true;
     Py_ssize_t key_size, pos = 0;
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
-    /* Only initialized & used if forbid_duplicate_keys */
-    DupSet unknown_keys;
-    FieldBits seen_fields;
+    DupSet names;
+    PathCStr key_name;
 
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-        if (FieldBits_init(&seen_fields, Py_SIZE(info)) < 0) return NULL;
-        DupSet_init(&unknown_keys);
-    }
-
-    if (Py_EnterRecursiveCall(" while deserializing an object")) {
-        if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-            FieldBits_free(&seen_fields);
-            DupSet_free(&unknown_keys);
-        }
-        return NULL; /* cpylint-ignore */
-    }
+    if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
+    if (check) DupSet_begin(self, &names);
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     out = dataclass_type->tp_alloc(dataclass_type, 0);
@@ -19926,6 +20105,9 @@ json_decode_dataclass(
             bool is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
+            if (check && DupSet_add(self, &names, key, key_size, path, &key_name) < 0) {
+                goto error;
+            }
         }
         else if (c == '}') {
             json_err_invalid(self, "trailing comma in object");
@@ -19949,16 +20131,6 @@ json_decode_dataclass(
         PyObject *field = DataclassInfo_lookup_key(info, key, key_size, &field_type, &pos);
 
         if (field != NULL) {
-            if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-                /* `pos` is the index after the matched field (wrapping) */
-                Py_ssize_t field_index = (pos == 0 ? Py_SIZE(info) : pos) - 1;
-                if (FieldBits_test_and_set(&seen_fields, field_index)) {
-                    ms_raise_validation_error(
-                        path, "Object contains duplicate key `%U`%U", field
-                    );
-                    goto error;
-                }
-            }
             PathNode field_path = {path, PATH_STR, field};
             PyObject *val = json_decode(self, field_type, &field_path);
             if (val == NULL) goto error;
@@ -19966,45 +20138,40 @@ json_decode_dataclass(
             Py_DECREF(val);
             if (status < 0) goto error;
         }
-        else if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-            /* Check & skip unknown fields */
-            PathCStr key_name = {NULL, key_size};
-            if (DupSet_add(self, &unknown_keys, key, key_size, path, &(key_name.buf)) < 0) {
-                goto error;
-            }
-            PathNode val_path = {path, PATH_CSTR, (PyObject *)&key_name};
-            if (json_skip_checked(self, &val_path) < 0) goto error;
-        }
         else {
             /* Skip unknown fields */
-            if (json_skip(self) < 0) goto error;
+            if (json_skip_member(self, path, &key_name, check) < 0) goto error;
         }
-    }
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-        if (DupSet_finish(self, &unknown_keys, path) < 0) goto error;
     }
     if (DataclassInfo_post_decode(info, out, path) < 0) goto error;
 
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-        FieldBits_free(&seen_fields);
-        DupSet_free(&unknown_keys);
-    }
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     return out;
 error:
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-        FieldBits_free(&seen_fields);
-        DupSet_free(&unknown_keys);
-    }
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
 }
 
+static MS_NOINLINE PyObject *
+json_decode_dataclass_checked(JSONDecoderState *self, TypeNode *type, PathNode *path) {
+    return json_decode_dataclass_impl(self, type, path, true);
+}
+
 static PyObject *
-json_decode_struct_map_inner(
+json_decode_dataclass(JSONDecoderState *self, TypeNode *type, PathNode *path) {
+    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
+        return json_decode_dataclass_checked(self, type, path);
+    }
+    return json_decode_dataclass_impl(self, type, path, false);
+}
+
+static MS_INLINE PyObject *
+json_decode_struct_map_inner_impl(
     JSONDecoderState *self, StructInfo *info, PathNode *path,
-    Py_ssize_t starting_index
+    Py_ssize_t starting_index, const bool check
 ) {
     PyObject *out, *val = NULL;
     Py_ssize_t key_size, field_index, pos = 0;
@@ -20013,12 +20180,8 @@ json_decode_struct_map_inner(
     bool first = starting_index == 0;
     StructMetaObject *st_type = info->class;
     PathNode field_path = {path, 0, (PyObject *)st_type};
-    /* Only initialized & used if forbid_duplicate_keys. Known fields are
-     * checked by whether their slot is already set; the tag field by a flag
-     * (already seen if a struct union consumed it); everything else via a
-     * set of names. */
-    DupSet unknown_keys;
-    bool tag_seen = starting_index != 0;
+    DupSet names;
+    PathCStr key_name;
 
     out = Struct_alloc((PyTypeObject *)(st_type));
     if (out == NULL) return NULL;
@@ -20027,7 +20190,17 @@ json_decode_struct_map_inner(
         Py_DECREF(out);
         return NULL; /* cpylint-ignore */
     }
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) DupSet_init(&unknown_keys);
+    if (check) {
+        DupSet_begin(self, &names);
+        if (starting_index != 0) {
+            /* A struct union already consumed the tag member */
+            Py_ssize_t tag_size;
+            const char *tag = unicode_str_and_size_nocheck(
+                st_type->struct_tag_field, &tag_size
+            );
+            if (DupSet_add(self, &names, tag, tag_size, path, NULL) < 0) goto error;
+        }
+    }
     while (true) {
         /* Parse '}' or ',', then peek the next character */
         if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) goto error;
@@ -20053,6 +20226,9 @@ json_decode_struct_map_inner(
             bool is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
+            if (check && DupSet_add(self, &names, key, key_size, path, &key_name) < 0) {
+                goto error;
+            }
         }
         else if (c == '}') {
             json_err_invalid(self, "trailing comma in object");
@@ -20074,12 +20250,6 @@ json_decode_struct_map_inner(
         /* Parse value */
         field_index = StructMeta_get_field_index(st_type, key, key_size, &pos);
         if (MS_LIKELY(field_index >= 0)) {
-            if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-                if (Struct_get_index_noerror(out, field_index) != NULL) {
-                    ms_error_duplicate_key(key, key_size, path);
-                    goto error;
-                }
-            }
             field_path.index = field_index;
             TypeNode *type = info->types[field_index];
             assert(type != NULL);
@@ -20088,13 +20258,6 @@ json_decode_struct_map_inner(
             Struct_set_index(out, field_index, val);
         }
         else if (MS_UNLIKELY(field_index == -2)) {
-            if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-                if (tag_seen) {
-                    ms_error_duplicate_key(key, key_size, path);
-                    goto error;
-                }
-                tag_seen = true;
-            }
             /* Decode and check that the tag value matches the expected value */
             PathNode tag_path = {path, PATH_STR, st_type->struct_tag_field};
             if (json_ensure_tag_matches(self, &tag_path, st_type->struct_tag_value) < 0) {
@@ -20107,32 +20270,40 @@ json_decode_struct_map_inner(
                 ms_error_unknown_field(key, key_size, path);
                 goto error;
             }
-            else if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-                PathCStr key_name = {NULL, key_size};
-                if (DupSet_add(self, &unknown_keys, key, key_size, path, &(key_name.buf)) < 0) {
-                    goto error;
-                }
-                PathNode val_path = {path, PATH_CSTR, (PyObject *)&key_name};
-                if (json_skip_checked(self, &val_path) < 0) goto error;
-            }
             else {
-                if (json_skip(self) < 0) goto error;
+                if (json_skip_member(self, path, &key_name, check) < 0) goto error;
             }
         }
     }
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
-        if (DupSet_finish(self, &unknown_keys, path) < 0) goto error;
-    }
     if (Struct_fill_in_defaults(st_type, out, path) < 0) goto error;
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) DupSet_free(&unknown_keys);
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     return out;
 
 error:
-    if (MS_UNLIKELY(self->forbid_duplicate_keys)) DupSet_free(&unknown_keys);
+    if (check) DupSet_end(self, &names);
     Py_LeaveRecursiveCall();
     Py_DECREF(out);
     return NULL;
+}
+
+static MS_NOINLINE PyObject *
+json_decode_struct_map_inner_checked(
+    JSONDecoderState *self, StructInfo *info, PathNode *path,
+    Py_ssize_t starting_index
+) {
+    return json_decode_struct_map_inner_impl(self, info, path, starting_index, true);
+}
+
+static PyObject *
+json_decode_struct_map_inner(
+    JSONDecoderState *self, StructInfo *info, PathNode *path,
+    Py_ssize_t starting_index
+) {
+    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
+        return json_decode_struct_map_inner_checked(self, info, path, starting_index);
+    }
+    return json_decode_struct_map_inner_impl(self, info, path, starting_index, false);
 }
 
 static PyObject *
@@ -20146,9 +20317,13 @@ json_decode_struct_map(
     return json_decode_struct_map_inner(self, info, path, 0);
 }
 
-static PyObject *
-json_decode_struct_union(
-    JSONDecoderState *self, TypeNode *type, PathNode *path
+/* Struct unions first scan the members up to the tag to select the struct
+ * type, then decode the object from its start (or from after the tag, if it
+ * was the first member). With `check`, the scan checks the names it reads and
+ * the objects inside the values it skips, like the decoding pass does. */
+static MS_INLINE PyObject *
+json_decode_struct_union_impl(
+    JSONDecoderState *self, TypeNode *type, PathNode *path, const bool check
 ) {
     Lookup *lookup = TypeNode_get_struct_union(type);
     PathNode tag_path = {path, PATH_STR, Lookup_tag_field(lookup)};
@@ -20156,6 +20331,8 @@ json_decode_struct_union(
     const char *tag_field = unicode_str_and_size_nocheck(
         Lookup_tag_field(lookup), &tag_field_size
     );
+    DupSet names;
+    PathCStr key_name;
 
     self->input_pos++; /* Skip '{' */
 
@@ -20163,21 +20340,24 @@ json_decode_struct_union(
      * tag is found */
     unsigned char *orig_input_pos = self->input_pos;
 
+    if (check) DupSet_begin(self, &names);
+
     for (Py_ssize_t i = 0; ; i++) {
         unsigned char c;
 
         /* Parse '}' or ',', then peek the next character */
-        if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) return NULL;
+        if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) goto error;
         if (c == '}') {
             self->input_pos++;
             break;
         }
         else if (c == ',' && (i != 0)) {
             self->input_pos++;
-            if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) return NULL;
+            if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) goto error;
         }
         else if (i != 0) {
-            return json_err_invalid(self, "expected ',' or '}'");
+            json_err_invalid(self, "expected ',' or '}'");
+            goto error;
         }
 
         /* Parse a string key */
@@ -20186,13 +20366,18 @@ json_decode_struct_union(
         if (c == '"') {
             bool is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
-            if (key_size < 0) return NULL;
+            if (key_size < 0) goto error;
+            if (check && DupSet_add(self, &names, key, key_size, path, &key_name) < 0) {
+                goto error;
+            }
         }
         else if (c == '}') {
-            return json_err_invalid(self, "trailing comma in object");
+            json_err_invalid(self, "trailing comma in object");
+            goto error;
         }
         else {
-            return json_err_invalid(self, "object keys must be strings");
+            json_err_invalid(self, "object keys must be strings");
+            goto error;
         }
 
         /* Check if key matches tag_field */
@@ -20202,9 +20387,10 @@ json_decode_struct_union(
         }
 
         /* Parse colon */
-        if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) return NULL;
+        if (MS_UNLIKELY(!json_peek_skip_ws(self, &c))) goto error;
         if (c != ':') {
-            return json_err_invalid(self, "expected ':'");
+            json_err_invalid(self, "expected ':'");
+            goto error;
         }
         self->input_pos++;
 
@@ -20212,20 +20398,36 @@ json_decode_struct_union(
         if (tag_found) {
             /* Decode & lookup struct type from tag */
             StructInfo *info = json_decode_tag_and_lookup_type(self, lookup, &tag_path);
-            if (info == NULL) return NULL;
+            if (info == NULL) goto error;
             if (i != 0) {
                 /* tag wasn't first field, reset decoder position */
                 self->input_pos = orig_input_pos;
             }
+            if (check) DupSet_end(self, &names);
             return json_decode_struct_map_inner(self, info, path, i == 0 ? 1 : 0);
         }
         else {
-            if (json_skip(self) < 0) return NULL;
+            if (json_skip_member(self, path, &key_name, check) < 0) goto error;
         }
     }
 
     ms_missing_required_field(Lookup_tag_field(lookup), path);
+error:
+    if (check) DupSet_end(self, &names);
     return NULL;
+}
+
+static MS_NOINLINE PyObject *
+json_decode_struct_union_checked(JSONDecoderState *self, TypeNode *type, PathNode *path) {
+    return json_decode_struct_union_impl(self, type, path, true);
+}
+
+static PyObject *
+json_decode_struct_union(JSONDecoderState *self, TypeNode *type, PathNode *path) {
+    if (MS_UNLIKELY(self->forbid_duplicate_keys)) {
+        return json_decode_struct_union_checked(self, type, path);
+    }
+    return json_decode_struct_union_impl(self, type, path, false);
 }
 
 static PyObject *
@@ -20737,6 +20939,12 @@ msgspec_json_format(PyObject *self, PyObject *args, PyObject *kwargs)
         dec.scratch = NULL;
         dec.scratch_capacity = 0;
         dec.scratch_len = 0;
+        dec.dup_names = NULL;
+        dec.dup_names_len = 0;
+        dec.dup_names_capacity = 0;
+        dec.dup_arena = NULL;
+        dec.dup_arena_len = 0;
+        dec.dup_arena_capacity = 0;
         dec.buffer_obj = buf;
         dec.input_start = buffer.buf;
         dec.input_pos = buffer.buf;
@@ -20839,6 +21047,7 @@ JSONDecoder_decode(JSONDecoder *self, PyObject *const *args, Py_ssize_t nargs)
         ms_release_buffer(&buffer);
 
         PyMem_Free(state.scratch);
+        if (MS_UNLIKELY(state.forbid_duplicate_keys)) json_dup_state_free(&state);
         return res;
     }
 
@@ -20935,6 +21144,7 @@ JSONDecoder_decode_lines(JSONDecoder *self, PyObject *const *args, Py_ssize_t na
         ms_release_buffer(&buffer);
 
         PyMem_Free(state.scratch);
+        if (MS_UNLIKELY(state.forbid_duplicate_keys)) json_dup_state_free(&state);
         return out;
     }
 
@@ -21004,12 +21214,14 @@ PyDoc_STRVAR(msgspec_json_decode__doc__,
 "    of only basic JSON types. This hook should transform ``obj`` into type\n"
 "    ``type``, or raise a ``NotImplementedError`` if unsupported.\n"
 "forbid_duplicate_keys : bool, optional\n"
-"    Whether to reject JSON objects that contain the same key more than once.\n"
-"    Keys are compared after decoding escapes, so ``\"a\"`` and ``\"\\u0061\"``\n"
-"    are duplicates. Applies to every object in the message, including keys\n"
-"    and values that are otherwise ignored (e.g. unknown ``Struct`` fields).\n"
-"    If True, a duplicate key raises a ``ValidationError``. Default is False,\n"
-"    where the last occurrence of a key wins.\n"
+"    Whether to reject JSON objects that repeat a member name. Names are\n"
+"    compared as decoded JSON strings, after escapes are processed and before\n"
+"    any conversion to a typed key: ``\"a\"`` and ``\"\\u0061\"`` are the same\n"
+"    name, while ``\"0\"`` and ``\"-0\"`` stay distinct even when decoding into\n"
+"    ``dict[int, ...]``. Every object in the message is checked, including\n"
+"    ignored fields and values decoded as ``Raw``. A repeated name raises a\n"
+"    ``ValidationError`` when it is read, before its value is decoded. Default\n"
+"    is False, where repeated names are not detected.\n"
 "\n"
 "Returns\n"
 "-------\n"
@@ -21036,7 +21248,8 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
         if ((type = find_keyword(kwnames, args + nargs, mod->str_type)) != NULL) nkwargs--;
         if ((strict_obj = find_keyword(kwnames, args + nargs, mod->str_strict)) != NULL) nkwargs--;
         if ((dec_hook = find_keyword(kwnames, args + nargs, mod->str_dec_hook)) != NULL) nkwargs--;
-        if ((forbid_dup_obj = find_keyword(kwnames, args + nargs, mod->str_forbid_duplicate_keys)) != NULL) nkwargs--;
+        /* Only look for the less common keyword if any are left over */
+        if (nkwargs > 0 && (forbid_dup_obj = find_keyword(kwnames, args + nargs, mod->str_forbid_duplicate_keys)) != NULL) nkwargs--;
         if (nkwargs > 0) {
             PyErr_SetString(
                 PyExc_TypeError,
@@ -21117,6 +21330,7 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
     }
 
     PyMem_Free(state.scratch);
+    if (MS_UNLIKELY(state.forbid_duplicate_keys)) json_dup_state_free(&state);
 
     if (state.type == (TypeNode *)&typenode_struct) {
         Py_DECREF(typenode_struct.details[0].pointer);
@@ -23780,7 +23994,54 @@ msgspec_convert(PyObject *self, PyObject *args, PyObject *kwargs)
  * Module Setup                                                          *
  *************************************************************************/
 
+/* Private testing hooks for forbid_duplicate_keys. Not part of the public API
+ * and not thread safe. */
+static PyObject *
+msgspec_testing_dupkeys_constant_hash(PyObject *self, PyObject *arg) {
+    int enable = PyObject_IsTrue(arg);
+    if (enable < 0) return NULL;
+    int previous = ms_dupkeys_constant_hash;
+    ms_dupkeys_constant_hash = enable;
+    return PyBool_FromLong(previous);
+}
+
+static PyObject *
+msgspec_testing_dupkeys_tree_fallbacks(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    return PyLong_FromSsize_t(ms_dupkeys_tree_fallbacks);
+}
+
+static PyObject *
+msgspec_testing_dupkeys_grow_capacity(PyObject *self, PyObject *args) {
+    Py_ssize_t capacity, required, itemsize;
+    if (!PyArg_ParseTuple(args, "nnn", &capacity, &required, &itemsize)) return NULL;
+    if (itemsize <= 0) {
+        PyErr_SetString(PyExc_ValueError, "itemsize must be positive");
+        return NULL;
+    }
+    Py_ssize_t out = ms_dup_grow_capacity(capacity, required, (size_t)itemsize);
+    if (out < 0) return PyErr_NoMemory();
+    return PyLong_FromSsize_t(out);
+}
+
 static struct PyMethodDef msgspec_methods[] = {
+    {
+        "_testing_dupkeys_constant_hash",
+        (PyCFunction) msgspec_testing_dupkeys_constant_hash, METH_O,
+        "Testing only: give every member name the same hash in "
+        "forbid_duplicate_keys tracking. Returns the previous setting.",
+    },
+    {
+        "_testing_dupkeys_tree_fallbacks",
+        (PyCFunction) msgspec_testing_dupkeys_tree_fallbacks, METH_NOARGS,
+        "Testing only: the number of objects whose forbid_duplicate_keys "
+        "tracking fell back to tree mode.",
+    },
+    {
+        "_testing_dupkeys_grow_capacity",
+        (PyCFunction) msgspec_testing_dupkeys_grow_capacity, METH_VARARGS,
+        "Testing only: the checked capacity computation used to grow "
+        "forbid_duplicate_keys storage.",
+    },
     {
         "replace", (PyCFunction) struct_replace, METH_FASTCALL | METH_KEYWORDS,
         struct_replace__doc__,
