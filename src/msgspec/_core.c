@@ -9611,7 +9611,10 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
     }
     Py_DECREF(fields);
     fields = PyObject_GetAttr(obj, mod->str___dataclass_fields__);
-    if (fields == NULL) PyErr_Clear();
+    if (fields == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return NULL;
+        PyErr_Clear();
+    }
     return fields;
 }
 
@@ -13974,6 +13977,7 @@ mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
             Py_DECREF(fields);
             return status;
         }
+        if (MS_UNLIKELY(PyErr_Occurred())) return -1;
         if (PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)) {
             return mpack_encode_object(self, obj);
         }
@@ -15162,6 +15166,7 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
             Py_DECREF(fields);
             return status;
         }
+        if (MS_UNLIKELY(PyErr_Occurred())) return -1;
         if (PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)) {
             return json_encode_object(self, obj);
         }
@@ -21009,6 +21014,7 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
             Py_DECREF(fields);
             return out;
         }
+        if (MS_UNLIKELY(PyErr_Occurred())) return NULL;
         if (PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)) {
             return to_builtins_object(self, obj);
         }
