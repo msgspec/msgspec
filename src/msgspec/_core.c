@@ -7107,6 +7107,50 @@ error:
 }
 
 
+/* Set `namespace["__module__"]` from the calling frame's globals, if not
+ * already present. This mirrors the inference `type.__new__` performs, but
+ * must happen before calling the metaclass: if the metaclass defines
+ * `__new__` in Python, `type.__new__` would otherwise see that frame and
+ * infer the metaclass's module rather than the caller's. Returns 0 on
+ * success, -1 with an exception set on error. */
+static int
+structmeta_infer_module(PyObject *namespace) {
+    PyObject *module_key = NULL, *name_key = NULL, *globals, *module;
+    int contains, status = -1;
+
+    module_key = PyUnicode_InternFromString("__module__");
+    if (module_key == NULL) goto done;
+    contains = PyDict_Contains(namespace, module_key);
+    if (contains != 0) {
+        status = contains < 0 ? -1 : 0;
+        goto done;
+    }
+
+    /* Borrowed reference; NULL without an exception if there's no frame */
+    globals = PyEval_GetGlobals();
+    if (globals == NULL) {
+        status = 0;
+        goto done;
+    }
+    name_key = PyUnicode_InternFromString("__name__");
+    if (name_key == NULL) goto done;
+    module = PyDict_GetItemWithError(globals, name_key);
+    if (module == NULL) {
+        status = PyErr_Occurred() ? -1 : 0;
+        goto done;
+    }
+    /* Hold a strong reference to the borrowed `__name__` while inserting */
+    Py_INCREF(module);
+    status = PyDict_SetItem(namespace, module_key, module);
+    Py_DECREF(module);
+
+done:
+    Py_XDECREF(module_key);
+    Py_XDECREF(name_key);
+    return status;
+}
+
+
 PyDoc_STRVAR(msgspec_defstruct__doc__,
 "defstruct(name, fields, *, bases=None, module=None, namespace=None, "
 "tag_field=None, tag=None, rename=None, omit_defaults=False, "
@@ -7209,6 +7253,9 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
             goto cleanup;
         }
         if (PyDict_SetItemString(namespace, "__module__", module) < 0) goto cleanup;
+    }
+    else if (structmeta_infer_module(namespace) < 0) {
+        goto cleanup;
     }
 
     /* Handle bases */
