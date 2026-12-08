@@ -170,6 +170,25 @@ types.
     >>> msgspec.json.decode(b'[1, 2, "3"]', type=list[int], strict=False)
     [1, 2, 3]
 
+
+.. _json-trailing-commas:
+
+Trailing Commas in JSON
+~~~~~~~~~~~~~~~~~~~~~~~
+
+By default ``msgspec`` rejects trailing commas in JSON arrays and objects.
+Pass ``allow_trailing_commas=True`` to ``msgspec.json.decode`` or
+``msgspec.json.Decoder`` to accept a single trailing comma before ``]`` or
+``}``. Encoding and formatting are unchanged.
+
+.. code-block:: python
+
+    >>> msgspec.json.decode(b'[1, 2,]', allow_trailing_commas=True)
+    [1, 2]
+
+    >>> msgspec.json.decode(b'{"a": 1,}', allow_trailing_commas=True)
+    {'a': 1}
+
 .. _to-builtins-vs-asdict:
 
 Converting to and from Builtin Types

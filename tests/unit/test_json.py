@@ -3401,3 +3401,58 @@ class TestFormat:
     def test_format_malformed(self, msg, err):
         with pytest.raises(msgspec.DecodeError, match=err):
             msgspec.json.format(msg)
+
+
+class TestAllowTrailingCommas:
+    @pytest.mark.parametrize("decode", [msgspec.json.decode, msgspec.json.Decoder().decode])
+    @pytest.mark.parametrize(
+        "buf, expected",
+        [
+            (b"[1, 2,]", [1, 2]),
+            (b"[1,]", [1]),
+            (b"[]", []),
+            (b'{"a": 1,}', {"a": 1}),
+            (b'{"a": 1, "b": [2, 3,],}', {"a": 1, "b": [2, 3]}),
+            ("[1, 2,]", [1, 2]),
+        ],
+    )
+    def test_allow_trailing_commas_enabled(self, decode, buf, expected):
+        if decode is msgspec.json.decode:
+            assert decode(buf, allow_trailing_commas=True) == expected
+        else:
+            dec = msgspec.json.Decoder(allow_trailing_commas=True)
+            assert dec.decode(buf) == expected
+            assert dec.allow_trailing_commas is True
+
+    @pytest.mark.parametrize("decode", [msgspec.json.decode, msgspec.json.Decoder().decode])
+    @pytest.mark.parametrize(
+        "buf, err",
+        [
+            (b"[1,]", "trailing comma in array"),
+            (b'{"a": 1,}', "trailing comma in object"),
+        ],
+    )
+    def test_allow_trailing_commas_disabled_by_default(self, decode, buf, err):
+        with pytest.raises(msgspec.DecodeError, match=err):
+            decode(buf)
+
+    def test_typed_decode_with_trailing_commas(self):
+        assert msgspec.json.decode(
+            b"[1, 2,]", type=list[int], allow_trailing_commas=True
+        ) == [1, 2]
+        assert msgspec.json.Decoder(dict[str, int], allow_trailing_commas=True).decode(
+            b'{"a": 1,}'
+        ) == {"a": 1}
+
+    def test_still_rejects_invalid_commas(self):
+        with pytest.raises(msgspec.DecodeError):
+            msgspec.json.decode(b"[,]", allow_trailing_commas=True)
+        with pytest.raises(msgspec.DecodeError):
+            msgspec.json.decode(b"[1,,2]", allow_trailing_commas=True)
+        with pytest.raises(msgspec.DecodeError):
+            msgspec.json.decode(b"{,}", allow_trailing_commas=True)
+
+    def test_independent_from_strict(self):
+        assert msgspec.json.decode(
+            b'["1",]', type=list[int], strict=False, allow_trailing_commas=True
+        ) == [1]
