@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### New features
+
+- Add opt-in ``allow_trailing_commas`` to ``msgspec.json.decode`` and
+  ``msgspec.json.Decoder``. Defaults remain strict JSON ({issue}`1078`,
+  {pr}`1231`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features

@@ -503,6 +503,7 @@ typedef struct {
     PyObject *str_dec_hook;
     PyObject *str_ext_hook;
     PyObject *str_strict;
+    PyObject *str_allow_trailing_commas;
     PyObject *str_order;
     PyObject *str_utcoffset;
     PyObject *str___origin__;
@@ -17371,6 +17372,7 @@ typedef struct JSONDecoderState {
     PyObject *dec_hook;
     PyObject *float_hook;
     bool strict;
+    bool allow_trailing_commas;
 
     /* Temporary scratch space */
     unsigned char *scratch;
@@ -17391,12 +17393,13 @@ typedef struct JSONDecoder {
     /* Configuration */
     TypeNode *type;
     char strict;
+    char allow_trailing_commas;
     PyObject *dec_hook;
     PyObject *float_hook;
 } JSONDecoder;
 
 PyDoc_STRVAR(JSONDecoder__doc__,
-"Decoder(type='Any', *, strict=True, dec_hook=None, float_hook=None)\n"
+"Decoder(type='Any', *, strict=True, allow_trailing_commas=False, dec_hook=None, float_hook=None)\n"
 "--\n"
 "\n"
 "A JSON decoder.\n"
@@ -17412,6 +17415,9 @@ PyDoc_STRVAR(JSONDecoder__doc__,
 "    Whether type coercion rules should be strict. Setting to False enables a\n"
 "    wider set of coercion rules from string to non-string types for all values.\n"
 "    Default is True.\n"
+"allow_trailing_commas : bool, optional\n"
+"    If True, allow a single trailing comma before ``]`` or ``}`` in arrays and\n"
+"    objects. Default is False (strict JSON).\n"
 "dec_hook : callable, optional\n"
 "    An optional callback for handling decoding custom types. Should have the\n"
 "    signature ``dec_hook(type: Type, obj: Any) -> Any``, where ``type`` is the\n"
@@ -17430,15 +17436,16 @@ PyDoc_STRVAR(JSONDecoder__doc__,
 static int
 JSONDecoder_init(JSONDecoder *self, PyObject *args, PyObject *kwds)
 {
-    char *kwlist[] = {"type", "strict", "dec_hook", "float_hook", NULL};
+    char *kwlist[] = {"type", "strict", "allow_trailing_commas", "dec_hook", "float_hook", NULL};
     MsgspecState *st = msgspec_get_global_state();
     PyObject *type = st->typing_any;
     PyObject *dec_hook = NULL;
     PyObject *float_hook = NULL;
     int strict = 1;
+    int allow_trailing_commas = 0;
 
     if (!PyArg_ParseTupleAndKeywords(
-        args, kwds, "|O$pOO", kwlist, &type, &strict, &dec_hook, &float_hook)
+        args, kwds, "|O$ppOO", kwlist, &type, &strict, &allow_trailing_commas, &dec_hook, &float_hook)
     ) {
         return -1;
     }
@@ -17471,6 +17478,9 @@ JSONDecoder_init(JSONDecoder *self, PyObject *args, PyObject *kwds)
 
     /* Handle strict */
     self->strict = strict;
+
+    /* Handle allow_trailing_commas */
+    self->allow_trailing_commas = allow_trailing_commas;
 
     /* Handle type */
     self->type = TypeNode_Convert(type);
@@ -18384,8 +18394,12 @@ json_decode_list(JSONDecoderState *self, TypeNode *type, TypeNode *el_type, Path
         }
 
         if (MS_UNLIKELY(c == ']')) {
-            json_err_invalid(self, "trailing comma in array");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in array");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
 
         /* Parse item */
@@ -18456,8 +18470,12 @@ json_decode_set(
         }
 
         if (MS_UNLIKELY(c == ']')) {
-            json_err_invalid(self, "trailing comma in array");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in array");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
 
         /* Parse item */
@@ -18551,8 +18569,12 @@ json_decode_fixtuple(JSONDecoderState *self, TypeNode *type, PathNode *path) {
         }
 
         if (MS_UNLIKELY(c == ']')) {
-            json_err_invalid(self, "trailing comma in array");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in array");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
 
         /* Check we don't have too many elements */
@@ -18628,8 +18650,12 @@ json_decode_namedtuple(JSONDecoderState *self, TypeNode *type, PathNode *path) {
         }
 
         if (MS_UNLIKELY(c == ']')) {
-            json_err_invalid(self, "trailing comma in array");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in array");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
 
         /* Check we don't have too many elements */
@@ -18725,8 +18751,12 @@ json_decode_struct_array_inner(
         }
 
         if (MS_UNLIKELY(c == ']')) {
-            json_err_invalid(self, "trailing comma in array");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in array");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
 
         if (MS_LIKELY(i < nfields)) {
@@ -19113,8 +19143,12 @@ json_decode_dict(
             if (key == NULL) goto error;
         }
         else if (c == '}') {
-            json_err_invalid(self, "trailing comma in object");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in object");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
         else {
             json_err_invalid(self, "object keys must be strings");
@@ -19209,8 +19243,12 @@ json_decode_typeddict(
             if (key_size < 0) goto error;
         }
         else if (c == '}') {
-            json_err_invalid(self, "trailing comma in object");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in object");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
         else {
             json_err_invalid(self, "object keys must be strings");
@@ -19316,8 +19354,12 @@ json_decode_dataclass(
             if (key_size < 0) goto error;
         }
         else if (c == '}') {
-            json_err_invalid(self, "trailing comma in object");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in object");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
         else {
             json_err_invalid(self, "object keys must be strings");
@@ -19406,8 +19448,12 @@ json_decode_struct_map_inner(
             if (key_size < 0) goto error;
         }
         else if (c == '}') {
-            json_err_invalid(self, "trailing comma in object");
-            goto error;
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in object");
+                goto error;
+            }
+            self->input_pos++;
+            break;
         }
         else {
             json_err_invalid(self, "object keys must be strings");
@@ -19514,7 +19560,11 @@ json_decode_struct_union(
             if (key_size < 0) return NULL;
         }
         else if (c == '}') {
-            return json_err_invalid(self, "trailing comma in object");
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                return json_err_invalid(self, "trailing comma in object");
+            }
+            self->input_pos++;
+            break;
         }
         else {
             return json_err_invalid(self, "object keys must be strings");
@@ -19688,7 +19738,12 @@ json_skip_array(JSONDecoderState *self) {
             break;
         }
         if (MS_UNLIKELY(c == ']')) {
-            json_err_invalid(self, "trailing comma in array");
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in array");
+                break;
+            }
+            self->input_pos++;
+            out = 0;
             break;
         }
 
@@ -19731,7 +19786,12 @@ json_skip_object(JSONDecoderState *self) {
             if (json_skip_string(self) < 0) break;
         }
         else if (c == '}') {
-            json_err_invalid(self, "trailing comma in object");
+            if (MS_LIKELY(!self->allow_trailing_commas)) {
+                json_err_invalid(self, "trailing comma in object");
+                break;
+            }
+            self->input_pos++;
+            out = 0;
             break;
         }
         else {
@@ -19906,7 +19966,15 @@ json_format_array(
             break;
         }
         if (MS_UNLIKELY(c == ']')) {
-            json_err_invalid(dec, "trailing comma in array");
+            if (MS_LIKELY(!dec->allow_trailing_commas)) {
+                json_err_invalid(dec, "trailing comma in array");
+                break;
+            }
+            dec->input_pos++;
+            if (!first) {
+                if (MS_UNLIKELY(json_write_indent(enc, indent, cur_indent) < 0)) break;
+            }
+            out = ms_write(enc, "]", 1);
             break;
         }
 
@@ -19963,7 +20031,15 @@ json_format_object(
             if (json_format(dec, enc, indent, el_indent) < 0) break;
         }
         else if (c == '}') {
-            json_err_invalid(dec, "trailing comma in object");
+            if (MS_LIKELY(!dec->allow_trailing_commas)) {
+                json_err_invalid(dec, "trailing comma in object");
+                break;
+            }
+            dec->input_pos++;
+            if (!first) {
+                if (MS_UNLIKELY(json_write_indent(enc, indent, cur_indent) < 0)) break;
+            }
+            out = ms_write(enc, "}", 1);
             break;
         }
         else {
@@ -20058,6 +20134,8 @@ msgspec_json_format(PyObject *self, PyObject *args, PyObject *kwargs)
         dec.dec_hook = NULL;
         dec.float_hook = NULL;
         dec.type = NULL;
+        dec.strict = true;
+        dec.allow_trailing_commas = false;
         dec.scratch = NULL;
         dec.scratch_capacity = 0;
         dec.scratch_len = 0;
@@ -20137,6 +20215,7 @@ JSONDecoder_decode(JSONDecoder *self, PyObject *const *args, Py_ssize_t nargs)
     JSONDecoderState state = {
         .type = self->type,
         .strict = self->strict,
+        .allow_trailing_commas = self->allow_trailing_commas,
         .dec_hook = self->dec_hook,
         .float_hook = self->float_hook,
         .scratch = NULL,
@@ -20204,6 +20283,7 @@ JSONDecoder_decode_lines(JSONDecoder *self, PyObject *const *args, Py_ssize_t na
     JSONDecoderState state = {
         .type = self->type,
         .strict = self->strict,
+        .allow_trailing_commas = self->allow_trailing_commas,
         .dec_hook = self->dec_hook,
         .float_hook = self->float_hook,
         .scratch = NULL,
@@ -20279,6 +20359,7 @@ static struct PyMethodDef JSONDecoder_methods[] = {
 static PyMemberDef JSONDecoder_members[] = {
     {"type", T_OBJECT_EX, offsetof(JSONDecoder, orig_type), READONLY, "The Decoder type"},
     {"strict", T_BOOL, offsetof(JSONDecoder, strict), READONLY, "The Decoder strict setting"},
+    {"allow_trailing_commas", T_BOOL, offsetof(JSONDecoder, allow_trailing_commas), READONLY, "The Decoder allow_trailing_commas setting"},
     {"dec_hook", T_OBJECT, offsetof(JSONDecoder, dec_hook), READONLY, "The Decoder dec_hook"},
     {"float_hook", T_OBJECT, offsetof(JSONDecoder, float_hook), READONLY, "The Decoder float_hook"},
     {NULL},
@@ -20300,7 +20381,7 @@ static PyTypeObject JSONDecoder_Type = {
 };
 
 PyDoc_STRVAR(msgspec_json_decode__doc__,
-"json_decode(buf, /, *, type='Any', strict=True, dec_hook=None)\n"
+"json_decode(buf, /, *, type='Any', strict=True, allow_trailing_commas=False, dec_hook=None)\n"
 "--\n"
 "\n"
 "Deserialize an object from JSON.\n"
@@ -20318,6 +20399,9 @@ PyDoc_STRVAR(msgspec_json_decode__doc__,
 "    Whether type coercion rules should be strict. Setting to False enables a\n"
 "    wider set of coercion rules from string to non-string types for all values.\n"
 "    Default is True.\n"
+"allow_trailing_commas : bool, optional\n"
+"    If True, allow a single trailing comma before ``]`` or ``}`` in arrays and\n"
+"    objects. Default is False (strict JSON).\n"
 "dec_hook : callable, optional\n"
 "    An optional callback for handling decoding custom types. Should have the\n"
 "    signature ``dec_hook(type: Type, obj: Any) -> Any``, where ``type`` is the\n"
@@ -20337,8 +20421,9 @@ PyDoc_STRVAR(msgspec_json_decode__doc__,
 static PyObject*
 msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames)
 {
-    PyObject *res = NULL, *buf = NULL, *type = NULL, *dec_hook = NULL, *strict_obj = NULL;
+    PyObject *res = NULL, *buf = NULL, *type = NULL, *dec_hook = NULL, *strict_obj = NULL, *allow_trailing_commas_obj = NULL;
     int strict = 1;
+    int allow_trailing_commas = 0;
     MsgspecState *mod = msgspec_get_state(self);
 
     /* Parse arguments */
@@ -20348,6 +20433,7 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
         Py_ssize_t nkwargs = PyTuple_GET_SIZE(kwnames);
         if ((type = find_keyword(kwnames, args + nargs, mod->str_type)) != NULL) nkwargs--;
         if ((strict_obj = find_keyword(kwnames, args + nargs, mod->str_strict)) != NULL) nkwargs--;
+        if ((allow_trailing_commas_obj = find_keyword(kwnames, args + nargs, mod->str_allow_trailing_commas)) != NULL) nkwargs--;
         if ((dec_hook = find_keyword(kwnames, args + nargs, mod->str_dec_hook)) != NULL) nkwargs--;
         if (nkwargs > 0) {
             PyErr_SetString(
@@ -20375,8 +20461,15 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
         if (strict < 0) return NULL;
     }
 
+    /* Handle allow_trailing_commas */
+    if (allow_trailing_commas_obj != NULL) {
+        allow_trailing_commas = PyObject_IsTrue(allow_trailing_commas_obj);
+        if (allow_trailing_commas < 0) return NULL;
+    }
+
     JSONDecoderState state = {
         .strict = strict,
+        .allow_trailing_commas = allow_trailing_commas,
         .dec_hook = dec_hook,
         .float_hook = NULL,
         .scratch = NULL,
@@ -23160,6 +23253,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str_dec_hook);
     Py_CLEAR(st->str_ext_hook);
     Py_CLEAR(st->str_strict);
+    Py_CLEAR(st->str_allow_trailing_commas);
     Py_CLEAR(st->str_order);
     Py_CLEAR(st->str_utcoffset);
     Py_CLEAR(st->str___origin__);
@@ -23531,6 +23625,7 @@ PyInit__core(void)
     CACHED_STRING(str_dec_hook, "dec_hook");
     CACHED_STRING(str_ext_hook, "ext_hook");
     CACHED_STRING(str_strict, "strict");
+    CACHED_STRING(str_allow_trailing_commas, "allow_trailing_commas");
     CACHED_STRING(str_order, "order");
     CACHED_STRING(str_utcoffset, "utcoffset");
     CACHED_STRING(str___origin__, "__origin__");

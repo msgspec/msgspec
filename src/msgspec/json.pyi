@@ -46,6 +46,7 @@ class Encoder:
 @final
 class Decoder(Generic[_T]):
     strict: Final[bool]
+    allow_trailing_commas: Final[bool]
     dec_hook: Final[_DecHookSig]
     float_hook: Final[_FloatHookSig]
 
@@ -55,6 +56,7 @@ class Decoder(Generic[_T]):
         type: TypeForm[_T],
         *,
         strict: bool = True,
+        allow_trailing_commas: bool = False,
         dec_hook: _DecHookSig = None,
         float_hook: _FloatHookSig = None,
     ) -> None: ...
@@ -64,6 +66,7 @@ class Decoder(Generic[_T]):
         type: Any = Any,
         *,
         strict: bool = True,
+        allow_trailing_commas: bool = False,
         dec_hook: _DecHookSig = None,
         float_hook: _FloatHookSig = None,
     ) -> None: ...
@@ -81,6 +84,7 @@ def decode(
     *,
     type: TypeForm[_T],
     strict: bool = True,
+    allow_trailing_commas: bool = False,
     dec_hook: _DecHookSig = None,
 ) -> _T: ...
 @overload
@@ -90,6 +94,7 @@ def decode(
     *,
     type: Any = Any,
     strict: bool = True,
+    allow_trailing_commas: bool = False,
     dec_hook: _DecHookSig = None,
 ) -> Any: ...
 def encode(
