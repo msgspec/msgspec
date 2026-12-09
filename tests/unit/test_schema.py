@@ -1083,6 +1083,36 @@ def test_dataclass_or_attrs(module):
     }
 
 
+@pytest.mark.parametrize("module", ["dataclasses", "attrs"])
+@pytest.mark.parametrize(
+    "factory, default",
+    [
+        (list, []),
+        (dict, {}),
+        (set, []),
+        (frozenset, []),
+        (tuple, ()),
+        (bytearray, ""),
+    ],
+)
+def test_dataclass_or_attrs_default_factory_default(module, factory, default):
+    m = pytest.importorskip(module)
+    if module == "attrs":
+        decorator = m.define
+        field = m.field(factory=factory)
+    else:
+        decorator = m.dataclass
+        field = m.field(default_factory=factory)
+
+    @decorator
+    class Example:
+        x: factory = field
+
+    schema = msgspec.json.schema(Example)["$defs"]["Example"]
+    assert schema["properties"]["x"]["default"] == default
+    json.dumps(schema)
+
+
 def test_attrs_without_annotations():
     attrs = pytest.importorskip("attrs")
 
