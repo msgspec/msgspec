@@ -787,6 +787,14 @@ def check_msgpack_Encoder_uuid_format() -> None:
     enc.uuid_format = "hex"  # type: ignore[misc]  # pyright: ignore[reportAttributeAccessIssue]  # pyrefly: ignore[read-only]
 
 
+def check_msgpack_Encoder_float_format() -> None:
+    enc = msgspec.msgpack.Encoder(float_format="float64")
+    msgspec.msgpack.Encoder(float_format="float32")
+    assert_type(enc.float_format, Literal['float64', 'float32'])
+
+    enc.float_format = "float32"  # type: ignore[misc]  # pyright: ignore[reportAttributeAccessIssue]  # pyrefly: ignore[read-only]
+
+
 def check_msgpack_decode_dec_hook() -> None:
     def dec_hook(typ: type, obj: Any) -> Any:
         return typ(obj)

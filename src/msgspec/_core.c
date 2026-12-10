@@ -9869,12 +9869,18 @@ enum uuid_format {
     UUID_FORMAT_BYTES = 2,
 };
 
+enum float_format {
+    FLOAT_FORMAT_FLOAT64 = 0,
+    FLOAT_FORMAT_FLOAT32 = 1,
+};
+
 typedef struct EncoderState {
     MsgspecState *mod;          /* module reference */
     PyObject *enc_hook;         /* `enc_hook` callback */
     PyObject *decimal_callable; /* `decimal_format` callable */
     enum decimal_format decimal_format;
     enum uuid_format uuid_format;
+    enum float_format float_format;
     enum order_mode order;
     char* (*resize_buffer)(PyObject**, Py_ssize_t);  /* callback for resizing buffer */
     bool in_decimal_callable;
@@ -9892,6 +9898,7 @@ typedef struct Encoder {
     MsgspecState *mod;
     enum decimal_format decimal_format;
     enum uuid_format uuid_format;
+    enum float_format float_format;
     enum order_mode order;
 } Encoder;
 
@@ -9947,13 +9954,14 @@ ms_write(EncoderState *self, const char *s, Py_ssize_t n)
 static int
 Encoder_init(Encoder *self, PyObject *args, PyObject *kwds)
 {
-    char *kwlist[] = {"enc_hook", "decimal_format", "uuid_format", "order", NULL};
-    PyObject *enc_hook = NULL, *decimal_format = NULL, *uuid_format = NULL, *order = NULL;
+    char *kwlist[] = {"enc_hook", "decimal_format", "uuid_format", "float_format", "order", NULL};
+    PyObject *enc_hook = NULL, *decimal_format = NULL, *uuid_format = NULL;
+    PyObject *float_format = NULL, *order = NULL;
 
     if (
         !PyArg_ParseTupleAndKeywords(
-            args, kwds, "|$OOOO", kwlist,
-            &enc_hook, &decimal_format, &uuid_format, &order
+            args, kwds, "|$OOOOO", kwlist,
+            &enc_hook, &decimal_format, &uuid_format, &float_format, &order
         )
     ) {
         return -1;
@@ -10019,6 +10027,37 @@ Encoder_init(Encoder *self, PyObject *args, PyObject *kwds)
                 "`uuid_format` must be 'canonical' or 'hex', got %R"
             );
             PyErr_Format(PyExc_ValueError, errmsg, uuid_format);
+            return -1;
+        }
+    }
+
+    /* Process float format */
+    if (float_format == NULL) {
+        self->float_format = FLOAT_FORMAT_FLOAT64;
+    }
+    else {
+        /* float32 is a MessagePack-only wire format (the `uuid_format='bytes'`
+         * precedent); JSON encoders only accept the default. Both types share
+         * this init function. */
+        bool is_msgpack = Py_TYPE(self) == &Encoder_Type;
+        bool ok = false;
+        if (PyUnicode_CheckExact(float_format)) {
+            if (PyUnicode_CompareWithASCIIString(float_format, "float64") == 0) {
+                self->float_format = FLOAT_FORMAT_FLOAT64;
+                ok = true;
+            }
+            else if (is_msgpack && PyUnicode_CompareWithASCIIString(float_format, "float32") == 0) {
+                self->float_format = FLOAT_FORMAT_FLOAT32;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            const char *errmsg = (
+                is_msgpack ?
+                "`float_format` must be 'float64' or 'float32', got %R" :
+                "`float_format` must be 'float64', got %R"
+            );
+            PyErr_Format(PyExc_ValueError, errmsg, float_format);
             return -1;
         }
     }
@@ -10136,6 +10175,7 @@ encoder_encode_into_common(
         .decimal_callable = self->decimal_callable,
         .in_decimal_callable = false,
         .uuid_format = self->uuid_format,
+        .float_format = self->float_format,
         .order = self->order,
         .output_buffer = buf,
         .output_buffer_raw = PyByteArray_AS_STRING(buf),
@@ -10186,6 +10226,7 @@ encoder_encode_common(
         .decimal_callable = self->decimal_callable,
         .in_decimal_callable = false,
         .uuid_format = self->uuid_format,
+        .float_format = self->float_format,
         .order = self->order,
         .output_len = 0,
         .max_output_len = ENC_INIT_BUFSIZE,
@@ -10245,6 +10286,7 @@ encode_common(
         .decimal_callable = NULL,
         .in_decimal_callable = false,
         .uuid_format = UUID_FORMAT_CANONICAL,
+        .float_format = FLOAT_FORMAT_FLOAT64,
         .output_len = 0,
         .max_output_len = ENC_INIT_BUFSIZE,
         .resize_buffer = &ms_resize_bytes
@@ -10310,9 +10352,20 @@ Encoder_order(Encoder *self, void *closure) {
     }
 }
 
+static PyObject*
+Encoder_float_format(Encoder *self, void *closure) {
+    if (self->float_format == FLOAT_FORMAT_FLOAT32) {
+        return PyUnicode_InternFromString("float32");
+    }
+    else {
+        return PyUnicode_InternFromString("float64");
+    }
+}
+
 static PyGetSetDef Encoder_getset[] = {
     {"decimal_format", (getter) Encoder_decimal_format, NULL, NULL, NULL},
     {"uuid_format", (getter) Encoder_uuid_format, NULL, NULL, NULL},
+    {"float_format", (getter) Encoder_float_format, NULL, NULL, NULL},
     {"order", (getter) Encoder_order, NULL, NULL, NULL},
     {NULL},
 };
@@ -12888,7 +12941,7 @@ maybe_parse_number(
  *************************************************************************/
 
 PyDoc_STRVAR(Encoder__doc__,
-"Encoder(*, enc_hook=None, decimal_format='string', uuid_format='canonical', order=None)\n"
+"Encoder(*, enc_hook=None, decimal_format='string', uuid_format='canonical', float_format='float64', order=None)\n"
 "--\n"
 "\n"
 "A MessagePack encoder.\n"
@@ -12913,6 +12966,12 @@ PyDoc_STRVAR(Encoder__doc__,
 "    respectively. The 'bytes' format encodes them as big-endian binary\n"
 "    representations of the corresponding 128-bit integers. Defaults to\n"
 "    'canonical'.\n"
+"float_format : {'float64', 'float32'}, optional\n"
+"    The format to use for encoding `float` objects. 'float64' encodes them\n"
+"    as MessagePack float64 values (9 bytes), 'float32' as float32 values\n"
+"    (5 bytes). Note that 'float32' may lose precision, and raises\n"
+"    ``OverflowError`` for values too large to represent as float32.\n"
+"    Defaults to 'float64'.\n"
 "order : {None, 'deterministic', 'sorted'}, optional\n"
 "    The ordering to use when encoding unordered compound types.\n"
 "\n"
@@ -13062,8 +13121,32 @@ mpack_encode_long(EncoderState *self, PyObject *obj)
 static MS_NOINLINE int
 mpack_encode_float(EncoderState *self, PyObject *obj)
 {
-    char buf[9];
     double x = PyFloat_AS_DOUBLE(obj);
+    if (MS_UNLIKELY(self->float_format == FLOAT_FORMAT_FLOAT32)) {
+        char buf[5];
+        /* OverflowError (rather than silently encoding +/-inf) for finite
+         * values too large for float32, matching struct.pack('>f', x).
+         * NaN and +/-inf are encoded as-is. */
+        if (
+            MS_UNLIKELY(
+                !isnan(x) && !isinf(x) && (x > (double)FLT_MAX || x < -(double)FLT_MAX)
+            )
+        ) {
+            PyErr_SetString(
+                PyExc_OverflowError,
+                "Cannot encode float as float32, value too large; "
+                "use float_format='float64'"
+            );
+            return -1;
+        }
+        float xf = (float)x;
+        uint32_t ux = 0;
+        memcpy(&ux, &xf, sizeof(float));
+        buf[0] = MP_FLOAT32;
+        _msgspec_store32(&buf[1], ux);
+        return ms_write(self, buf, 5);
+    }
+    char buf[9];
     uint64_t ux = 0;
     memcpy(&ux, &x, sizeof(double));
     buf[0] = MP_FLOAT64;
@@ -15266,6 +15349,7 @@ JSONEncoder_encode_lines(Encoder *self, PyObject *const *args, Py_ssize_t nargs)
         .decimal_callable = self->decimal_callable,
         .in_decimal_callable = false,
         .uuid_format = self->uuid_format,
+        .float_format = self->float_format,
         .order = self->order,
         .output_len = 0,
         .max_output_len = ENC_LINES_INIT_BUFSIZE,

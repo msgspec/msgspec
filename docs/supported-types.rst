@@ -175,6 +175,13 @@ doesn't support nonfinite numbers (``nan``, ``infinity``, ``-infinity``);
 ``msgpack``, ``toml``, and ``yaml`` protocols lack this restriction, and can
 accurately roundtrip any IEEE754 64 bit floating point value.
 
+For MessagePack, floats may optionally be encoded as IEEE754 32 bit values
+(5 bytes instead of 9) by passing ``float_format="float32"`` when creating
+an ``Encoder``. Note that this may lose precision, and raises
+``OverflowError`` for finite values too large to represent as float32.
+Decoding is unaffected: float32 values decode to the corresponding
+``float``.
+
 For all protocols, if a `float` type is specified and an `int` value is
 provided, the `int` will be automatically converted.
 

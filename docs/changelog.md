@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### New features
+
+- Support encoding MessagePack floats as float32 (5 bytes instead of 9) by
+  passing `float_format="float32"` to `msgspec.msgpack.Encoder`
+  ({issue}`1412`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
