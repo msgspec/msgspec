@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import array
-import decimal
 import datetime
+import decimal
 import enum
 import gc
 import itertools
@@ -752,9 +752,10 @@ class TestTypedDecoder:
         assert enc.encode(1.5) == bytes.fromhex("ca3fc00000")
         # Values not exactly representable in float32 round to float32
         # precision, decoding yields the float64 widening of that value.
-        assert msgspec.msgpack.decode(enc.encode(1.1)) == struct.unpack(
-            ">f", struct.pack(">f", 1.1)
-        )[0]
+        assert (
+            msgspec.msgpack.decode(enc.encode(1.1))
+            == struct.unpack(">f", struct.pack(">f", 1.1))[0]
+        )
 
     def test_encode_float32_nan(self):
         enc = msgspec.msgpack.Encoder(float_format="float32")
@@ -771,6 +772,17 @@ class TestTypedDecoder:
             enc.encode(-1e300)
         # The same values encode fine as float64 (the default)
         assert msgspec.msgpack.Encoder().encode(1e300)[:1] == b"\xcb"
+
+    def test_encode_float32_boundary(self):
+        # Values slightly larger than FLT_MAX (3.4028234663852886e38) that
+        # still round to the largest finite float32 encode fine, matching
+        # struct.pack('>f', x); only values rounding to +/-inf overflow.
+        enc = msgspec.msgpack.Encoder(float_format="float32")
+        for x in (3.4028235e38, -3.4028235e38):
+            assert enc.encode(x) == b"\xca" + struct.pack(">f", x)
+        for x in (3.4028236e38, -3.4028236e38):
+            with pytest.raises(OverflowError):
+                enc.encode(x)
 
     def test_encode_float32_in_containers_and_keys(self):
         enc = msgspec.msgpack.Encoder(float_format="float32")
@@ -809,9 +821,7 @@ class TestTypedDecoder:
     def test_encode_float32_decimal_number(self):
         # Decimal values encoded as numbers go through the float path, so
         # float_format applies to them too.
-        enc = msgspec.msgpack.Encoder(
-            float_format="float32", decimal_format="number"
-        )
+        enc = msgspec.msgpack.Encoder(float_format="float32", decimal_format="number")
         assert enc.encode(decimal.Decimal("1.5")) == bytes.fromhex("ca3fc00000")
         # decimal_format='string' (default) is unaffected
         enc_str = msgspec.msgpack.Encoder(float_format="float32")
@@ -820,9 +830,7 @@ class TestTypedDecoder:
         enc_call = msgspec.msgpack.Encoder(
             float_format="float32", decimal_format=lambda d: float(d)
         )
-        assert enc_call.encode(decimal.Decimal("2.5")) == bytes.fromhex(
-            "ca40200000"
-        )
+        assert enc_call.encode(decimal.Decimal("2.5")) == bytes.fromhex("ca40200000")
 
     @pytest.mark.parametrize("size", SIZES)
     def test_str(self, size):

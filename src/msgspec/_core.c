@@ -13124,14 +13124,13 @@ mpack_encode_float(EncoderState *self, PyObject *obj)
     double x = PyFloat_AS_DOUBLE(obj);
     if (MS_UNLIKELY(self->float_format == FLOAT_FORMAT_FLOAT32)) {
         char buf[5];
+        float xf = (float)x;
         /* OverflowError (rather than silently encoding +/-inf) for finite
          * values too large for float32, matching struct.pack('>f', x).
+         * Test the rounded float32 result: doubles slightly larger than
+         * FLT_MAX can still round to the largest finite float32.
          * NaN and +/-inf are encoded as-is. */
-        if (
-            MS_UNLIKELY(
-                !isnan(x) && !isinf(x) && (x > (double)FLT_MAX || x < -(double)FLT_MAX)
-            )
-        ) {
+        if (MS_UNLIKELY(!isnan(x) && !isinf(x) && isinf(xf))) {
             PyErr_SetString(
                 PyExc_OverflowError,
                 "Cannot encode float as float32, value too large; "
@@ -13139,7 +13138,6 @@ mpack_encode_float(EncoderState *self, PyObject *obj)
             );
             return -1;
         }
-        float xf = (float)x;
         uint32_t ux = 0;
         memcpy(&ux, &xf, sizeof(float));
         buf[0] = MP_FLOAT32;
@@ -14229,7 +14227,7 @@ msgspec_msgpack_encode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, 
  *************************************************************************/
 
 PyDoc_STRVAR(JSONEncoder__doc__,
-"Encoder(*, enc_hook=None, decimal_format='string', uuid_format='canonical', order=None)\n"
+"Encoder(*, enc_hook=None, decimal_format='string', uuid_format='canonical', float_format='float64', order=None)\n"
 "--\n"
 "\n"
 "A JSON encoder.\n"
@@ -14252,6 +14250,10 @@ PyDoc_STRVAR(JSONEncoder__doc__,
 "    The format to use for encoding `uuid.UUID` objects. The 'canonical'\n"
 "    and 'hex' formats encode them as strings with and without hyphens\n"
 "    respectively. Defaults to 'canonical'.\n"
+"float_format : {'float64'}, optional\n"
+"    The format to use for encoding `float` objects. JSON has no float32\n"
+"    wire format, so only 'float64' (the default) is accepted; passing\n"
+"    'float32' raises a ``ValueError``.\n"
 "order : {None, 'deterministic', 'sorted'}, optional\n"
 "    The ordering to use when encoding unordered compound types.\n"
 "\n"
