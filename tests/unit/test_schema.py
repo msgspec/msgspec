@@ -144,6 +144,34 @@ def test_custom_schema_hook_shared_defaults(kind):
     assert msgspec.json.schema(CustomUUID, schema_hook=schema_hook) == shared
 
 
+def test_custom_defaults_enc_hook():
+    @dataclass
+    class Palette:
+        stops: tuple[complex, ...] = (1 + 2j,)
+
+    class Style(msgspec.Struct):
+        offset: complex = 3 + 4j
+        palette: Palette = msgspec.field(default_factory=Palette)
+
+    def schema_hook(cls):
+        assert cls is complex
+        return {"type": "string"}
+
+    def enc_hook(value):
+        assert isinstance(value, complex)
+        return str(value)
+
+    schema = msgspec.json.schema(Style, schema_hook=schema_hook, enc_hook=enc_hook)
+    _, components = msgspec.json.schema_components(
+        [Style], schema_hook=schema_hook, enc_hook=enc_hook
+    )
+
+    assert schema["$defs"] == components
+    assert components["Style"]["properties"]["offset"]["default"] == "(3+4j)"
+    assert components["Palette"]["properties"]["stops"]["default"] == ("(1+2j)",)
+    assert "default" not in components["Style"]["properties"]["palette"]
+
+
 def test_none():
     assert msgspec.json.schema(None) == {"type": "null"}
 

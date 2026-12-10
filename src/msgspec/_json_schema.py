@@ -16,6 +16,7 @@ def schema(
     type: Any,
     *,
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
+    enc_hook: Callable[[Any], Any] | None = None,
     ref_template: str = _REF_TEMPLATE,
 ) -> dict[str, Any]:
     """Generate a JSON Schema for a given type.
@@ -34,6 +35,10 @@ def schema(
         An optional callback to use for generating JSON schemas of custom
         types. Will be called with the custom type, and should return a dict
         representation of the JSON schema for that type.
+    enc_hook : callable, optional
+        An optional callback to convert unsupported objects in field defaults
+        to JSON-compatible values. It follows the same contract as the
+        ``enc_hook`` argument to `msgspec.to_builtins`.
     ref_template : str, optional
         A template to use when generating ``"$ref"`` fields. This template is
         formatted with the type name as ``template.format(name=name)``. This
@@ -54,6 +59,7 @@ def schema(
     (out,), components = schema_components(
         (type,),
         schema_hook=schema_hook,
+        enc_hook=enc_hook,
         ref_template=ref_template,
     )
     if components:
@@ -65,6 +71,7 @@ def schema_components(
     types: Iterable[Any],
     *,
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
+    enc_hook: Callable[[Any], Any] | None = None,
     ref_template: str = _REF_TEMPLATE,
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
     """Generate JSON Schemas for one or more types.
@@ -80,6 +87,10 @@ def schema_components(
         An optional callback to use for generating JSON schemas of custom
         types. Will be called with the custom type, and should return a dict
         representation of the JSON schema for that type.
+    enc_hook : callable, optional
+        An optional callback to convert unsupported objects in field defaults
+        to JSON-compatible values. It follows the same contract as the
+        ``enc_hook`` argument to `msgspec.to_builtins`.
     ref_template : str, optional
         A template to use when generating ``"$ref"`` fields. This template is
         formatted with the type name as ``template.format(name=name)``. This
@@ -106,7 +117,7 @@ def schema_components(
 
     name_map = _build_name_map(component_types)
 
-    gen = _SchemaGenerator(name_map, schema_hook, ref_template)
+    gen = _SchemaGenerator(name_map, schema_hook, ref_template, enc_hook=enc_hook)
 
     schemas = tuple(gen.to_schema(t) for t in type_infos)
 
@@ -272,9 +283,12 @@ class _SchemaGenerator:
         name_map: dict[Any, str],
         schema_hook: Callable[[type], dict[str, Any]] | None = None,
         ref_template: str = "#/$defs/{name}",
+        *,
+        enc_hook: Callable[[Any], Any] | None = None,
     ):
         self.name_map = name_map
         self.schema_hook = schema_hook
+        self.enc_hook = enc_hook
         self.ref_template = ref_template
 
     def to_schema(self, t: mi.Type, check_ref: bool = True) -> dict[str, Any]:
@@ -456,7 +470,9 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(field.default, str_keys=True)
+                    field_schema["default"] = to_builtins(
+                        field.default, str_keys=True, enc_hook=self.enc_hook
+                    )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
@@ -494,7 +510,9 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(field.default, str_keys=True)
+                    field_schema["default"] = to_builtins(
+                        field.default, str_keys=True, enc_hook=self.enc_hook
+                    )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True

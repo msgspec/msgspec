@@ -103,12 +103,14 @@ def schema(
     type: Any,
     *,
     schema_hook: _SchemaHookSig = None,
+    enc_hook: _EncHookSig = None,
     ref_template: str = "#/$defs/{name}",
 ) -> dict[str, Any]: ...
 def schema_components(
     types: Iterable[Any],
     *,
     schema_hook: _SchemaHookSig = None,
+    enc_hook: _EncHookSig = None,
     ref_template: str = "#/$defs/{name}",
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]: ...
 @overload
