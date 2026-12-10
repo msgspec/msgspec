@@ -98,6 +98,17 @@ class TestEncodeFunction:
         with pytest.raises(TypeError):
             msgspec.json.encode(object())
 
+    @pytest.mark.parametrize(
+        "obj", ["\ud800", "a\ud800b", ["a\ud800b"], {"a\ud800b": 1}]
+    )
+    def test_encode_lone_surrogate(self, obj):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode(obj)
+
+    def test_encode_lone_surrogate_sorted_dict_key(self):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode({"a\ud800b": 1}, order="sorted")
+
     def test_encode_large_object(self):
         """Check that buffer resize works"""
         data = "x" * 4097
@@ -545,6 +556,15 @@ class TestDecoderMisc:
     def test_decode_invalid_utf8_after_escape(self, buf):
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
             msgspec.json.decode(buf)
+
+    def test_decode_lone_surrogate_str_input(self):
+        # A str input containing lone surrogates cannot be encoded to UTF-8
+        # for parsing; this must surface as DecodeError, not a bare
+        # UnicodeEncodeError.
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.decode('"\ud800"')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode('"\ud800"')
 
     def test_decode_lines_invalid_utf8(self):
         decoder = msgspec.json.Decoder()
