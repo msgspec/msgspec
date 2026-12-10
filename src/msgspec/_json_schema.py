@@ -210,7 +210,8 @@ def _get_doc(t: mi.Type) -> str:
 
 def _int_key_name(value: Any) -> Any:
     if isinstance(value, int) and not isinstance(value, bool):
-        return str(int(value))
+        # Use the stored integer, as the JSON encoder does for keys.
+        return int.__repr__(value)
     return value
 
 
@@ -383,7 +384,8 @@ class _SchemaGenerator:
                 if property_names:
                     schema["propertyNames"] = property_names
             elif isinstance(_unwrap_metadata(t.key_type), mi.IntType):
-                property_names = {"pattern": "^-?(0|[1-9][0-9]*)$"}
+                # "$" can match before a final newline.
+                property_names = {"pattern": r"^-?(0|[1-9][0-9]*)(?![\s\S])"}
                 key_meta = t.key_type
                 while isinstance(key_meta, mi.Metadata):
                     property_names = mi._merge_json(

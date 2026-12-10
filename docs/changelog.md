@@ -2,9 +2,8 @@
 
 ## Unreleased
 
-- Constrain integer dictionary keys in generated JSON Schema with a
-  `propertyNames` pattern matching the keys `msgspec.json.decode` accepts
-  ({issue}`1340`).
+- Constrain the format of integer dictionary keys in generated JSON Schema
+  with a `propertyNames` pattern ({issue}`1340`).
 
 ## Version 0.23.0 (2026-11-28)
 

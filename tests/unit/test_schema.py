@@ -1709,7 +1709,7 @@ def test_dict_int_key_schema(key_type, extra):
     assert msgspec.json.schema(dict[key_type, str]) == {
         "type": "object",
         "additionalProperties": {"type": "string"},
-        "propertyNames": {"pattern": "^-?(0|[1-9][0-9]*)$", **extra},
+        "propertyNames": {"pattern": r"^-?(0|[1-9][0-9]*)(?![\s\S])", **extra},
     }
 
 
@@ -1726,10 +1726,29 @@ def test_dict_int_key_schema_int_enum_examples():
     assert list(json.loads(encoded)) == examples
 
 
+@pytest.mark.parametrize("stored, converted", [(137, 1), (-419, None)])
+def test_dict_int_key_schema_int_enum_examples_with_int_override(stored, converted):
+    class Number(enum.IntEnum):
+        ITEM = stored
+
+        def __int__(self):
+            if converted is None:
+                raise AssertionError("unexpected integer conversion")
+            return converted
+
+    encoded = msgspec.json.encode({Number.ITEM: "x"})
+    key_names = list(json.loads(encoded))
+    assert key_names == [str(stored)]
+
+    key_type = Annotated[int, Meta(examples=[Number.ITEM])]
+    schema = msgspec.json.schema(dict[key_type, str])
+    assert schema["propertyNames"]["examples"] == key_names
+
+
 @pytest.mark.parametrize(
     "key",
     ["0", "-0", "7", "-12", "10000000000000000000000", "", "-", "+1", "01", "-01"]
-    + ["1.0", "1e3", " 1", "1 ", "abc"],
+    + ["1.0", "1e3", " 1", "1 ", "1\n", "abc"],
 )
 def test_dict_int_key_pattern_matches_decoder(key):
     pattern = msgspec.json.schema(dict[int, str])["propertyNames"]["pattern"]
