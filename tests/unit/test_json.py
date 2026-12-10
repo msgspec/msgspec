@@ -557,6 +557,9 @@ class TestDecoderMisc:
             b'{"y": "\xed\xa0\x80", "x": 1}',  # surrogate code point
             b'{"y": "\xf4\x90\x80\x80", "x": 1}',  # above U+10FFFF
             b'{"y": "\xc3", "x": 1}',  # truncated multi-byte sequence
+            # Invalid byte after an escape (exercises the copy path that
+            # decodes escapes into the scratch buffer).
+            b'{"k\\n\xff": 1, "x": 1}',
         ],
     )
     def test_decode_invalid_utf8_in_skipped_field(self, buf):
@@ -573,6 +576,14 @@ class TestDecoderMisc:
             x: int
 
         buf = b'{"y": "caf\xc3\xa9", "x": 1}'
+        assert msgspec.json.decode(buf, type=S).x == 1
+
+    def test_decode_valid_escaped_utf8_in_skipped_field(self):
+        class S(msgspec.Struct):
+            x: int
+
+        # An escaped key containing valid non-ASCII UTF-8 (copy path).
+        buf = b'{"k\\ncaf\xc3\xa9": 1, "x": 1}'
         assert msgspec.json.decode(buf, type=S).x == 1
 
     def test_decode_lines_invalid_utf8(self):

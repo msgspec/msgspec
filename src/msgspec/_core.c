@@ -18096,10 +18096,25 @@ parse_unicode_end:
     if (MS_LIKELY(*self->input_pos == '"')) {
         /* Skipped strings are still validated as UTF-8 (RFC 8259 §8.1);
          * escape sequences in the span are plain ASCII, so the raw span
-         * can be checked directly. */
-        Py_ssize_t size = self->input_pos - start;
+         * can be checked directly. Detect non-ASCII a word at a time so
+         * pure-ASCII spans skip the full validation pass. */
+        const unsigned char *end = self->input_pos;
         self->input_pos++;
-        return ms_check_valid_utf8(start, size);
+        uint64_t seen = 0;
+        const unsigned char *p = start;
+        while (end - p >= 8) {
+            uint64_t word;
+            memcpy(&word, p, 8);
+            seen |= word;
+            p += 8;
+        }
+        for (; p < end; p++) {
+            seen |= *p;
+        }
+        if (MS_UNLIKELY(seen & 0x8080808080808080ULL)) {
+            return ms_check_valid_utf8(start, end - start);
+        }
+        return 0;
     }
     else if (*self->input_pos == '\\') {
         self->input_pos++;
