@@ -12770,6 +12770,20 @@ end_parsing:
             }
         }
         else {
+            if (
+                MS_UNLIKELY(
+                    is_negative && mantissa == 0 &&
+                    !(type->types & (MS_TYPE_ANY | MS_TYPE_INT | MS_TYPE_INTENUM | MS_TYPE_INTLITERAL)) &&
+                    (type->types & (MS_TYPE_FLOAT | MS_TYPE_DECIMAL))
+                )
+            ) {
+                /* An integer token "-0" decoded as float/Decimal must keep
+                 * its sign, like "-0.0" does (int64 negation loses it). */
+                if (type->types & MS_TYPE_FLOAT) {
+                    return ms_decode_float(-0.0, type, path);
+                }
+                return ms_decode_decimal((char *)start, (Py_ssize_t)(p - start), true, path, NULL);
+            }
             if (is_negative) {
                 return ms_post_decode_int64(
                     -1 * (int64_t)(mantissa), type, path, strict, from_str
