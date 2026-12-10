@@ -566,6 +566,12 @@ class TestDecoderMisc:
         with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
             msgspec.json.Decoder().decode('"\ud800"')
 
+    def test_decode_lone_surrogate_str_input_lines_and_format(self):
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode_lines('"\ud800"\n')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.format('"\ud800"')
+
     def test_decode_lines_invalid_utf8(self):
         decoder = msgspec.json.Decoder()
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
