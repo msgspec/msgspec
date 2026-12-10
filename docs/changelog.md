@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Raise `DecodeError` for invalid UTF-8 in skipped JSON strings and in
+  object keys that are only compared against field names ({pr}`1418`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
