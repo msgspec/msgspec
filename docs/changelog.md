@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Raise `DecodeError`/`EncodeError` instead of `UnicodeEncodeError` for
+  strings containing lone surrogates ({pr}`1419`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
