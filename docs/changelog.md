@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve the sign of integer-token negative zero (`-0`) when decoding as
+  `float` or `Decimal` ({pr}`1420`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
