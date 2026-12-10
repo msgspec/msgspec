@@ -3,6 +3,7 @@ import gc
 import math
 import re
 import sys
+import uuid
 from typing import Annotated, Union
 
 import pytest
@@ -761,6 +762,24 @@ class TestArrayConstraints:
             with pytest.raises(msgspec.ValidationError):
                 dec.decode(proto.encode(Ex(x)))
 
+    @pytest.mark.parametrize("typ", [set, frozenset])
+    def test_set_length_counts_unique_items(self, proto, typ):
+        # Duplicate items in the input don't count towards the length
+        msg = proto.encode([1, 1, 1])
+        with pytest.raises(
+            msgspec.ValidationError, match=r"Expected `array` of length >= 2"
+        ):
+            proto.decode(msg, type=Annotated[typ[int], Meta(min_length=2)])
+        with pytest.raises(
+            msgspec.ValidationError, match=r"Expected `array` of length >= 2"
+        ):
+            msgspec.convert([1, 1, 1], Annotated[typ[int], Meta(min_length=2)])
+
+        res = proto.decode(msg, type=Annotated[typ[int], Meta(max_length=1)])
+        assert res == typ([1])
+        res = msgspec.convert([1, 1, 1], Annotated[typ[int], Meta(max_length=1)])
+        assert res == typ([1])
+
 
 class TestMapConstraints:
     def test_min_length(self, proto):
@@ -793,6 +812,32 @@ class TestMapConstraints:
         x = {"1": 1, "2": 2, "3": 3}
         with pytest.raises(msgspec.ValidationError, match=err_msg):
             dec.decode(proto.encode(Ex(x)))
+
+    def test_length_counts_unique_keys(self, proto):
+        # Duplicate keys in the input don't count towards the length
+        if proto is msgspec.json:
+            msg = b'{"a": 1, "a": 2, "a": 3}'
+        else:
+            msg = b"\x83\xa1a\x01\xa1a\x02\xa1a\x03"
+        with pytest.raises(
+            msgspec.ValidationError, match=r"Expected `object` of length >= 2"
+        ):
+            proto.decode(msg, type=Annotated[dict[str, int], Meta(min_length=2)])
+
+        res = proto.decode(msg, type=Annotated[dict[str, int], Meta(max_length=1)])
+        assert res == {"a": 3}
+
+    def test_convert_length_counts_unique_keys(self):
+        # Keys that are equal after conversion don't count twice
+        u = "c0a80121-7ac0-4e1c-8d0f-3a4b5c6d7e8f"
+        msg = {u: 1, u.upper(): 2}
+        with pytest.raises(
+            msgspec.ValidationError, match=r"Expected `object` of length >= 2"
+        ):
+            msgspec.convert(msg, Annotated[dict[uuid.UUID, int], Meta(min_length=2)])
+
+        res = msgspec.convert(msg, Annotated[dict[uuid.UUID, int], Meta(max_length=1)])
+        assert res == {uuid.UUID(u): 2}
 
     def test_combinations(self, proto):
         class Ex(msgspec.Struct):
