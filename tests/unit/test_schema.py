@@ -3,7 +3,9 @@ import decimal
 import enum
 import json
 import re
+import subprocess
 import sys
+import textwrap
 import typing
 import uuid
 from base64 import b64encode
@@ -32,7 +34,15 @@ import pytest
 import msgspec
 from msgspec import Meta
 
-from .utils import py315_or_later_only, temp_module
+from .utils import (
+    THREE_KINDS,
+    WRAP_KINDS,
+    layered_type,
+    py315_or_later_only,
+    temp_module,
+    three_metas,
+    wrapped_type,
+)
 
 if sys.version_info >= (3, 15):
     # This is needed for `ruff` to recognize `frozendict` name
@@ -230,6 +240,55 @@ def test_newtype():
         "type": "string",
         "maxLength": 10,
     }
+
+
+@pytest.mark.parametrize("kind", WRAP_KINDS)
+def test_metadata_outer_wins_through_alias(kind):
+    inner = Meta(
+        title="inner title",
+        description="inner description",
+        examples=["inner"],
+        extra_json_schema={"x": "inner", "inner_only": 1},
+    )
+    outer = Meta(
+        title="outer title",
+        description="outer description",
+        examples=["outer"],
+        extra_json_schema={"x": "outer", "outer_only": 2},
+    )
+
+    # The annotation closest to the use site wins, whether or not a NewType or
+    # type alias sits between the two
+    with wrapped_type(kind, Annotated[int, inner]) as typ:
+        assert msgspec.json.schema(Annotated[typ, outer]) == {
+            "type": "integer",
+            "title": "outer title",
+            "description": "outer description",
+            "examples": ["outer"],
+            "x": "outer",
+            "inner_only": 1,
+            "outer_only": 2,
+        }
+
+
+@pytest.mark.parametrize("kind", THREE_KINDS)
+def test_metadata_three_layers_through_alias(kind):
+    inner, middle, outer = three_metas()
+
+    with layered_type(kind, inner, middle) as typ:
+        # Outer beats middle beats inner; keys set by fewer layers survive, and
+        # list values concatenate from inner to outer
+        assert msgspec.json.schema(Annotated[typ, outer]) == {
+            "type": "integer",
+            "title": "outer title",
+            "description": "middle description",
+            "examples": ["middle"],
+            "x": "outer",
+            "tags": ["i", "m", "o"],
+            "inner_only": 1,
+            "middle_only": 2,
+            "outer_only": 3,
+        }
 
 
 @pytest.mark.parametrize("typ", [list, tuple, List, Tuple])
@@ -1021,6 +1080,34 @@ def test_dataclass_or_attrs(module):
                 },
                 "required": ["x", "y"],
             },
+        },
+    }
+
+
+def test_attrs_without_annotations():
+    attrs = pytest.importorskip("attrs")
+
+    @attrs.define(auto_attribs=False)
+    class Example:
+        a = attrs.field()
+        b = attrs.field(type=int)
+        c: str = attrs.field()
+        d = attrs.field(default=1)
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {
+            "Example": {
+                "title": "Example",
+                "type": "object",
+                "properties": {
+                    "a": {},
+                    "b": {"type": "integer"},
+                    "c": {"type": "string"},
+                    "d": {"default": 1},
+                },
+                "required": ["a", "b", "c"],
+            }
         },
     }
 
@@ -1990,3 +2077,91 @@ def test_multiline_docstring():
             }
         },
     }
+
+
+def test_multiline_docstring_summary_on_first_line():
+    class Example(msgspec.Struct):
+        pass
+
+    # A docstring as Python 3.12 and older store it: the compiler keeps the
+    # indentation of every line but the first
+    Example.__doc__ = "Summary line.\n\n    More **details**.\n    "
+
+    assert msgspec.json.schema(Example)["$defs"]["Example"]["description"] == (
+        "Summary line.\n\nMore **details**."
+    )
+
+
+@pytest.mark.parametrize(
+    "doc, expected",
+    [
+        # Only whitespace: no description
+        ("   \n    ", None),
+        # Closing quotes indented deeper than the text
+        ("Summary.\n\nMore.\n  ", "Summary.\n\nMore."),
+        # A continuation line at column 0
+        ("Summary.\nNot indented.\n    ", "Summary.\nNot indented."),
+        ("Summary.\n\n\tMore\ttext.\n\t", "Summary.\n\nMore    text."),
+    ],
+)
+def test_docstring_trailing_whitespace_only_line(doc, expected):
+    class Example(msgspec.Struct):
+        pass
+
+    Example.__doc__ = doc
+
+    out = msgspec.json.schema(Example)["$defs"]["Example"]
+    assert out.get("description") == expected
+
+
+def test_docstring_nonstandard_indentation():
+    import inspect
+
+    class Example(msgspec.Struct):
+        pass
+
+    Example.__doc__ = "\u00a0Summary.\n\n  \u2003More details.\n"
+    expected = inspect.cleandoc(textwrap.dedent(Example.__doc__))
+    assert msgspec.json.schema(Example)["$defs"]["Example"]["description"] == expected
+
+
+@pytest.mark.skipif(
+    not getattr(subprocess, "_can_fork_exec", True),
+    reason="subprocess support required",
+)
+def test_docstring_schema_does_not_import_inspect():
+    script = textwrap.dedent(
+        r"""
+        import importlib.util
+        import os
+        import sys
+
+        assert "inspect" not in sys.modules
+        spec = importlib.util.spec_from_file_location(
+            "msgspec", sys.argv[1],
+            submodule_search_locations=[os.path.dirname(sys.argv[1])],
+        )
+        msgspec = importlib.util.module_from_spec(spec)
+        sys.modules["msgspec"] = msgspec
+        spec.loader.exec_module(msgspec)
+        assert "inspect" not in sys.modules
+
+        class Example(msgspec.Struct):
+            x: int
+
+        for doc, expected in [
+            ("Summary.\n\n\tMore.\n", "Summary.\n\nMore."),
+            ("Summary.\n\n    More\u00a0details: \u2603.", "Summary.\n\nMore\u00a0details: \u2603."),
+        ]:
+            Example.__doc__ = doc
+            assert msgspec.json.schema(Example)["$defs"]["Example"]["description"] == expected
+        assert "inspect" not in sys.modules
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script, msgspec.__file__],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

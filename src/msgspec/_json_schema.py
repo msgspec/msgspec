@@ -173,7 +173,32 @@ def _get_doc(t: mi.Type) -> str:
     doc = getattr(cls, "__doc__", "")
     if not doc:
         return ""
-    doc = textwrap.dedent(doc).strip("\r\n")
+    doc = textwrap.dedent(doc).expandtabs()
+    lines = doc.split("\n")
+    margin = None
+    for i, line in enumerate(lines):
+        content = line.lstrip(" ")
+        if content and content[0].isspace():
+            # Other leading whitespace differs across Python versions.
+            from inspect import cleandoc
+
+            doc = cleandoc(doc)
+            break
+        if i == 0:
+            lines[0] = content
+        elif content:
+            indent = len(line) - len(content)
+            if margin is None or indent < margin:
+                margin = indent
+    else:
+        if margin:
+            for i in range(1, len(lines)):
+                lines[i] = lines[i][margin:]
+        while lines and not lines[-1]:
+            lines.pop()
+        while lines and not lines[0]:
+            lines.pop(0)
+        doc = "\n".join(lines)
     if isinstance(t, mi.EnumType):
         if doc == "An enumeration.":
             return ""
