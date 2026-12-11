@@ -597,7 +597,7 @@ ms_decode_utf8(const char *buf, Py_ssize_t size) {
 static int
 ms_get_buffer_decode(PyObject *obj, Py_buffer *view) {
     if (ms_get_buffer(obj, view) < 0) {
-        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+        if (PyUnicode_CheckExact(obj) && PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
             PyErr_Clear();
             PyErr_SetString(
                 msgspec_get_global_state()->DecodeError,
