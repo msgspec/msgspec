@@ -384,14 +384,25 @@ class _SchemaGenerator:
                 if property_names:
                     schema["propertyNames"] = property_names
             elif isinstance(_unwrap_metadata(t.key_type), mi.IntType):
-                # "$" can match before a final newline.
-                property_names = {"pattern": r"^-?(0|[1-9][0-9]*)(?![\s\S])"}
+                property_names = {}
                 key_meta = t.key_type
                 while isinstance(key_meta, mi.Metadata):
                     property_names = mi._merge_json(
                         property_names, key_meta.extra_json_schema
                     )
                     key_meta = key_meta.type
+                # Some regex engines match "$" before a final line terminator.
+                if "pattern" not in property_names:
+                    property_names["pattern"] = "^-?(0|[1-9][0-9]*)$"
+                    invalid_chars = {"pattern": "[^0-9-]"}
+                    if "not" not in property_names:
+                        property_names["not"] = invalid_chars
+                    elif "allOf" not in property_names:
+                        property_names["allOf"] = [{"not": invalid_chars}]
+                    else:
+                        all_of = property_names["allOf"]
+                        if isinstance(all_of, (list, tuple)) and all_of:
+                            property_names["allOf"] = [*all_of, {"not": invalid_chars}]
                 property_names.pop("type", None)
                 if "const" in property_names:
                     property_names["const"] = _int_key_name(property_names["const"])

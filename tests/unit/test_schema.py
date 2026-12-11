@@ -1709,7 +1709,52 @@ def test_dict_int_key_schema(key_type, extra):
     assert msgspec.json.schema(dict[key_type, str]) == {
         "type": "object",
         "additionalProperties": {"type": "string"},
-        "propertyNames": {"pattern": r"^-?(0|[1-9][0-9]*)(?![\s\S])", **extra},
+        "propertyNames": {
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "not": {"pattern": "[^0-9-]"},
+            **extra,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"pattern": "^42$"}, {"pattern": "^42$"}),
+        (
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+        ),
+        (
+            {"not": {"const": "0"}},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+        (
+            {"not": {"const": "0"}, "allOf": [{"maxLength": 2}]},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"maxLength": 2}, {"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+    ],
+)
+def test_dict_int_key_schema_pattern_overrides(extra, expected):
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == expected
+
+
+@pytest.mark.parametrize("all_of", [None, []])
+def test_dict_int_key_schema_preserves_invalid_all_of(all_of):
+    extra = {"not": {"const": "0"}, "allOf": all_of}
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == {
+        "pattern": "^-?(0|[1-9][0-9]*)$",
+        **extra,
     }
 
 
@@ -1750,15 +1795,17 @@ def test_dict_int_key_schema_int_enum_examples_with_int_override(stored, convert
     ["0", "-0", "7", "-12", "10000000000000000000000", "", "-", "+1", "01", "-01"]
     + ["1.0", "1e3", " 1", "1 ", "1\n", "abc"],
 )
-def test_dict_int_key_pattern_matches_decoder(key):
-    pattern = msgspec.json.schema(dict[int, str])["propertyNames"]["pattern"]
+def test_dict_int_key_property_names_match_decoder(key):
+    property_names = msgspec.json.schema(dict[int, str])["propertyNames"]
     try:
         msgspec.json.decode(json.dumps({key: "x"}).encode(), type=dict[int, str])
     except msgspec.ValidationError:
         decodes = False
     else:
         decodes = True
-    assert (re.search(pattern, key) is not None) == decodes
+    matches_pattern = re.search(property_names["pattern"], key) is not None
+    has_invalid_chars = re.search(property_names["not"]["pattern"], key) is not None
+    assert (matches_pattern and not has_invalid_chars) == decodes
 
 
 @py315_or_later_only
