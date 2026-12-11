@@ -18076,7 +18076,28 @@ json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
     const unsigned char *start = self->input_pos;
 
-parse_unicode:
+    bool non_ascii = false;
+
+scan_fragment:
+    /* Detect non-ASCII in the initial scan, without rescanning ASCII strings. */
+    if (!non_ascii) {
+        while (self->input_end - self->input_pos >= 8) {
+            repeat8(parse_ascii_pre);
+            self->input_pos += 8;
+            continue;
+            repeat8(parse_ascii_post);
+        }
+        while (true) {
+            if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
+            if (MS_UNLIKELY(char_is_special_or_nonascii(*self->input_pos))) break;
+            self->input_pos++;
+        }
+    parse_ascii_end:
+        OPT_FORCE_RELOAD(*self->input_pos);
+        if (MS_LIKELY((*self->input_pos & 0x80) == 0)) goto parse_unicode_end;
+        non_ascii = true;
+    }
+
     /* Loop until `"` or `\` */
     while (self->input_end - self->input_pos >= 8) {
         repeat8(parse_unicode_pre);
@@ -18094,24 +18115,10 @@ parse_unicode_end:
     OPT_FORCE_RELOAD(*self->input_pos);
 
     if (MS_LIKELY(*self->input_pos == '"')) {
-        /* Skipped strings are still validated as UTF-8 (RFC 8259 §8.1);
-         * escape sequences in the span are plain ASCII, so the raw span
-         * can be checked directly. Detect non-ASCII a word at a time so
-         * pure-ASCII spans skip the full validation pass. */
+        /* JSON escapes consist of ASCII bytes; validate the original span. */
         const unsigned char *end = self->input_pos;
         self->input_pos++;
-        uint64_t seen = 0;
-        const unsigned char *p = start;
-        while (end - p >= 8) {
-            uint64_t word;
-            memcpy(&word, p, 8);
-            seen |= word;
-            p += 8;
-        }
-        for (; p < end; p++) {
-            seen |= *p;
-        }
-        if (MS_UNLIKELY(seen & 0x8080808080808080ULL)) {
+        if (MS_UNLIKELY(non_ascii)) {
             return ms_check_valid_utf8(start, end - start);
         }
         return 0;
@@ -18163,7 +18170,7 @@ parse_unicode_end:
                 return -1;
             }
         }
-        goto parse_unicode;
+        goto scan_fragment;
     }
     else {
         json_err_invalid(self, "invalid character");
