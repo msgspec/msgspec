@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Constrain the format of integer dictionary keys in generated JSON Schema
+  with a `propertyNames` pattern ({issue}`1340`).
 - Raise `DecodeError` for invalid UTF-8 in skipped JSON strings and in
   object keys that are only compared against field names ({pr}`1418`).
 
