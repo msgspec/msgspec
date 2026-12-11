@@ -1442,6 +1442,17 @@ class TestFloat:
         assert x == 0
         assert isinstance(x, int)
 
+    def test_decode_negative_zero_int_token_prefers_int_in_union(self):
+        x = msgspec.json.decode(b"-0", type=float | int)
+        assert type(x) is int
+        assert x == 0
+
+    def test_decode_negative_zero_int_token_prefers_signed_float_in_union(self):
+        x = msgspec.json.decode(b"-0", type=Decimal | float)
+        assert type(x) is float
+        assert x == 0.0
+        assert math.copysign(1.0, x) == -1.0
+
     @pytest.mark.parametrize("n", range(-15, 15))
     def test_roundtrip_float_powers_10(self, n):
         x = 10.0**n
