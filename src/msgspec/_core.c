@@ -5911,6 +5911,7 @@ static PyObject*
 rename_mapping(PyObject *rename, PyObject *field) {
     PyObject *temp = PyObject_GetItem(rename, field);
     if (temp == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_KeyError)) return NULL;
         PyErr_Clear();
         Py_INCREF(field);
         return field;
@@ -6949,6 +6950,7 @@ StructMeta_new_inner(
     /* Cache access to __post_init__ (if defined). */
     cls->post_init = PyObject_GetAttr((PyObject *)cls, mod->str___post_init__);
     if (cls->post_init == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) goto cleanup;
         PyErr_Clear();
     }
 

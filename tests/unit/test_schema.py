@@ -3,6 +3,7 @@ import decimal
 import enum
 import json
 import math
+import re
 import subprocess
 import sys
 import textwrap
@@ -1878,9 +1879,155 @@ def test_dict_integer_keys_do_not_use_string_property_names():
         ONE = 1
         TWO = 2
 
-    for key_type in (int, Literal[1, 2], Number, Literal["a"] | int):
+    for key_type in (Literal[1, 2], Number, Literal["a"] | int):
         schema = msgspec.json.schema(dict[key_type, int])
         assert "propertyNames" not in schema
+
+
+@pytest.mark.parametrize("key_type", [Any, float, bytes])
+def test_dict_non_string_non_int_keys_have_no_property_names(key_type):
+    assert msgspec.json.schema(dict[key_type, int]) == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+    }
+
+
+@pytest.mark.parametrize(
+    "key_type, extra",
+    [
+        (int, {}),
+        (Annotated[int, Meta(ge=0, title="id")], {"title": "id"}),
+        (
+            Annotated[int, Meta(description="key", examples=[1, -2])],
+            {"description": "key", "examples": ["1", "-2"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"type": "integer", "title": "k"})],
+            {"title": "k"},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"enum": [1, -2, "x"]})],
+            {"enum": ["1", "-2", "x"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"enum": (1, 2)})],
+            {"enum": ["1", "2"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"examples": (4, -5)})],
+            {"examples": ["4", "-5"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"const": 3})],
+            {"const": "3"},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"examples": 5})],
+            {"examples": 5},
+        ),
+    ],
+)
+def test_dict_int_key_schema(key_type, extra):
+    assert msgspec.json.schema(dict[key_type, str]) == {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "propertyNames": {
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "not": {"pattern": "[^0-9-]"},
+            **extra,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"pattern": "^42$"}, {"pattern": "^42$"}),
+        (
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+        ),
+        (
+            {"not": {"const": "0"}},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+        (
+            {"not": {"const": "0"}, "allOf": [{"maxLength": 2}]},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"maxLength": 2}, {"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+    ],
+)
+def test_dict_int_key_schema_pattern_overrides(extra, expected):
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == expected
+
+
+@pytest.mark.parametrize("all_of", [None, []])
+def test_dict_int_key_schema_preserves_invalid_all_of(all_of):
+    extra = {"not": {"const": "0"}, "allOf": all_of}
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == {
+        "pattern": "^-?(0|[1-9][0-9]*)$",
+        **extra,
+    }
+
+
+def test_dict_int_key_schema_int_enum_examples():
+    class Color(enum.IntEnum):
+        RED = 1
+        BLUE = -2
+
+    key_type = Annotated[int, Meta(examples=[Color.RED, Color.BLUE])]
+    schema = msgspec.json.schema(dict[key_type, str])
+    examples = schema["propertyNames"]["examples"]
+    assert examples == ["1", "-2"]
+    encoded = msgspec.json.encode({Color.RED: "a", Color.BLUE: "b"})
+    assert list(json.loads(encoded)) == examples
+
+
+@pytest.mark.parametrize("stored, converted", [(137, 1), (-419, None)])
+def test_dict_int_key_schema_int_enum_examples_with_int_override(stored, converted):
+    class Number(enum.IntEnum):
+        ITEM = stored
+
+        def __int__(self):
+            if converted is None:
+                raise AssertionError("unexpected integer conversion")
+            return converted
+
+    encoded = msgspec.json.encode({Number.ITEM: "x"})
+    key_names = list(json.loads(encoded))
+    assert key_names == [str(stored)]
+
+    key_type = Annotated[int, Meta(examples=[Number.ITEM])]
+    schema = msgspec.json.schema(dict[key_type, str])
+    assert schema["propertyNames"]["examples"] == key_names
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["0", "-0", "7", "-12", "10000000000000000000000", "", "-", "+1", "01", "-01"]
+    + ["1.0", "1e3", " 1", "1 ", "1\n", "abc"],
+)
+def test_dict_int_key_property_names_match_decoder(key):
+    property_names = msgspec.json.schema(dict[int, str])["propertyNames"]
+    try:
+        msgspec.json.decode(json.dumps({key: "x"}).encode(), type=dict[int, str])
+    except msgspec.ValidationError:
+        decodes = False
+    else:
+        decodes = True
+    matches_pattern = re.search(property_names["pattern"], key) is not None
+    has_invalid_chars = re.search(property_names["not"]["pattern"], key) is not None
+    assert (matches_pattern and not has_invalid_chars) == decodes
 
 
 @py315_or_later_only

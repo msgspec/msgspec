@@ -2204,6 +2204,24 @@ class TestRename:
 
         assert Test.__struct_encode_fields__ == ("from", "to")
 
+    def test_rename_mapping_getitem_error_propagates(self):
+        class Rename:
+            def __getitem__(self, key):
+                if key == "a":
+                    raise ZeroDivisionError("oops")
+                raise KeyError(key)
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+
+            class Test(Struct, rename=Rename()):
+                b: int
+                a: int
+
+        class Test2(Struct, rename=Rename()):
+            b: int
+
+        assert Test2.__struct_encode_fields__ == ("b",)
+
     def test_rename_bad_value(self):
         with pytest.raises(ValueError, match="rename='invalid' is unsupported"):
 
@@ -2961,6 +2979,28 @@ class TestPostInit:
 
         with pytest.raises(TypeError):
             Bad2()
+
+    def test_post_init_lookup_error_propagates(self):
+        class Raises:
+            def __get__(self, obj, typ=None):
+                raise ZeroDivisionError("oops")
+
+        class Missing:
+            def __get__(self, obj, typ=None):
+                raise AttributeError("missing")
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+
+            class Ex(Struct):
+                x: int
+                __post_init__ = Raises()
+
+        # AttributeError still means "no __post_init__ defined"
+        class Ex2(Struct):
+            x: int
+            __post_init__ = Missing()
+
+        assert Ex2(1).x == 1
 
     def test_post_init_inheritance(self):
         called = False
