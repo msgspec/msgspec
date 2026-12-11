@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Constrain the format of integer dictionary keys in generated JSON Schema
+  with a `propertyNames` pattern ({issue}`1340`).
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
