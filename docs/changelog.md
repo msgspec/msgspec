@@ -4,6 +4,8 @@
 
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
   `float` or `Decimal` ({pr}`1420`).
+- Constrain the format of integer dictionary keys in generated JSON Schema
+  with a `propertyNames` pattern ({issue}`1340`).
 
 ## Version 0.23.0 (2026-11-28)
 
