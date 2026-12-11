@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-### Bug fixes
-
+- Constrain the format of integer dictionary keys in generated JSON Schema
+  with a `propertyNames` pattern ({issue}`1340`).
 - Fix structs being left untracked by the garbage collector when `__post_init__`
   stores a container in them, which kept reference cycles through the struct
   from ever being freed. This affected `msgspec.structs.force_setattr`, and
