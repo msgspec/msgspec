@@ -14,6 +14,7 @@
 #include "itoa.h"
 #include "ryu.h"
 #include "atof.h"
+#include "simd_str.h"
 
 /* Python version checks */
 #define PY311_PLUS (PY_VERSION_HEX >= 0x030b0000)
@@ -14290,8 +14291,6 @@ json_encode_cstr_inline(EncoderState *self, const char *src, Py_ssize_t len) {
     char *out_end = self->output_buffer_raw + self->max_output_len;
     *out++ = '"';
 
-noescape:
-
 #define write_ascii_pre(i) \
     if (MS_UNLIKELY(escape_table[(uint8_t)src[i]])) goto write_ascii_##i;
 
@@ -14302,11 +14301,23 @@ noescape:
     src += i; \
     goto escape;
 
+#ifdef MS_HAS_SIMD_STR
+    if (MS_UNLIKELY(src_end - src >= 16)) {
+    noescape:
+        if (ms_simd_encode_json_cstr(&src, src_end, &out)) goto escape;
+    }
+noescape_scalar:
+#else
+noescape:
+#endif
     while (src_end - src >= 8) {
         repeat8(write_ascii_pre);
         memcpy(out, src, 8);
         out += 8;
         src += 8;
+#ifdef MS_HAS_SIMD_STR
+        if (MS_UNLIKELY(src_end - src >= 16)) goto noescape;
+#endif
     }
 
     while (MS_LIKELY(src_end > src)) {
@@ -14347,7 +14358,11 @@ escape:
             out += 2;
         }
 
+#ifdef MS_HAS_SIMD_STR
+        goto noescape_scalar;
+#else
         goto noescape;
+#endif
     }
 }
 
@@ -17926,6 +17941,9 @@ top:
     while (self->input_end - self->input_pos >= 8) {
         repeat8(parse_ascii_pre);
         self->input_pos += 8;
+#ifdef MS_HAS_SIMD_STR
+        if (ms_simd_scan_json_ascii(&self->input_pos, self->input_end)) goto parse_ascii_end;
+#endif
         continue;
         repeat8(parse_ascii_post);
     }
@@ -17944,6 +17962,9 @@ parse_ascii_end:
         while (self->input_end - self->input_pos >= 8) {
             repeat8(parse_unicode_pre);
             self->input_pos += 8;
+#ifdef MS_HAS_SIMD_STR
+            if (ms_simd_scan_json_unicode(&self->input_pos, self->input_end)) goto parse_unicode_end;
+#endif
             continue;
             repeat8(parse_unicode_post);
         }
@@ -17963,11 +17984,16 @@ json_decode_string_view(JSONDecoderState *self, char **out, bool *is_ascii) {
     unsigned char *start = self->input_pos;
 
     /* Loop until `"`, `\`, or a non-ascii character */
-    while (self->input_end - self->input_pos >= 8) {
-        repeat8(parse_ascii_pre);
-        self->input_pos += 8;
-        continue;
-        repeat8(parse_ascii_post);
+    if (self->input_end - self->input_pos >= 8) {
+#ifdef MS_HAS_SIMD_STR
+        if (ms_simd_scan_json_ascii(&self->input_pos, self->input_end)) goto parse_ascii_end;
+#endif
+        while (self->input_end - self->input_pos >= 8) {
+            repeat8(parse_ascii_pre);
+            self->input_pos += 8;
+            continue;
+            repeat8(parse_ascii_post);
+        }
     }
     while (true) {
         if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
@@ -17988,11 +18014,16 @@ parse_ascii_end:
     if (MS_UNLIKELY(*self->input_pos & 0x80)) {
         *is_ascii = false;
         /* Loop until `"` or `\` */
-        while (self->input_end - self->input_pos >= 8) {
-            repeat8(parse_unicode_pre);
-            self->input_pos += 8;
-            continue;
-            repeat8(parse_unicode_post);
+        if (self->input_end - self->input_pos >= 8) {
+#ifdef MS_HAS_SIMD_STR
+            if (ms_simd_scan_json_unicode(&self->input_pos, self->input_end)) goto parse_unicode_end;
+#endif
+            while (self->input_end - self->input_pos >= 8) {
+                repeat8(parse_unicode_pre);
+                self->input_pos += 8;
+                continue;
+                repeat8(parse_unicode_post);
+            }
         }
         while (true) {
             if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
@@ -18018,13 +18049,23 @@ static int
 json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
 
-parse_unicode:
-    /* Loop until `"` or `\` */
-    while (self->input_end - self->input_pos >= 8) {
-        repeat8(parse_unicode_pre);
-        self->input_pos += 8;
-        continue;
-        repeat8(parse_unicode_post);
+    if (self->input_end - self->input_pos >= 8) {
+#ifdef MS_HAS_SIMD_STR
+    parse_unicode:
+        if (ms_simd_scan_json_unicode(&self->input_pos, self->input_end)) goto parse_unicode_end;
+    parse_unicode_scalar:
+#else
+    parse_unicode:
+#endif
+        while (self->input_end - self->input_pos >= 8) {
+            repeat8(parse_unicode_pre);
+            self->input_pos += 8;
+#ifdef MS_HAS_SIMD_STR
+            if (self->input_end - self->input_pos >= 16) goto parse_unicode;
+#endif
+            continue;
+            repeat8(parse_unicode_post);
+        }
     }
     while (true) {
         if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
@@ -18086,7 +18127,11 @@ parse_unicode_end:
                 return -1;
             }
         }
+#ifdef MS_HAS_SIMD_STR
+        goto parse_unicode_scalar;
+#else
         goto parse_unicode;
+#endif
     }
     else {
         json_err_invalid(self, "invalid character");
