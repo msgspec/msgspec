@@ -10898,6 +10898,24 @@ ms_passes_map_constraints(Py_ssize_t size, TypeNode *type, PathNode *path) {
     return true;
 }
 
+/* Sets and dicts are checked after decoding, since duplicate items or keys in
+ * the input don't count towards their length. Steals a reference to `out`. */
+static PyObject *
+ms_check_set_constraints(PyObject *out, TypeNode *type, PathNode *path) {
+    if (out != NULL && !ms_passes_array_constraints(PySet_GET_SIZE(out), type, path)) {
+        Py_CLEAR(out);
+    }
+    return out;
+}
+
+static PyObject *
+ms_check_dict_constraints(PyObject *out, TypeNode *type, PathNode *path) {
+    if (out != NULL && !ms_passes_map_constraints(PyDict_GET_SIZE(out), type, path)) {
+        Py_CLEAR(out);
+    }
+    return out;
+}
+
 static bool
 ms_passes_tz_constraint(
     PyObject *tz, TypeNode *type, PathNode *path
@@ -16505,7 +16523,10 @@ static PyObject *
 mpack_decode_array(
     DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *path, bool is_key
 ) {
-    if (MS_UNLIKELY(!ms_passes_array_constraints(size, type, path))) return NULL;
+    if (MS_UNLIKELY(
+        !(type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) &&
+        !ms_passes_array_constraints(size, type, path)
+    )) return NULL;
 
     if (type->types & MS_TYPE_ANY) {
         TypeNode type_any = {MS_TYPE_ANY};
@@ -16520,8 +16541,11 @@ mpack_decode_array(
         return mpack_decode_list(self, size, TypeNode_get_array(type), path);
     }
     else if (type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) {
-        return mpack_decode_set(
-            self, type->types & MS_TYPE_SET, size, TypeNode_get_array(type), path
+        return ms_check_set_constraints(
+            mpack_decode_set(
+                self, type->types & MS_TYPE_SET, size, TypeNode_get_array(type), path
+            ),
+            type, path
         );
     }
     else if (type->types & MS_TYPE_VARTUPLE) {
@@ -16655,10 +16679,12 @@ error:
 #if PY315_PLUS
 static PyObject *
 mpack_decode_frozendict(
-    DecoderState *self, Py_ssize_t size, TypeNode *key_type,
+    DecoderState *self, Py_ssize_t size, TypeNode *type, TypeNode *key_type,
     TypeNode *val_type, PathNode *path
 ) {
-    PyObject *dict = mpack_decode_dict(self, size, key_type, val_type, path);
+    PyObject *dict = ms_check_dict_constraints(
+        mpack_decode_dict(self, size, key_type, val_type, path), type, path
+    );
     return _PyFrozenDict_NewSteal(dict);
 }
 #endif
@@ -16889,9 +16915,6 @@ mpack_decode_map(
         return mpack_decode_dataclass(self, size, type, path);
     }
     else if (type->types & (MS_ANY_DICT | MS_TYPE_ANY)) {
-        if (MS_UNLIKELY(!ms_passes_map_constraints(size, type, path))) {
-            return NULL;
-        }
         TypeNode *key, *val;
         TypeNode type_any = {MS_TYPE_ANY};
         if (type->types & MS_TYPE_ANY) {
@@ -16903,10 +16926,12 @@ mpack_decode_map(
         }
 #if PY315_PLUS
         if (type->types & MS_TYPE_FROZENDICT) {
-            return mpack_decode_frozendict(self, size, key, val, path);
+            return mpack_decode_frozendict(self, size, type, key, val, path);
         }
 #endif
-        return mpack_decode_dict(self, size, key, val, path);
+        return ms_check_dict_constraints(
+            mpack_decode_dict(self, size, key, val, path), type, path
+        );
     }
     else if (type->types & MS_TYPE_STRUCT_UNION) {
         return mpack_decode_struct_union(self, size, type, path, is_key);
@@ -22071,7 +22096,10 @@ convert_seq(
     ConvertState *self, PyObject **items, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
-    if (!ms_passes_array_constraints(size, type, path)) return NULL;
+    if (
+        !(type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) &&
+        !ms_passes_array_constraints(size, type, path)
+    ) return NULL;
 
     if (type->types & MS_TYPE_LIST) {
         return convert_seq_to_list(
@@ -22079,9 +22107,12 @@ convert_seq(
         );
     }
     else if (type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) {
-        return convert_seq_to_set(
-            self, items, size,
-            (type->types & MS_TYPE_SET), TypeNode_get_array(type), path
+        return ms_check_set_constraints(
+            convert_seq_to_set(
+                self, items, size,
+                (type->types & MS_TYPE_SET), TypeNode_get_array(type), path
+            ),
+            type, path
         );
     }
     else if (type->types & MS_TYPE_VARTUPLE) {
@@ -22116,7 +22147,10 @@ convert_any_set(
 
     PyObject *out = NULL;
 
-    if (!ms_passes_array_constraints(size, type, path)) goto done;
+    if (
+        !(type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) &&
+        !ms_passes_array_constraints(size, type, path)
+    ) goto done;
 
     if (type->types & MS_TYPE_LIST) {
         out = convert_seq_to_list(
@@ -22124,10 +22158,13 @@ convert_any_set(
         );
     }
     else if (type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) {
-        out = convert_seq_to_set(
-            self, items, size,
-            (type->types & MS_TYPE_SET),
-            TypeNode_get_array(type), path
+        out = ms_check_set_constraints(
+            convert_seq_to_set(
+                self, items, size,
+                (type->types & MS_TYPE_SET),
+                TypeNode_get_array(type), path
+            ),
+            type, path
         );
     }
     else if (type->types & MS_TYPE_VARTUPLE) {
@@ -22148,8 +22185,6 @@ static PyObject *
 convert_dict_to_dict(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
 ) {
-    Py_ssize_t size = PyDict_GET_SIZE(obj);
-    if (!ms_passes_map_constraints(size, type, path)) return NULL;
     TypeNode *key_type, *val_type;
     TypeNode_get_dict(type, &key_type, &val_type);
 
@@ -22158,7 +22193,7 @@ convert_dict_to_dict(
 
     PyObject *out = PyDict_New();
     if (out == NULL) return NULL;
-    if (PyDict_GET_SIZE(obj) == 0) return out;
+    if (PyDict_GET_SIZE(obj) == 0) return ms_check_dict_constraints(out, type, path);
 
     if (Py_EnterRecursiveCall(" while deserializing an object")) {
         Py_DECREF(out);
@@ -22189,7 +22224,8 @@ convert_dict_to_dict(
         if (status < 0) goto error;
     }
     Py_LeaveRecursiveCall();
-    return out;
+    /* Keys may collide after conversion, check the length of the output */
+    return ms_check_dict_constraints(out, type, path);
 error:
     Py_LeaveRecursiveCall();
     Py_DECREF(out);
