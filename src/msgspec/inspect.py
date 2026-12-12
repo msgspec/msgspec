@@ -3,22 +3,11 @@ from __future__ import annotations
 import datetime
 import decimal
 import enum
+import sys
 import uuid
 from collections.abc import Iterable
-from typing import (
-    Any,
-    Final,
-    Literal,
-    Tuple,
-    Type as typing_Type,
-    TypeVar,
-    Union,
-)
-
-try:
-    from types import UnionType as _types_UnionType  # type: ignore
-except Exception:
-    _types_UnionType = type("UnionType", (), {})  # type: ignore
+from types import UnionType as _types_UnionType
+from typing import Any, Final, Literal, TypeVar, Union
 
 try:
     from typing import TypeAliasType as _TypeAliasType  # type: ignore
@@ -36,6 +25,7 @@ from ._typing_utils import is_struct, is_struct_type
 from ._utils import (  # type: ignore
     _CONCRETE_TYPES,
     _AnnotatedAlias,
+    _is_typeddict,
     get_class_annotations as _get_class_annotations,
     get_dataclass_info as _get_dataclass_info,
     get_typeddict_info as _get_typeddict_info,
@@ -81,7 +71,10 @@ __all__ = (
     "StructType",
     "is_struct",
     "is_struct_type",
+    "FrozenDictType",
 )
+
+_PY315_PLUS = sys.version_info >= (3, 15)
 
 
 def __dir__():
@@ -107,8 +100,8 @@ class Metadata(Type):
     """
 
     type: Type
-    extra_json_schema: Union[dict, None] = None
-    extra: Union[dict, None] = None
+    extra_json_schema: dict | None = None
+    extra: dict | None = None
 
 
 class AnyType(Type):
@@ -140,11 +133,11 @@ class IntType(Type):
         If set, an instance of this type must be a multiple of ``multiple_of``.
     """
 
-    gt: Union[int, None] = None
-    ge: Union[int, None] = None
-    lt: Union[int, None] = None
-    le: Union[int, None] = None
-    multiple_of: Union[int, None] = None
+    gt: int | None = None
+    ge: int | None = None
+    lt: int | None = None
+    le: int | None = None
+    multiple_of: int | None = None
 
 
 class FloatType(Type):
@@ -164,11 +157,11 @@ class FloatType(Type):
         If set, an instance of this type must be a multiple of ``multiple_of``.
     """
 
-    gt: Union[float, None] = None
-    ge: Union[float, None] = None
-    lt: Union[float, None] = None
-    le: Union[float, None] = None
-    multiple_of: Union[float, None] = None
+    gt: float | None = None
+    ge: float | None = None
+    lt: float | None = None
+    le: float | None = None
+    multiple_of: float | None = None
 
 
 class StrType(Type):
@@ -187,9 +180,9 @@ class StrType(Type):
         Note that the pattern is treated as **unanchored**.
     """
 
-    min_length: Union[int, None] = None
-    max_length: Union[int, None] = None
-    pattern: Union[str, None] = None
+    min_length: int | None = None
+    max_length: int | None = None
+    pattern: str | None = None
 
 
 class BytesType(Type):
@@ -205,8 +198,8 @@ class BytesType(Type):
         to ``max_length``.
     """
 
-    min_length: Union[int, None] = None
-    max_length: Union[int, None] = None
+    min_length: int | None = None
+    max_length: int | None = None
 
 
 class ByteArrayType(Type):
@@ -222,8 +215,8 @@ class ByteArrayType(Type):
         to ``max_length``.
     """
 
-    min_length: Union[int, None] = None
-    max_length: Union[int, None] = None
+    min_length: int | None = None
+    max_length: int | None = None
 
 
 class MemoryViewType(Type):
@@ -239,8 +232,8 @@ class MemoryViewType(Type):
         to ``max_length``.
     """
 
-    min_length: Union[int, None] = None
-    max_length: Union[int, None] = None
+    min_length: int | None = None
+    max_length: int | None = None
 
 
 class DateTimeType(Type):
@@ -251,11 +244,11 @@ class DateTimeType(Type):
     tz: bool
         The timezone-requirements for an instance of this type. ``True``
         indicates a timezone-aware value is required, ``False`` indicates a
-        timezone-aware value is required. The default is ``None``, which
+        timezone-naive value is required. The default is ``None``, which
         accepts either timezone-aware or timezone-naive values.
     """
 
-    tz: Union[bool, None] = None
+    tz: bool | None = None
 
 
 class TimeType(Type):
@@ -270,7 +263,7 @@ class TimeType(Type):
         accepts either timezone-aware or timezone-naive values.
     """
 
-    tz: Union[bool, None] = None
+    tz: bool | None = None
 
 
 class DateType(Type):
@@ -306,7 +299,7 @@ class EnumType(Type):
         The corresponding `enum.Enum` type.
     """
 
-    cls: typing_Type[enum.Enum]
+    cls: type[enum.Enum]
 
 
 class LiteralType(Type):
@@ -315,11 +308,12 @@ class LiteralType(Type):
     Parameters
     ----------
     values: tuple
-        A tuple of possible values for this literal instance. Only `str` or
-        `int` literals are supported.
+        A tuple of possible values for this literal instance. Only `bool`,
+        `str`, `int`, or `None` literals are supported, and a single literal
+        may mix these types (e.g. ``Literal[1, None]``).
     """
 
-    values: Union[Tuple[str, ...], Tuple[int, ...]]
+    values: tuple[bool | str | int | None, ...]
 
 
 class CustomType(Type):
@@ -339,11 +333,11 @@ class UnionType(Type):
 
     Parameters
     ----------
-    types: Tuple[Type, ...]
+    types: tuple[type, ...]
         A tuple of possible types for this union.
     """
 
-    types: Tuple[Type, ...]
+    types: tuple[Type, ...]
 
     @property
     def includes_none(self) -> bool:
@@ -370,8 +364,8 @@ class CollectionType(Type):
     """
 
     item_type: Type
-    min_length: Union[int, None] = None
-    max_length: Union[int, None] = None
+    min_length: int | None = None
+    max_length: int | None = None
 
 
 class ListType(CollectionType):
@@ -443,15 +437,40 @@ class TupleType(Type):
 
     Parameters
     ----------
-    item_types: Tuple[Type, ...]
+    item_types: tuple[Type, ...]
         A tuple of types for each element in the tuple.
     """
 
-    item_types: Tuple[Type, ...]
+    item_types: tuple[Type, ...]
 
 
 class DictType(Type):
     """A type corresponding to `dict`.
+
+    Parameters
+    ----------
+    key_type: Type
+        The key type.
+    value_type: Type
+        The value type.
+    min_length: int, optional
+        If set, an instance of this type must have length greater than or equal
+        to ``min_length``.
+    max_length: int, optional
+        If set, an instance of this type must have length less than or equal
+        to ``max_length``.
+    """
+
+    key_type: Type
+    value_type: Type
+    min_length: int | None = None
+    max_length: int | None = None
+
+
+class FrozenDictType(Type):
+    """A type corresponding to `frozendict`.
+
+    Can only be emitted on Python 3.15+.
 
     Parameters
     ----------
@@ -512,12 +531,12 @@ class TypedDictType(Type):
     ----------
     cls: type
         The corresponding TypedDict type.
-    fields: Tuple[Field, ...]
+    fields: tuple[Field, ...]
         A tuple of fields in the TypedDict.
     """
 
     cls: type
-    fields: Tuple[Field, ...]
+    fields: tuple[Field, ...]
 
 
 class NamedTupleType(Type):
@@ -527,12 +546,12 @@ class NamedTupleType(Type):
     ----------
     cls: type
         The corresponding NamedTuple type.
-    fields: Tuple[Field, ...]
+    fields: tuple[Field, ...]
         A tuple of fields in the NamedTuple.
     """
 
     cls: type
-    fields: Tuple[Field, ...]
+    fields: tuple[Field, ...]
 
 
 class DataclassType(Type):
@@ -542,12 +561,12 @@ class DataclassType(Type):
     ----------
     cls: type
         The corresponding dataclass type.
-    fields: Tuple[Field, ...]
+    fields: tuple[Field, ...]
         A tuple of fields in the dataclass.
     """
 
     cls: type
-    fields: Tuple[Field, ...]
+    fields: tuple[Field, ...]
 
 
 class StructType(Type):
@@ -557,7 +576,7 @@ class StructType(Type):
     ----------
     cls: type
         The corresponding Struct type.
-    fields: Tuple[Field, ...]
+    fields: tuple[Field, ...]
         A tuple of fields in the Struct.
     tag_field: str or None, optional
         If set, the field name used for the tag in a tagged union.
@@ -570,10 +589,10 @@ class StructType(Type):
         ``True`` any unknown fields will result in an error.
     """
 
-    cls: typing_Type[msgspec.Struct]
-    fields: Tuple[Field, ...]
-    tag_field: Union[str, None] = None
-    tag: Union[str, int, None] = None
+    cls: type[msgspec.Struct]
+    fields: tuple[Field, ...]
+    tag_field: str | None = None
+    tag: str | int | None = None
     array_like: bool = False
     forbid_unknown_fields: bool = False
 
@@ -650,7 +669,9 @@ def _origin_args_metadata(t):
         origin = getattr(t, "__origin__", None)
         if origin is not None:
             if type(t) is _AnnotatedAlias:
-                metadata.extend(m for m in t.__metadata__ if type(m) is msgspec.Meta)
+                # Layers are unwrapped outermost first, but later metadata wins,
+                # so a layer behind a NewType or type alias goes in front
+                metadata[:0] = [m for m in t.__metadata__ if type(m) is msgspec.Meta]
                 t = origin
             elif origin == Final:
                 t = t.__args__[0]
@@ -677,8 +698,20 @@ def _origin_args_metadata(t):
     return origin, args, tuple(metadata)
 
 
+def _sort_literal_args(args):
+    # `Literal` may mix value types (e.g. `Literal[1, None]`), which a plain
+    # `sorted` can't order since Python 3 forbids comparing across types. Sort
+    # by type name first so members of the same type stay ordered as before,
+    # while mixed-type literals are grouped deterministically instead of
+    # crashing.
+    try:
+        return tuple(sorted(args, key=lambda x: (type(x).__name__, x)))
+    except TypeError:
+        return tuple(args)
+
+
 def _is_enum(t):
-    return type(t) is enum.EnumMeta
+    return isinstance(t, enum.EnumMeta)
 
 
 def _is_dataclass(t):
@@ -689,18 +722,19 @@ def _is_attrs(t):
     return hasattr(t, "__attrs_attrs__")
 
 
-def _is_typeddict(t):
-    try:
-        return issubclass(t, dict) and hasattr(t, "__total__")
-    except TypeError:
-        return False
-
-
 def _is_namedtuple(t):
+    # Keep in sync with `is_namedtuple_class` in `_core.c`: a namedtuple-like
+    # type is a tuple subclass whose `_fields` is a tuple and whose
+    # `_field_defaults` is a dict. Anything else is treated as a custom type by
+    # the decoder, and so must be reported as one here as well.
     try:
-        return issubclass(t, tuple) and hasattr(t, "_fields")
+        if not (issubclass(t, tuple) and hasattr(t, "_fields")):
+            return False
     except TypeError:
         return False
+    return (
+        type(t._fields) is tuple and type(getattr(t, "_field_defaults", None)) is dict
+    )
 
 
 def _merge_json(a, b):
@@ -740,7 +774,7 @@ class _Translator:
         # First construct a decoder to validate the types are valid
         from ._core import MsgpackDecoder
 
-        MsgpackDecoder(Tuple[self.types])
+        MsgpackDecoder(tuple[self.types])
         return tuple(self.translate(t) for t in self.types)
 
     def translate(self, typ):
@@ -881,11 +915,18 @@ class _Translator:
                 min_length=min_length,
                 max_length=max_length,
             )
+        elif _PY315_PLUS and t is frozendict:  # noqa: F821
+            return FrozenDictType(
+                self.translate(args[0]) if args else AnyType(),
+                self.translate(args[1]) if args else AnyType(),
+                min_length=min_length,
+                max_length=max_length,
+            )
         elif t is Union:
             args = tuple(self.translate(a) for a in args if a is not _UnsetType)
             return args[0] if len(args) == 1 else UnionType(args)
         elif t is Literal:
-            return LiteralType(tuple(sorted(args)))
+            return LiteralType(_sort_literal_args(args))
         elif _is_enum(t):
             return EnumType(t)
         elif is_struct_type(t):

@@ -18,6 +18,8 @@ Most combinations of the following types are supported (with a few restrictions)
 - `dict` / `typing.Dict`
 - `set` / `typing.Set`
 - `frozenset` / `typing.FrozenSet`
+- `frozendict <https://docs.python.org/3.15/library/stdtypes.html#frozendict>`__
+  for Python 3.15+
 
 **Msgspec types**
 
@@ -105,7 +107,7 @@ information.
 ``bool``
 --------
 
-Booleans map to their corresponding ``true``/``false`` values in both all
+Booleans map to their corresponding ``true`` / ``false`` values in both all
 supported protocols.
 
 .. code-block:: python
@@ -116,9 +118,9 @@ supported protocols.
     >>> msgspec.json.decode(b'true')
     True
 
-If ``strict=False`` is specified, values of ``"true"``/``"1"``/``1`` or
-``"false"``/``"0"``/``0`` (case insensitive for strings) may also be coerced to
-``True``/``False`` respectively. See :ref:`strict-vs-lax` for more information.
+If ``strict=False`` is specified, values of ``"true"`` / ``"1"`` / ``1`` or
+``"false"`` / ``"0"`` / ``0`` (case insensitive for strings) may also be coerced to
+``True`` / ``False`` respectively. See :ref:`strict-vs-lax` for more information.
 
 .. code-block:: python
 
@@ -193,9 +195,9 @@ provided, the `int` will be automatically converted.
     123.0
 
 If ``strict=False`` is specified, string values may also be coerced to floats.
-Note that in this case the strings ``"nan"``, ``"inf"``/``"infinity"``,
-``"-inf"``/``"-infinity"`` (case insensitive) will coerce to
-``nan``/``inf``/``-inf``. See :ref:`strict-vs-lax` for more information.
+Note that in this case the strings ``"nan"``, ``"inf"`` / ``"infinity"``,
+``"-inf"`` / ``"-infinity"`` (case insensitive) will coerce to
+``nan`` / ``inf`` / ``-inf``. See :ref:`strict-vs-lax` for more information.
 
 .. code-block:: python
 
@@ -236,7 +238,7 @@ Bytes-like objects map to base64-encoded strings in JSON, YAML, and TOML. The
     >>> msg = msgspec.json.encode(b"\xf0\x9d\x84\x9e")
 
     >>> msg
-    b'"85+Eng=="'
+    b'"8J2Eng=="'
 
     >>> msgspec.json.decode(msg, type=bytes)
     b'\xf0\x9d\x84\x9e'
@@ -334,7 +336,7 @@ more information.
     msgspec.ValidationError: Expected `datetime`, got `float`
 
     >>> msgspec.json.decode(b"1617405490.000123", type=datetime.datetime, strict=False)
-    datetime.datetime(2021, 4, 2, 18, 18, 10, 123, tzinfo=datetime.timezone.utc)
+    datetime.datetime(2021, 4, 2, 23, 18, 10, 123, tzinfo=datetime.timezone.utc)
 
 ``date``
 --------
@@ -602,6 +604,43 @@ numbers by creating a ``Encoder`` and specifying ``decimal_format='number'``.
     >>> encoder.encode(x)
     b'1.2345'
 
+.. note::
+
+    It is impossible to represent ``NaN``, ``sNaN``, ``Inf``,
+    and other non-finite decimal values as numbers.
+    `ValueError` will be raised in this case.
+    Prefer string format if these values are needed.
+
+For JSON and MessagePack you may also pass a callable to ``decimal_format`` to
+customize how decimals are encoded. The callable will be called with the
+`decimal.Decimal` instance as the only argument, and must return a JSON-serializable
+value (but **not** another `decimal.Decimal` or a nested structure containing
+`decimal.Decimal`). This is useful for custom rounding, formatting, or transforming
+decimal values before encoding.
+
+.. code-block:: python
+
+    >>> import decimal
+
+    >>> class Price(msgspec.Struct):
+    ...     amount: decimal.Decimal
+    ...     currency: str
+
+    >>> enc = msgspec.json.Encoder(
+    ...     decimal_format=lambda d: str(d.quantize(decimal.Decimal("0.01")))
+    ... )
+    >>> enc.encode(Price(amount=decimal.Decimal("10.123456"), currency="USD"))
+    b'{"amount":"10.12","currency":"USD"}'
+
+.. warning::
+
+    The callable passed to ``decimal_format`` must **not** return a
+    `decimal.Decimal` instance or any nested structure (list, dict, tuple, set)
+    containing `decimal.Decimal`, as this would cause infinite recursion. The
+    callable should return a `str`, `int`, `float`, or other JSON-serializable
+    type. If the callable returns a value containing a `decimal.Decimal`, a
+    `TypeError` will be raised.
+
 This setting is not yet supported for YAML or TOML - if this option is
 important for you please `open an issue`_.
 
@@ -660,14 +699,12 @@ a ``list`` subclass you'll need to implement a ``dec_hook`` (see
     >>> msgspec.json.decode(b'[1,2,3]', type=set)
     {1, 2, 3}
 
-    >>> from typing import Set
-
     >>> # Decode as a set of ints
-    ... msgspec.json.decode(b'[1, 2, 3]', type=Set[int])
+    ... msgspec.json.decode(b'[1, 2, 3]', type=set[int])
     {1, 2, 3}
 
     >>> # Oops, all elements should be ints
-    ... msgspec.json.decode(b'[1, 2, "oops"]', type=Set[int])
+    ... msgspec.json.decode(b'[1, 2, "oops"]', type=set[int])
     Traceback (most recent call last):
       File "<stdin>", line 1, in <module>
     msgspec.ValidationError: Expected `int`, got `str` - at `$[2]`
@@ -750,14 +787,12 @@ respective types (if specified).
     >>> msgspec.json.encode({"x": 1, "y": 2})
     b'{"x":1,"y":2}'
 
-    >>> from typing import Dict
-
     >>> # Decode as a Dict of str -> int
-    ... msgspec.json.decode(b'{"x":1,"y":2}', type=Dict[str, int])
+    ... msgspec.json.decode(b'{"x":1,"y":2}', type=dict[str, int])
     {"x": 1, "y": 2}
 
     >>> # Oops, there's a mistyped value
-    ... msgspec.json.decode(b'{"x":1,"y":"oops"}', type=Dict[str, int])
+    ... msgspec.json.decode(b'{"x":1,"y":"oops"}', type=dict[str, int])
     Traceback (most recent call last):
       File "<stdin>", line 1, in <module>
     msgspec.ValidationError: Expected `int`, got `str` - at `$[...]`
@@ -767,7 +802,7 @@ respective types (if specified).
 
 `typing.TypedDict` provides a way to specify different types for different
 values in a ``dict``, rather than a single value type (the ``int`` in
-``Dict[str, int]``, for example).  At runtime these are just standard
+``dict[str, int]``, for example).  At runtime these are just standard
 ``dict`` types, the ``TypedDict`` type is only there to provide the schema
 information during decoding. Note that ``msgspec`` supports both
 `typing.TypedDict` and ``typing_extensions.TypedDict`` (a backport).
@@ -845,7 +880,7 @@ additional features.
     msgspec.ValidationError: Expected `int`, got `str` - at `$.age`
 
 Other types that duck-type as ``dataclasses`` are also supported, such as
-`pydantic dataclasses <https://docs.pydantic.dev/latest/usage/dataclasses/>`__.
+`pydantic dataclasses <https://pydantic.dev/docs/validation/latest/concepts/dataclasses/>`__.
 
 .. code-block:: python
 
@@ -934,8 +969,8 @@ match or if any required fields are missing.
 
     >>> class User(msgspec.Struct):
     ...     name: str
-    ...     groups: Set[str] = set()
-    ...     email: Optional[str] = None
+    ...     groups: set[str] = set()
+    ...     email: str | None = None
 
     >>> alice = User("alice", groups={"admin", "engineering"})
 
@@ -951,7 +986,7 @@ match or if any required fields are missing.
     ... """
 
     >>> msgspec.json.decode(msg, type=User)
-    User(name='bob', groups=[], email="bob@company.com")
+    User(name='bob', groups=set(), email="bob@company.com")
 
     >>> wrong_type = b"""
     ... {
@@ -975,12 +1010,10 @@ Type checking also still applies.
 
 .. code-block:: python
 
-    >>> from typing import Set, Optional
-
     >>> class User(msgspec.Struct, array_like=True):
     ...     name: str
-    ...     groups: Set[str] = set()
-    ...     email: Optional[str] = None
+    ...     groups: set[str] = set()
+    ...     email: str | None = None
 
     >>> alice = User("alice", groups={"admin", "engineering"})
 
@@ -988,12 +1021,12 @@ Type checking also still applies.
     b'["alice",["admin","engineering"],null]'
 
     >>> msgspec.json.decode(b'["bob"]', type=User)
-    User(name="bob", groups=[], email=None)
+    User(name="bob", groups=set(), email=None)
 
     >>> msgspec.json.decode(b'["carol", ["admin"], null, ["extra", "field"]]', type=User)
-    User(name="carol", groups=["admin"], email=None)
+    User(name="carol", groups={"admin"}, email=None)
 
-    >>> msgspec.json.decode(b'["david", ["finance", 123]]')
+    >>> msgspec.json.decode(b'["david", ["finance", 123]]', type=User)
     Traceback (most recent call last):
       File "<stdin>", line 1, in <module>
     msgspec.ValidationError: Expected `str`, got `int` - at `$[1][1]`
@@ -1050,6 +1083,12 @@ determine whether a field was left unset, or explicitly set to ``None``
 ``UNSET`` fields are supported for `msgspec.Struct`, `dataclasses`, and attrs_
 types. It is an error to use `msgspec.UNSET` or `msgspec.UnsetType` anywhere
 other than a field for one of these types.
+
+Omission of ``UNSET`` fields applies to `msgspec.json.encode`,
+`msgspec.msgpack.encode`, `msgspec.yaml.encode`, `msgspec.toml.encode`, and
+`msgspec.to_builtins`. `msgspec.structs.asdict` and `msgspec.structs.astuple`
+always include every field, so ``UNSET`` values appear in their output
+unchanged - see :ref:`to-builtins-vs-asdict`.
 
 ``Enum`` / ``IntEnum`` / ``StrEnum``
 ------------------------------------
@@ -1143,6 +1182,7 @@ purpose, but with a `typing.Literal` the decoded values are literal `int` or
 A literal can be composed of any of the following objects:
 
 - `None`
+- `bool` values (`True` and `False`)
 - `int` values
 - `str` values
 - Nested `typing.Literal` types
@@ -1169,6 +1209,12 @@ values, or doesn't match any of their component types.
     Traceback (most recent call last):
       File "<stdin>", line 1, in <module>
     msgspec.ValidationError: Expected `int`, got `str`
+
+    >>> msgspec.json.decode(b'true', type=Literal[True])
+    True
+
+    >>> msgspec.json.decode(b'false', type=Literal[True, False])
+    False
 
 ``NewType``
 -----------
@@ -1410,14 +1456,12 @@ Union restrictions are as follows:
   multiple struct types are only supported through :ref:`struct-tagged-unions`.
 
 - Unions with custom types are unsupported beyond optionality (i.e.
-  ``Optional[CustomType]``)
+  ``CustomType | None``)
 
 .. code-block:: python
 
-    >>> from typing import Union, List
-
     >>> # A decoder expecting either an int, a str, or a list of strings
-    ... decoder = msgspec.json.Decoder(Union[int, str, List[str]])
+    ... decoder = msgspec.json.Decoder(int | str | list[str])
 
     >>> decoder.decode(b'1')
     1
@@ -1495,7 +1539,7 @@ field (``point``) depends on the value of another (``dimensions``).
     ...     dimensions: int
     ...     point: msgspec.Raw  # use msgspec.Raw to delay decoding the point field
 
-    >>> def decode_point(msg: bytes) -> Union[Point1D, Point2D, Point3D]:
+    >>> def decode_point(msg: bytes) -> Point1D | Point2D | Point3D:
     ...     """A function for efficiently decoding the `point` field"""
     ...     # First decode the outer `Model` struct. Decoding of the `point`
     ...     # field is delayed, with the composite bytes stored as a `Raw` object
@@ -1523,6 +1567,16 @@ field (``point``) depends on the value of another (``dimensions``).
 
     >>> decode_point(b'{"dimensions": 3, "point": {"x": 1, "y": 2, "z": 3}}')
     Point3D(x=1, y=2, z=3)
+
+.. note::
+
+    `msgspec.Raw` values are only populated by `msgspec.json.decode` and
+    `msgspec.msgpack.decode`, which can capture the original encoded bytes of
+    a field before decoding it further. `msgspec.convert` (and anything
+    built on it, like `msgspec.yaml.decode` and `msgspec.toml.decode`)
+    operates on already-decoded Python objects, so there's no encoded byte
+    buffer left to capture -- a `Raw`-typed field will only accept an
+    already-constructed `Raw` object as input, not an arbitrary value.
 
 
 ``Any``
@@ -1598,7 +1652,7 @@ TOML_ types are decoded to Python types as follows:
 .. _MessagePack: https://msgpack.org
 .. _YAML: https://yaml.org
 .. _TOML: https://toml.io/en/
-.. _pydantic: https://docs.pydantic.dev/latest/
+.. _pydantic: https://pydantic.dev/docs/validation/latest/get-started/
 .. _pendulum: https://pendulum.eustace.io/
 .. _RFC8259: https://datatracker.ietf.org/doc/html/rfc8259
 .. _RFC3339: https://datatracker.ietf.org/doc/html/rfc3339
@@ -1612,5 +1666,5 @@ TOML_ types are decoded to Python types as follows:
 .. _pyright: https://github.com/microsoft/pyright
 .. _generic types:
 .. _user-defined generic types: https://docs.python.org/3/library/typing.html#user-defined-generic-types
-.. _open an issue: https://github.com/jcrist/msgspec/issues>
+.. _open an issue: https://github.com/msgspec/msgspec/issues
 .. _ISO 8601 duration strings: https://en.wikipedia.org/wiki/ISO_8601#Durations

@@ -6,22 +6,20 @@ import math
 import sys
 import uuid
 from base64 import b64encode
+from collections import UserDict
 from collections.abc import MutableMapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from threading import Event
 from typing import (
     Annotated,
     Any,
     Dict,
-    FrozenSet,
     Generic,
-    List,
     Literal,
     NamedTuple,
-    Set,
-    Tuple,
     TypedDict,
     TypeVar,
-    Union,
 )
 
 import pytest
@@ -29,14 +27,23 @@ import pytest
 import msgspec
 from msgspec import Meta, Struct, ValidationError, convert, to_builtins
 
-from .utils import max_call_depth, temp_module
+from .utils import (
+    emscripten_stack_limited,
+    max_call_depth,
+    py315_or_later_only,
+    temp_module,
+)
 
 try:
     import attrs
 except ImportError:
     attrs = None
 
-PY310 = sys.version_info[:2] >= (3, 10)
+if sys.version_info >= (3, 15):
+    # This is needed for `ruff` to recognize `frozendict` name
+    # and to not raise `F821`:
+    from builtins import frozendict
+
 PY311 = sys.version_info[:2] >= (3, 11)
 PY312 = sys.version_info[:2] >= (3, 12)
 
@@ -172,6 +179,20 @@ def dictcls(request):
         return GetItemObj
 
 
+@pytest.fixture(params=["frozendict", "subclass", "mapping"])
+def frozendictcls(request):
+    assert sys.version_info >= (3, 15), "Do not use frozendictcls on <3.15"
+    if request.param == "frozendict":
+        return frozendict
+    elif request.param == "subclass":
+
+        class SubFrozenDict(frozendict): ...
+
+        return SubFrozenDict
+    else:
+        return GetItemObj
+
+
 def assert_eq(x, y):
     assert type(x) is type(y)
     if type(x) is float and math.isnan(x):
@@ -253,7 +274,7 @@ class TestConvert:
 
     def test_unsupported_output_type(self):
         with pytest.raises(TypeError, match="more than one array-like"):
-            convert({}, Union[List[int], Tuple[str, ...]])
+            convert({}, list[int] | tuple[str, ...])
 
     @pytest.mark.parametrize(
         "val, got",
@@ -410,6 +431,17 @@ class TestFloat:
         assert isinstance(res, float)
         with pytest.raises(ValidationError, match="Expected `float`, got `null`"):
             convert(None, float)
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_float_from_int_out_of_range(self, strict):
+        # A python int too large to represent as a C double must raise a
+        # ValidationError, matching json.decode, rather than leaking the
+        # OverflowError PyLong_AsDouble sets as a SystemError.
+        big = 10**400
+        with pytest.raises(ValidationError, match="Number out of range"):
+            convert(big, float, strict=strict)
+        with pytest.raises(ValidationError, match="Number out of range"):
+            convert({"x": big}, dict[str, float], strict=strict)
 
     @pytest.mark.parametrize(
         "meta, good, bad",
@@ -880,6 +912,25 @@ class TestEnum:
         with pytest.raises(ValidationError, match="Invalid enum value 6"):
             msgspec.convert(6, Ex)
 
+    @pytest.mark.parametrize(
+        "base_metacls", [enum.EnumMeta] + ([enum.EnumType] if PY311 else [])
+    )
+    def test_enum_with_custom_metaclass(self, base_metacls):
+        class ChoicesMeta(base_metacls):
+            """My custom enum metaclass"""
+
+        class Test(enum.Enum, metaclass=ChoicesMeta):
+            A = "apple"
+            B = "banana"
+
+        assert convert(Test.A, Test) is Test.A
+        assert convert("apple", Test) is Test.A
+        assert convert("banana", Test) is Test.B
+        with pytest.raises(ValidationError, match="Invalid enum value 'ceeee'"):
+            convert("ceeee", Test)
+        with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
+            convert(1, Test)
+
 
 class TestLiteral:
     def test_str_literal(self):
@@ -902,6 +953,18 @@ class TestLiteral:
         with pytest.raises(ValidationError, match="Expected `int`, got `str`"):
             convert("A", typ)
 
+    def test_bool_literal(self):
+        assert convert(True, Literal[True]) is True
+        assert convert(False, Literal[False]) is False
+        assert convert(True, Literal[True, False]) is True
+        assert convert(False, Literal[True, False]) is False
+        with pytest.raises(ValidationError, match="Invalid enum value False"):
+            convert(False, Literal[True])
+        with pytest.raises(ValidationError, match="Invalid enum value True"):
+            convert(True, Literal[False])
+        with pytest.raises(ValidationError, match="Expected `bool`, got `str`"):
+            convert("yes", Literal[True])
+
 
 class TestSequences:
     def test_any_sequence(self):
@@ -916,13 +979,13 @@ class TestSequences:
     @seq_in_type
     @pytest.mark.parametrize(
         "out_type_annot",
-        [(list, List), (tuple, Tuple), (set, Set), (frozenset, FrozenSet)],
+        [(list, list), (tuple, tuple), (set, set), (frozenset, frozenset)],
     )
     @pytest.mark.parametrize("item_annot", [None, int])
     def test_sequence(self, in_type, out_type_annot, item_annot):
         out_type, out_annot = out_type_annot
         if item_annot is not None:
-            if out_annot is Tuple:
+            if out_annot is tuple:
                 out_annot = out_annot[item_annot, ...]
             else:
                 out_annot = out_annot[item_annot]
@@ -933,7 +996,7 @@ class TestSequences:
 
     @seq_in_type
     @pytest.mark.parametrize(
-        "out_annot", [List[int], Tuple[int, ...], Set[int], FrozenSet[int]]
+        "out_annot", [list[int], tuple[int, ...], set[int], frozenset[int]]
     )
     def test_sequence_wrong_item_type(self, in_type, out_annot):
         with pytest.raises(
@@ -946,6 +1009,33 @@ class TestSequences:
         with pytest.raises(ValidationError, match=r"Expected `array`, got `int`"):
             assert convert(1, out_type)
 
+    @pytest.mark.parametrize(
+        "obj, out_annot, got",
+        [
+            ([{"a": 1}], set, "dict"),
+            ([{"a": 1}], frozenset, "dict"),
+            ([[1, 2]], set[list[int]], "list"),
+        ],
+    )
+    def test_unhashable_item(self, obj, out_annot, got):
+        """Unhashable items can't be added to a set, this should raise a
+        `ValidationError` rather than a bare `TypeError`."""
+        with pytest.raises(
+            ValidationError,
+            match=rf"Expected a hashable value, got `{got}` - at `\$\[0\]`",
+        ):
+            assert convert(obj, out_annot)
+
+    def test_unhashable_item_nested_path(self):
+        class Ex(msgspec.Struct):
+            values: set
+
+        with pytest.raises(
+            ValidationError,
+            match=r"Expected a hashable value, got `dict` - at `\$\.values\[0\]`",
+        ):
+            convert({"values": [{"a": 1}]}, Ex)
+
     @pytest.mark.parametrize("kind", ["list", "tuple", "fixtuple", "set"])
     @pytest.mark.skipif(
         PY312,
@@ -954,21 +1044,21 @@ class TestSequences:
     def test_sequence_cyclic_recursion(self, kind):
         depth = 50
         if kind == "list":
-            typ = List[int]
+            typ = list[int]
             for _ in range(depth):
-                typ = List[typ]
+                typ = list[typ]
         elif kind == "tuple":
-            typ = Tuple[int, ...]
+            typ = tuple[int, ...]
             for _ in range(depth):
-                typ = Tuple[typ, ...]
+                typ = tuple[typ, ...]
         elif kind == "fixtuple":
-            typ = Tuple[int]
+            typ = tuple[int]
             for _ in range(depth):
-                typ = Tuple[typ]
+                typ = tuple[typ]
         elif kind == "set":
-            typ = FrozenSet[int]
+            typ = frozenset[int]
             for _ in range(depth):
-                typ = FrozenSet[typ]
+                typ = frozenset[typ]
 
         class Cache(Struct):
             value: typ
@@ -997,7 +1087,7 @@ class TestSequences:
                 convert({"x": list(range(n))}, Ex)
 
     def test_fixtuple_any(self):
-        typ = Tuple[Any, Any, Any]
+        typ = tuple[Any, Any, Any]
         sol = (1, "two", False)
         res = convert([1, "two", False], typ)
         assert res == sol
@@ -1012,7 +1102,7 @@ class TestSequences:
             convert((1, "two"), typ)
 
     def test_fixtuple_typed(self):
-        typ = Tuple[int, str, bool]
+        typ = tuple[int, str, bool]
         sol = (1, "two", False)
         res = convert([1, "two", False], typ)
         assert res == sol
@@ -1081,6 +1171,7 @@ class TestNamedTuple:
         with pytest.raises(ValidationError, match="Expected `array`, got `object`"):
             convert({"a": 1, "b": "two"}, Example)
 
+    @emscripten_stack_limited
     def test_namedtuple_cyclic_recursion(self):
         source = """
         from __future__ import annotations
@@ -1088,7 +1179,7 @@ class TestNamedTuple:
 
         class Ex(NamedTuple):
             a: int
-            b: Union[Ex, None]
+            b: Ex | None
         """
         with temp_module(source) as mod:
             msg = [1]
@@ -1113,6 +1204,23 @@ class TestNamedTuple:
         with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
             convert(msg, Ex3)
 
+    def test_namedtuple_hash_preserved(self):
+        """Hash of converted NamedTuple matches hash of original.
+
+        Regression test for gh-967."""
+
+        class Key(NamedTuple):
+            value: int
+
+        original = Key(value=42)
+        converted = convert([42], Key)
+
+        assert original == converted
+        assert hash(original) == hash(converted)
+
+        d = {original: "found"}
+        assert converted in d
+
 
 class TestDict:
     def test_any_dict(self, dictcls):
@@ -1120,30 +1228,128 @@ class TestDict:
 
     def test_empty_dict(self, dictcls):
         assert convert(dictcls({}), dict) == {}
-        assert convert(dictcls({}), Dict[int, int]) == {}
+        assert convert(dictcls({}), dict[int, int]) == {}
 
     def test_typed_dict(self, dictcls):
-        res = convert(dictcls({"x": 1, "y": 2}), Dict[str, float])
+        res = convert(dictcls({"x": 1, "y": 2}), dict[str, float])
         assert res == {"x": 1.0, "y": 2.0}
         assert all(type(v) is float for v in res.values())
 
         with pytest.raises(
             ValidationError, match=r"Expected `str`, got `int` - at `\$\[\.\.\.\]`"
         ):
-            convert(dictcls({"x": 1}), Dict[str, str])
+            convert(dictcls({"x": 1}), dict[str, str])
 
         with pytest.raises(
             ValidationError, match=r"Expected `int`, got `str` - at `key` in `\$`"
         ):
-            convert(dictcls({"x": 1}), Dict[int, str])
+            convert(dictcls({"x": 1}), dict[int, str])
+
+    def test_unhashable_key(self, dictcls):
+        """A key that converts to an unhashable value can't be added to the
+        output dict, this should raise a `ValidationError` rather than a bare
+        `TypeError`."""
+        with pytest.raises(
+            ValidationError,
+            match=r"Expected a hashable value, got `list` - at `key` in `\$`",
+        ):
+            convert(dictcls({(1, 2): 0}), dict[list[int], int])
+
+    def test_unhashable_key_nested_path(self):
+        class Ex(Struct):
+            values: dict[list[int], int]
+
+        with pytest.raises(
+            ValidationError,
+            match=r"Expected a hashable value, got `list` - at `key` in `\$\.values`",
+        ):
+            convert({"values": {(1, 2): 0}}, Ex)
 
     def test_dict_wrong_type(self):
         with pytest.raises(ValidationError, match=r"Expected `object`, got `int`"):
             assert convert(1, dict)
 
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_dict_getitem_without_keys(self, strict):
+        class Table:
+            def __getitem__(self, key):
+                pytest.fail("Should not access non-mapping items")
+
+        class Ex(Struct):
+            table: dict[str, Any]
+
+        with pytest.raises(ValidationError) as rec:
+            convert({"table": Table()}, Ex, strict=strict)
+        assert str(rec.value) == "Expected `object`, got `Table` - at `$.table`"
+
+    @pytest.mark.parametrize(
+        "keys_type",
+        [
+            list,
+            tuple,
+            iter,
+            lambda keys: dict.fromkeys(keys).keys(),
+            lambda keys: UserDict.fromkeys(keys).keys(),
+        ],
+    )
+    def test_dict_duck_mapping(self, keys_type):
+        class DuckMapping:
+            def keys(self):
+                return keys_type(["x", "y", "x"])
+
+            def __getitem__(self, key):
+                return {"x": 1, "y": 2}[key]
+
+        res = convert(DuckMapping(), dict[str, float])
+        assert res == {"x": 1.0, "y": 2.0}
+
+    def test_dict_mapping_keys_lookup_error(self):
+        class BadMapping:
+            @property
+            def keys(self):
+                raise RuntimeError("boom")
+
+            def __getitem__(self, key):
+                pytest.fail("Should not access items when keys lookup fails")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            convert(BadMapping(), dict)
+
+    def test_dict_mapping_keys_call_error_propagates(self):
+        class BadMapping:
+            def keys(self):
+                raise RuntimeError("boom")
+
+            def __getitem__(self, key):
+                pytest.fail("Should not access items when keys call fails")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            convert(BadMapping(), dict)
+
+    def test_dict_mapping_getitem_error_propagates(self):
+        class BadMapping:
+            def keys(self):
+                return ["x"]
+
+            def __getitem__(self, key):
+                raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            convert(BadMapping(), dict)
+
+    def test_dict_mapping_keys_not_callable(self):
+        class BadMapping:
+            keys = None
+
+            def __getitem__(self, key):
+                return 1
+
+        with pytest.raises(TypeError, match="not callable"):
+            convert(BadMapping(), dict)
+
     def test_str_formatted_keys(self):
         msg = {uuid.uuid4(): 1, uuid.uuid4(): 2}
-        res = convert(to_builtins(msg), Dict[uuid.UUID, int])
+        res = convert(to_builtins(msg), dict[uuid.UUID, int])
         assert res == msg
 
     @pytest.mark.parametrize("key_type", ["int", "enum", "literal"])
@@ -1159,26 +1365,54 @@ class TestDict:
             Key = int
             sol = msg
 
-        res = convert(msg, Dict[Key, str])
+        res = convert(msg, dict[Key, str])
         assert res == sol
 
-        res = convert(msg, Dict[Key, str], str_keys=True)
+        res = convert(msg, dict[Key, str], str_keys=True)
         assert res == sol
 
         str_msg = dictcls(to_builtins(dict(msg), str_keys=True))
-        res = convert(str_msg, Dict[Key, str], str_keys=True)
+        res = convert(str_msg, dict[Key, str], str_keys=True)
         assert res == sol
 
         with pytest.raises(
             ValidationError, match=r"Expected `int`, got `str` - at `key` in `\$`"
         ):
-            convert(str_msg, Dict[Key, str])
+            convert(str_msg, dict[Key, str])
+
+    @pytest.mark.parametrize(
+        "key, sol",
+        [
+            ("2022-01-02T03:04:05", datetime.datetime(2022, 1, 2, 3, 4, 5)),
+            ("2022-01-02", datetime.date(2022, 1, 2)),
+            ("12:34:00", datetime.time(12, 34)),
+        ],
+    )
+    def test_str_keys_builtin_types(self, dictcls, key, sol):
+        """With `str_keys`, keys only arrive as strings, so they are parsed even
+        when their type is listed in `builtin_types`"""
+        res = convert(
+            dictcls({key: 1}),
+            dict[type(sol), int],
+            builtin_types=(datetime.datetime, datetime.date, datetime.time),
+            str_keys=True,
+        )
+        assert res == {sol: 1}
+
+        # Values of a type in `builtin_types` are still not parsed from str
+        with pytest.raises(ValidationError, match="got `str`"):
+            convert(
+                dictcls({"x": key}),
+                dict[str, type(sol)],
+                builtin_types=(datetime.datetime, datetime.date, datetime.time),
+                str_keys=True,
+            )
 
     def test_non_str_keys(self, dictcls):
-        convert(dictcls({1.5: 1}), Dict[float, int]) == {1.5: 1}
+        convert(dictcls({1.5: 1}), dict[float, int]) == {1.5: 1}
 
         with pytest.raises(ValidationError):
-            convert(dictcls({"x": 1}), Dict[Tuple[int, int], int], str_keys=True)
+            convert(dictcls({"x": 1}), dict[tuple[int, int], int], str_keys=True)
 
     @pytest.mark.skipif(
         PY312,
@@ -1186,9 +1420,9 @@ class TestDict:
     )
     def test_dict_cyclic_recursion(self, dictcls):
         depth = 50
-        typ = Dict[str, int]
+        typ = dict[str, int]
         for _ in range(depth):
-            typ = Dict[str, typ]
+            typ = dict[str, typ]
 
         class Cache(Struct):
             value: typ
@@ -1217,48 +1451,278 @@ class TestDict:
                 convert(dictcls({"x": x}), Ex)
 
 
+@py315_or_later_only
+class TestFrozenDict:
+    def test_getitem_without_keys(self):
+        class DuckMapping:
+            def __getitem__(self, key):
+                return 1
+
+        with pytest.raises(
+            ValidationError, match="Expected `object`, got `DuckMapping`"
+        ):
+            convert(DuckMapping(), frozendict[str, float])
+
+    def test_duck_mapping(self):
+        class DuckMapping:
+            def keys(self):
+                return ["x"]
+
+            def __getitem__(self, key):
+                return 1
+
+        result = convert(DuckMapping(), frozendict[str, float])
+        assert type(result) is frozendict
+        assert result == frozendict({"x": 1.0})
+        assert type(result["x"]) is float
+
+    def check_frozen(self, val, expected):
+        assert isinstance(expected, frozendict)
+        assert type(val) is type(expected)
+        assert val == expected
+
+    def check_non_frozen(self, val, expected):
+        assert isinstance(expected, dict)
+        assert type(val) is type(expected)
+        assert val == expected
+
+    def test_any_frozendict(self, frozendictcls):
+        if frozendictcls is GetItemObj:
+            return  # `GetItemObj` will be converted to `dict` by default with `Any`
+        self.check_frozen(
+            convert(frozendictcls({"one": 1, 2: "two"}), Any),
+            frozendictcls({"one": 1, 2: "two"}),
+        )
+
+    def test_empty_frozendict(self, frozendictcls):
+        self.check_frozen(
+            convert(frozendictcls({}), frozendict),
+            frozendict(),
+        )
+        self.check_frozen(
+            convert(frozendictcls({}), frozendict[str, int]),
+            frozendict(),
+        )
+        self.check_frozen(
+            convert(frozendictcls({}), frozendict[str, int]),
+            frozendict(),
+        )
+
+        self.check_non_frozen(convert(frozendictcls({}), dict), {})
+        self.check_non_frozen(convert(frozendictcls({}), Dict[int, int]), {})
+        self.check_non_frozen(convert(frozendictcls({}), dict[int, int]), {})
+
+    def test_typed_frozendict(self, frozendictcls):
+        res = convert(frozendictcls({"x": 1, "y": 2}), frozendict[str, float])
+        self.check_frozen(res, frozendict({"x": 1.0, "y": 2.0}))
+        assert all(type(v) is float for v in res.values())
+
+        with pytest.raises(
+            ValidationError, match=r"Expected `str`, got `int` - at `\$\[\.\.\.\]`"
+        ):
+            convert(frozendictcls({"x": 1}), frozendict[str, str])
+
+        with pytest.raises(
+            ValidationError, match=r"Expected `int`, got `str` - at `key` in `\$`"
+        ):
+            convert(frozendictcls({"x": 1}), frozendict[int, str])
+
+    def test_frozendict_wrong_type(self):
+        with pytest.raises(ValidationError, match=r"Expected `object`, got `int`"):
+            assert convert(1, frozendict)
+
+    def test_str_formatted_keys(self):
+        msg = frozendict({uuid.uuid4(): 1, uuid.uuid4(): 2})
+        res = convert(to_builtins(msg), frozendict[uuid.UUID, int])
+        self.check_frozen(res, msg)
+
+    @pytest.mark.parametrize("key_type", ["int", "enum", "literal"])
+    def test_int_keys(self, frozendictcls, key_type):
+        msg = frozendictcls({1: "A", 2: "B"})
+        if key_type == "enum":
+            Key = enum.IntEnum("Key", ["one", "two"])
+            sol = frozendict({Key.one: "A", Key.two: "B"})
+        elif key_type == "literal":
+            Key = Literal[1, 2]
+            sol = frozendict(msg)
+        else:
+            Key = int
+            sol = frozendict(msg)
+
+        res = convert(msg, frozendict[Key, str])
+        self.check_frozen(res, sol)
+
+        res = convert(msg, frozendict[Key, str], str_keys=True)
+        self.check_frozen(res, sol)
+
+        str_msg = frozendictcls(to_builtins(dict(msg), str_keys=True))
+        res = convert(str_msg, frozendict[Key, str], str_keys=True)
+        self.check_frozen(res, sol)
+
+        with pytest.raises(
+            ValidationError, match=r"Expected `int`, got `str` - at `key` in `\$`"
+        ):
+            convert(str_msg, frozendict[Key, str])
+
+    def test_non_str_keys(self, frozendictcls):
+        self.check_frozen(
+            convert(frozendictcls({1.5: 1}), frozendict[float, int]),
+            frozendict({1.5: 1}),
+        )
+        self.check_non_frozen(
+            convert(frozendictcls({1.5: 1}), dict[float, int]),
+            {1.5: 1},
+        )
+
+        with pytest.raises(ValidationError, match="Expected `array`, got `str`"):
+            convert(
+                frozendictcls({"x": 1}),
+                frozendict[tuple[int, int], int],
+                str_keys=True,
+            )
+
+    # Recursion error can't happen, because `frozendict` is immutable.
+
+    def test_frozendict_constrs(self, frozendictcls):
+        class Ex(Struct):
+            x: Annotated[frozendict, Meta(min_length=2, max_length=4)]
+
+        for n in [2, 4]:
+            x = frozendictcls({str(i): i for i in range(n)})
+            self.check_frozen(convert(frozendictcls({"x": x}), Ex).x, frozendict(x))
+
+        for n in [1, 5]:
+            x = {str(i): i for i in range(n)}
+            with pytest.raises(ValidationError):
+                convert(frozendictcls({"x": x}), Ex)
+
+
+class TestSchemaCache:
+    @pytest.mark.skipif(sys.platform == "emscripten", reason="Threads unavailable")
+    @pytest.mark.parametrize("base", [TypedDict, Struct])
+    def test_concurrent_first_use_of_recursive_types(self, base):
+        resolving = Event()
+        resume = Event()
+
+        @dataclass
+        class Leaf:
+            value: "value_type()"
+
+            @staticmethod
+            def value_type():
+                if not resolving.is_set():
+                    resolving.set()
+                    assert resume.wait(timeout=10)
+                return int
+
+        class Tree(base):
+            branch: "Branch | None"
+
+        class Link(NamedTuple):
+            tree: Tree
+
+        @dataclass
+        class Branch:
+            link: Link
+            leaf: Leaf
+
+        Tree.__annotations__["branch"] = Branch | None
+        value = {"branch": {"link": [{"branch": None}], "leaf": {"value": 1}}}
+        expected = Tree(branch=Branch(Link(Tree(branch=None)), Leaf(1)))
+
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(convert, value, Tree)
+            try:
+                assert resolving.wait(timeout=10)
+                # Link is built, but refers back to the unfinished Tree.
+                for cls in (Tree, Branch, Link):
+                    assert "__msgspec_cache__" not in vars(cls)
+                decoder = msgspec.json.Decoder(Tree)
+                # A second build must reach Leaf even when Tree uses a Struct slot.
+                assert "__msgspec_cache__" in vars(Leaf)
+                assert decoder.decode(msgspec.json.encode(value)) == expected
+            finally:
+                resume.set()
+            assert first.result(timeout=10) == expected
+
+    def test_schema_kind_changes_during_build(self):
+        @dataclass
+        class Row(dict):
+            value: "field_type()"
+
+            @staticmethod
+            def field_type():
+                Row.__total__ = True
+                return int
+
+        # Reject the second Row before checking the invalid trailing annotation.
+        with pytest.raises(
+            RuntimeError, match="__msgspec_cache__ has been overwritten"
+        ):
+            msgspec.json.Decoder(tuple[Row, Row, 0])
+
+    @pytest.mark.parametrize("base", [TypedDict, Struct])
+    def test_cache_publication_error_is_retried(self, base):
+        class ReadOnlyCache(type):
+            def __setattr__(cls, name, value):
+                if name == "__msgspec_cache__":
+                    raise TypeError("cache is read-only")
+                super().__setattr__(name, value)
+
+        @dataclass
+        class Child(metaclass=ReadOnlyCache):
+            value: int
+
+        class Parent(base):
+            child: Child
+
+        for _ in range(2):
+            with pytest.raises(TypeError, match="cache is read-only"):
+                convert({"child": {"value": 1}}, Parent)
+
+
 class TestTypedDict:
-    def test_typeddict_total_true(self):
+    def test_typeddict_total_true(self, dictcls):
         class Ex(TypedDict):
             a: int
             b: str
 
         x = {"a": 1, "b": "two"}
-        assert convert(x, Ex) == x
+        assert convert(dictcls(x), Ex) == x
 
         x2 = {"a": 1, "b": "two", "c": "extra"}
-        assert convert(x2, Ex) == x
+        assert convert(dictcls(x2), Ex) == x
 
         with pytest.raises(ValidationError) as rec:
-            convert({"b": "two"}, Ex)
+            convert(dictcls({"b": "two"}), Ex)
         assert "Object missing required field `a`" == str(rec.value)
 
         with pytest.raises(ValidationError) as rec:
-            convert({"a": 1, "b": 2}, Ex)
+            convert(dictcls({"a": 1, "b": 2}), Ex)
         assert "Expected `str`, got `int` - at `$.b`" == str(rec.value)
 
         with pytest.raises(ValidationError) as rec:
             convert({"a": 1, 1: 2}, Ex)
         assert "Expected `str` - at `key` in `$`" == str(rec.value)
 
-    def test_typeddict_total_false(self):
+    def test_typeddict_total_false(self, dictcls):
         class Ex(TypedDict, total=False):
             a: int
             b: str
 
         x = {"a": 1, "b": "two"}
-        assert convert(x, Ex) == x
+        assert convert(dictcls(x), Ex) == x
 
         x2 = {"a": 1, "b": "two", "c": "extra"}
-        assert convert(x2, Ex) == x
+        assert convert(dictcls(x2), Ex) == x
 
         x3 = {"b": "two"}
-        assert convert(x3, Ex) == x3
+        assert convert(dictcls(x3), Ex) == x3
 
         x4 = {}
-        assert convert(x4, Ex) == x4
+        assert convert(dictcls(x4), Ex) == x4
 
-    def test_typeddict_total_partially_optional(self):
+    def test_typeddict_total_partially_optional(self, dictcls):
         class Base(TypedDict):
             a: int
             b: str
@@ -1267,14 +1731,63 @@ class TestTypedDict:
             c: str
 
         x = {"a": 1, "b": "two", "c": "extra"}
-        assert convert(x, Ex) == x
+        assert convert(dictcls(x), Ex) == x
 
         x2 = {"a": 1, "b": "two"}
-        assert convert(x2, Ex) == x2
+        assert convert(dictcls(x2), Ex) == x2
+
+        for msg in [{"b": "two"}, {"b": "two", "c": "extra"}]:
+            with pytest.raises(ValidationError) as rec:
+                convert(dictcls(msg), Ex)
+            assert "Object missing required field `a`" == str(rec.value)
+
+    def test_typeddict_nested_mapping(self):
+        class Inner(TypedDict):
+            b: int
+
+        class Ex(TypedDict):
+            a: list[Inner]
+
+        msg = GetItemObj(a=[GetItemObj(b=1), GetItemObj(b=2)])
+        assert convert(msg, Ex) == {"a": [{"b": 1}, {"b": 2}]}
 
         with pytest.raises(ValidationError) as rec:
-            convert({"b": "two"}, Ex)
-        assert "Object missing required field `a`" == str(rec.value)
+            convert(GetItemObj(a=[GetItemObj(b="bad")]), Ex)
+        assert "Expected `int`, got `str` - at `$.a[0].b`" == str(rec.value)
+
+    def test_typeddict_mapping_ignores_attributes(self):
+        class Ex(TypedDict, total=False):
+            keys: int
+            items: int
+
+        assert convert(GetItemObj(keys=1), Ex) == {"keys": 1}
+
+    def test_typeddict_mapping_getitem_error_propagates(self):
+        class Bad(GetItemObj):
+            def __getitem__(self, key):
+                raise ZeroDivisionError
+
+        class Ex(TypedDict, total=False):
+            a: int
+
+        with pytest.raises(ZeroDivisionError):
+            convert(Bad(), Ex)
+
+    def test_typeddict_mapping_incomplete_recursive_type(self):
+        class A(TypedDict, total=False):
+            child: "B"
+            bad: list | tuple
+
+        class B(TypedDict):
+            parent: A
+
+        A.__annotations__["child"] = B
+
+        for typ, obj in [(A, {}), (B, GetItemObj(parent=GetItemObj()))]:
+            with pytest.raises(TypeError, match="more than one array-like"):
+                convert(obj, typ)
+            assert "__msgspec_cache__" not in vars(A)
+            assert "__msgspec_cache__" not in vars(B)
 
 
 class TestDataclass:
@@ -1282,8 +1795,6 @@ class TestDataclass:
     @mapcls_and_from_attributes
     def test_dataclass(self, slots, mapcls, from_attributes):
         if slots:
-            if not PY310:
-                pytest.skip(reason="Python 3.10+ required")
             kws = {"slots": True}
         else:
             kws = {}
@@ -1346,8 +1857,6 @@ class TestDataclass:
     @mapcls_and_from_attributes
     def test_dataclass_defaults(self, frozen, slots, mapcls, from_attributes):
         if slots:
-            if not PY310:
-                pytest.skip(reason="Python 3.10+ required")
             kws = {"slots": True}
         else:
             kws = {}
@@ -1455,6 +1964,34 @@ class TestDataclass:
 
 @pytest.mark.skipif(attrs is None, reason="attrs is not installed")
 class TestAttrs:
+    @pytest.mark.parametrize("kind", ["field", "type", "make_class"])
+    def test_attrs_without_annotations(self, kind):
+        if kind == "field":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field()
+
+        elif kind == "type":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field(type=int)
+
+        else:
+            Example = attrs.make_class("Example", ["a"])
+
+        assert convert({"a": 1}, Example) == Example(1)
+
+        if kind == "type":
+            with pytest.raises(
+                ValidationError, match=r"Expected `int`, got `str` - at `\$.a`"
+            ):
+                convert({"a": "bad"}, Example)
+        else:
+            # No annotation means `Any`
+            assert convert({"a": "bad"}, Example) == Example("bad")
+
     @pytest.mark.parametrize("slots", [False, True])
     @mapcls_and_from_attributes
     def test_attrs(self, slots, mapcls, from_attributes):
@@ -1764,7 +2301,7 @@ class TestStruct:
         class Test(Struct, array_like=array_like):
             x: Any
             y: Any
-            z: Tuple = ()
+            z: tuple = ()
 
         ts = [
             mapcls(x=1, y=2),
@@ -1773,7 +2310,7 @@ class TestStruct:
             mapcls(x={}, y={}),
             mapcls(x=None, y=None, z=()),
         ]
-        a, b, c, d, e = convert(ts, List[Test], from_attributes=from_attributes)
+        a, b, c, d, e = convert(ts, list[Test], from_attributes=from_attributes)
         assert not gc.is_tracked(a)
         assert not gc.is_tracked(b)
         assert gc.is_tracked(c)
@@ -1793,7 +2330,7 @@ class TestStruct:
             mapcls(x=[], y=[]),
             mapcls(x={}, y={}),
         ]
-        for obj in convert(ts, List[Test], from_attributes=from_attributes):
+        for obj in convert(ts, list[Test], from_attributes=from_attributes):
             assert not gc.is_tracked(obj)
 
     @pytest.mark.parametrize("tag", ["Test", 123, -123])
@@ -1881,6 +2418,29 @@ class TestStruct:
             x: int
 
         assert convert(Ex1(1), Ex2, from_attributes=True) == Ex2(1)
+
+    def test_exec_and_module(self):
+        ns = {}
+        exec(
+            """if True:
+            import msgspec
+            Int = int  # global name
+
+            def make_struct_type():
+                return msgspec.defstruct("S", [("x", Int)])
+
+            S = make_struct_type()
+            res = msgspec.convert({"x": 1}, type=S)
+            """,
+            ns,
+            ns,
+        )
+
+        assert "__module__" not in ns
+        assert issubclass(ns["S"], msgspec.Struct)
+        fields = msgspec.structs.fields(ns["res"])
+        assert fields[0].type is int
+        assert ns["res"].x == 1
 
 
 class TestStructArray:
@@ -2010,9 +2570,7 @@ class TestStructUnion:
     @mapcls_and_from_attributes
     def test_struct_union(self, tag1, tag2, unknown, mapcls, from_attributes):
         def decode(msg):
-            return convert(
-                mapcls(msg), Union[Test1, Test2], from_attributes=from_attributes
-            )
+            return convert(mapcls(msg), Test1 | Test2, from_attributes=from_attributes)
 
         class Test1(Struct, tag=tag1):
             a: int
@@ -2072,7 +2630,7 @@ class TestStructUnion:
         class Test3(Struct, tag=tag3, array_like=True):
             pass
 
-        typ = Union[Test1, Test2, Test3]
+        typ = Test1 | Test2 | Test3
 
         # Decoding works
         assert roundtrip([tag1, 1, 2], typ) == Test1(1, 2)
@@ -2121,7 +2679,7 @@ class TestStructUnion:
         class Ex3(Struct, array_like=array_like):
             x: int
 
-        typ = Union[Ex1, Ex2]
+        typ = Ex1 | Ex2
 
         msg = Ex1(1)
         assert convert(msg, typ) is msg
@@ -2129,13 +2687,30 @@ class TestStructUnion:
         with pytest.raises(ValidationError, match="got `Ex3`"):
             convert(Ex3(1), typ)
 
+    def test_struct_union_tag_lookup_error(self):
+        class Key:
+            def __hash__(self):
+                return hash("type")
+
+            def __eq__(self, other):
+                raise RuntimeError("eq failed")
+
+        class Ex1(Struct, tag=True):
+            x: int
+
+        class Ex2(Struct, tag=True):
+            x: int
+
+        with pytest.raises(RuntimeError, match="eq failed"):
+            convert({Key(): "Ex1", "x": 1}, Ex1 | Ex2)
+
 
 class TestGenericStruct:
     @mapcls_from_attributes_and_array_like
     def test_generic_struct(self, mapcls, from_attributes, array_like):
         class Ex(Struct, Generic[T], array_like=array_like):
             x: T
-            y: List[T]
+            y: list[T]
 
         sol = Ex(1, [1, 2])
         msg = mapcls(x=1, y=[1, 2])
@@ -2146,7 +2721,7 @@ class TestGenericStruct:
         res = convert(msg, Ex[int], from_attributes=from_attributes)
         assert res == sol
 
-        res = convert(msg, Ex[Union[int, str]], from_attributes=from_attributes)
+        res = convert(msg, Ex[int | str], from_attributes=from_attributes)
         assert res == sol
 
         res = convert(msg, Ex[float], from_attributes=from_attributes)
@@ -2158,14 +2733,14 @@ class TestGenericStruct:
     @mapcls_from_attributes_and_array_like
     def test_generic_struct_union(self, mapcls, from_attributes, array_like):
         class Test1(Struct, Generic[T], tag=True, array_like=array_like):
-            a: Union[T, None]
+            a: T | None
             b: int
 
         class Test2(Struct, Generic[T], tag=True, array_like=array_like):
             x: T
             y: int
 
-        typ = Union[Test1[T], Test2[T]]
+        typ = Test1[T] | Test2[T]
 
         msg1 = Test1(1, 2)
         s1 = mapcls(type="Test1", a=1, b=2)
@@ -2216,7 +2791,7 @@ class TestStructPostInit:
             class Ex2(Struct, array_like=array_like, tag=True):
                 pass
 
-            typ = Union[Ex, Ex2]
+            typ = Ex | Ex2
         else:
             typ = Ex
 
@@ -2243,7 +2818,7 @@ class TestStructPostInit:
             class Ex2(Struct, array_like=array_like, tag=True):
                 pass
 
-            typ = Union[Ex, Ex2]
+            typ = Ex | Ex2
         else:
             typ = Ex
 
@@ -2255,10 +2830,78 @@ class TestStructPostInit:
             expected = exc_class
 
         with pytest.raises(expected, match="Oh no!") as rec:
-            convert(msg, type=List[typ], from_attributes=from_attributes)
+            convert(msg, type=list[typ], from_attributes=from_attributes)
 
         if expected is ValidationError:
             assert "- at `$[0]`" in str(rec.value)
+
+
+class TestObjectFieldAccess:
+    class AsStruct(Struct):
+        value: int = 0
+
+    @dataclass
+    class AsDataclass:
+        value: int = 0
+
+    @pytest.mark.parametrize("target", [AsStruct, AsDataclass])
+    @pytest.mark.parametrize("mapping", [False, True])
+    def test_property_error_propagates(self, target, mapping):
+        error = RuntimeError("could not read value")
+
+        class Source:
+            @property
+            def value(self):
+                raise error
+
+        class MappingSource(Source):
+            def __getitem__(self, key):
+                return {"value": 1}[key]
+
+        source = MappingSource() if mapping else Source()
+        with pytest.raises(RuntimeError) as exc:
+            convert(source, target, from_attributes=True)
+        assert exc.value is error
+
+    @pytest.mark.parametrize("target", [AsStruct, AsDataclass])
+    def test_item_error_propagates(self, target):
+        class Source:
+            def __getitem__(self, key):
+                raise ValueError("could not read value")
+
+        with pytest.raises(ValueError, match="could not read value"):
+            convert(Source(), target)
+
+    def test_renamed_field_error_propagates(self):
+        class Target(Struct):
+            value: int = msgspec.field(name="encoded")
+
+        class Source:
+            encoded = 1
+
+            @property
+            def value(self):
+                raise RuntimeError("could not read value")
+
+        with pytest.raises(RuntimeError, match="could not read value"):
+            convert(Source(), Target, from_attributes=True)
+
+    @pytest.mark.parametrize("union", [False, True])
+    def test_tag_error_propagates(self, union):
+        class First(Struct, tag=True):
+            pass
+
+        class Second(Struct, tag=True):
+            pass
+
+        class Source:
+            @property
+            def type(self):
+                raise RuntimeError("could not read tag")
+
+        target = First | Second if union else First
+        with pytest.raises(RuntimeError, match="could not read tag"):
+            convert(Source(), target, from_attributes=True)
 
 
 class TestLax:
@@ -2406,7 +3049,7 @@ class TestLax:
             with pytest.raises(ValidationError, match="Invalid epoch timestamp"):
                 convert(msg, type=datetime.datetime, strict=False)
 
-    @pytest.mark.parametrize("val", [-62135596801, 253402300801])
+    @pytest.mark.parametrize("val", [-62135596801, 253402300800, 253402300801])
     @pytest.mark.parametrize("type", [int, float, str])
     def test_lax_datetime_out_of_range(self, val, type):
         msg = type(val)
@@ -2479,12 +3122,12 @@ class TestLax:
         ],
     )
     def test_lax_union_valid(self, msg, sol):
-        typ = Union[int, float, bool, None]
+        typ = int | float | bool | None
         assert_eq(convert(msg, typ, strict=False), sol)
 
     @pytest.mark.parametrize("msg", ["1a", "1.5a", "falsx", "trux", "nulx"])
     def test_lax_union_invalid(self, msg):
-        typ = Union[int, float, bool, None]
+        typ = int | float | bool | None
         with pytest.raises(
             ValidationError, match="Expected `int | float | bool | null`"
         ):
@@ -2503,15 +3146,12 @@ class TestLax:
     def test_lax_union_invalid_constr(self, msg, err):
         """Ensure that values that parse properly but don't meet the specified
         constraints error with a specific constraint error"""
-        typ = Union[
-            Annotated[int, Meta(ge=0), Meta(le=1000)],
-            Annotated[float, Meta(le=100)],
-        ]
+        typ = Annotated[int, Meta(ge=0), Meta(le=1000)] | Annotated[float, Meta(le=100)]
         with pytest.raises(ValidationError, match=err):
             convert(msg, typ, strict=False)
 
     def test_lax_union_extended(self):
-        typ = Union[int, float, bool, None, datetime.datetime]
+        typ = int | float | bool | datetime.datetime | None
         dt = datetime.datetime.now()
         assert_eq(convert("1", typ, strict=False), 1)
         assert_eq(convert("1.5", typ, strict=False), 1.5)
@@ -2520,7 +3160,7 @@ class TestLax:
         assert_eq(convert(dt.isoformat(), typ, strict=False), dt)
 
     def test_lax_implies_str_keys(self):
-        res = convert({"1": False}, Dict[int, bool], strict=False)
+        res = convert({"1": False}, dict[int, bool], strict=False)
         assert res == {1: False}
 
     def test_lax_implies_no_builtin_types(self):
@@ -2531,6 +3171,99 @@ class TestLax:
 
 
 class TestCustom:
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("str_keys", [False, True])
+    def test_custom_dict_keys(self, dictcls, strict, str_keys):
+        calls = []
+
+        def dec_hook(typ, x):
+            assert typ is complex
+            calls.append(x)
+            return complex(x)
+
+        msg = dictcls({"1+2j": True, "3+4j": False})
+        res = convert(
+            msg,
+            dict[complex, bool],
+            strict=strict,
+            str_keys=str_keys,
+            dec_hook=dec_hook,
+        )
+        assert res == {complex(1, 2): True, complex(3, 4): False}
+        assert calls == ["1+2j", "3+4j"]
+        assert dict(msg) == {"1+2j": True, "3+4j": False}
+
+    def test_generic_custom_dict_keys(self, dictcls):
+        class Custom(Generic[T]):
+            def __init__(self, value):
+                self.value = value
+
+        calls = []
+
+        def dec_hook(typ, x):
+            assert typ == Custom[str]
+            calls.append(x)
+            return Custom(x)
+
+        res = convert(dictcls({"x": 1}), dict[Custom[str], int], dec_hook=dec_hook)
+        (key,) = res
+        assert type(key) is Custom
+        assert key.value == "x"
+        assert res[key] == 1
+        assert calls == ["x"]
+
+    def test_custom_dict_str_subclass_keys(self, dictcls):
+        class Str(str):
+            pass
+
+        key = Str("1+2j")
+        calls = []
+
+        def dec_hook(typ, x):
+            assert typ is complex
+            assert x is key
+            calls.append(x)
+            return complex(x)
+
+        assert convert(dictcls({key: 1}), dict[complex, int], dec_hook=dec_hook) == {
+            complex(1, 2): 1
+        }
+        assert calls == [key]
+
+    def test_custom_dict_existing_keys(self, dictcls):
+        key = complex(1, 2)
+        res = convert(dictcls({key: 1}), dict[complex, int])
+        assert res == {key: 1}
+        assert next(iter(res)) is key
+
+    @pytest.mark.parametrize("with_hook", [False, True])
+    def test_custom_dict_keys_wrong_type(self, dictcls, with_hook):
+        class Ex(Struct):
+            value: dict[complex, int]
+
+        hook = (lambda typ, x: x) if with_hook else None
+        with pytest.raises(ValidationError) as rec:
+            convert({"value": dictcls({"x": 1})}, Ex, dec_hook=hook)
+        assert str(rec.value) == "Expected `complex`, got `str` - at `key` in `$.value`"
+
+    @pytest.mark.parametrize("err_cls", [TypeError, ValueError, RuntimeError])
+    def test_custom_dict_keys_hook_errors(self, dictcls, err_cls):
+        class Ex(Struct):
+            value: dict[complex, int]
+
+        def dec_hook(typ, x):
+            assert typ is complex
+            raise err_cls("Oops!")
+
+        expected = ValidationError if err_cls in (TypeError, ValueError) else err_cls
+        with pytest.raises(expected) as rec:
+            convert({"value": dictcls({"x": 1})}, Ex, dec_hook=dec_hook)
+        if expected is ValidationError:
+            assert str(rec.value) == "Oops! - at `key` in `$.value`"
+            assert type(rec.value.__cause__) is err_cls
+        else:
+            assert str(rec.value) == "Oops!"
+
     def test_custom(self):
         def dec_hook(typ, x):
             assert typ is complex
@@ -2538,19 +3271,19 @@ class TestCustom:
 
         msg = {"x": (1, 2)}
         sol = {"x": complex(1, 2)}
-        res = convert(msg, Dict[str, complex], dec_hook=dec_hook)
+        res = convert(msg, dict[str, complex], dec_hook=dec_hook)
         assert res == sol
 
     def test_custom_no_dec_hook(self):
         with pytest.raises(ValidationError, match="Expected `complex`, got `str`"):
-            convert({"x": "oh no"}, Dict[str, complex])
+            convert({"x": "oh no"}, dict[str, complex])
 
     def test_custom_dec_hook_errors(self):
         def dec_hook(typ, x):
             raise TypeError("Oops!")
 
         with pytest.raises(ValidationError, match="Oops!") as rec:
-            convert({"x": (1, 2)}, Dict[str, complex], dec_hook=dec_hook)
+            convert({"x": (1, 2)}, dict[str, complex], dec_hook=dec_hook)
 
         assert rec.value.__cause__ is rec.value.__context__
         assert type(rec.value.__cause__) is TypeError
@@ -2565,3 +3298,42 @@ class TestRaw:
 
         sol = Ex(x=raw)
         assert convert({"x": raw}, type=Ex) == sol
+
+    @pytest.mark.parametrize(
+        "value", [1, "a", [1, 2], {"a": 1}], ids=["int", "str", "array", "object"]
+    )
+    def test_raw_mismatch_error_message(self, value):
+        """Regression test for gh#1136 -- convert() only accepts an already
+        `Raw` instance for a `Raw`-typed field (e.g. via `yaml.decode`,
+        `toml.decode`, or `convert` on already-parsed data). The mismatch
+        error previously claimed `any` was acceptable, which contradicted
+        the `ValidationError` being raised."""
+
+        class Ex(Struct):
+            x: msgspec.Raw
+
+        with pytest.raises(ValidationError, match=r"^Expected `raw`, got `\w+`"):
+            convert({"x": value}, type=Ex)
+
+    @pytest.mark.parametrize("total", [False, True])
+    @pytest.mark.parametrize("value, kind", [(None, "null"), (1, "int")])
+    def test_raw_typeddict_error_message(self, total, value, kind):
+        class Ex(TypedDict, total=total):
+            x: msgspec.Raw
+
+        with pytest.raises(ValidationError) as rec:
+            convert({"x": value}, type=Ex)
+        assert str(rec.value) == f"Expected `raw`, got `{kind}` - at `$.x`"
+
+    @pytest.mark.parametrize("default_factory", [False, True])
+    @pytest.mark.parametrize("value, kind", [(None, "null"), (1, "int")])
+    def test_raw_dataclass_error_message(self, default_factory, value, kind):
+        @dataclass
+        class Ex:
+            x: msgspec.Raw = (
+                field(default_factory=msgspec.Raw) if default_factory else field()
+            )
+
+        with pytest.raises(ValidationError) as rec:
+            convert({"x": value}, type=Ex)
+        assert str(rec.value) == f"Expected `raw`, got `{kind}` - at `$.x`"

@@ -23,7 +23,7 @@ Example
 
     import msgspec
     from msgspec import Struct, Meta
-    from typing import Annotated, Optional
+    from typing import Annotated
 
 
     # A float constrained to values > 0
@@ -43,7 +43,7 @@ Example
         name: str
         price: PositiveFloat
         tags: set[str] = set()
-        dimensions: Optional[Dimensions] = None
+        dimensions: Dimensions | None = None
 
 
     # Generate a schema for a list of products
@@ -59,17 +59,6 @@ Example
       "type": "array",
       "items": {"$ref": "#/$defs/Product"},
       "$defs": {
-        "Dimensions": {
-          "title": "Dimensions",
-          "description": "Dimensions for a product, all measurements in centimeters",
-          "type": "object",
-          "properties": {
-            "length": {"type": "number", "exclusiveMinimum": 0},
-            "width": {"type": "number", "exclusiveMinimum": 0},
-            "height": {"type": "number", "exclusiveMinimum": 0}
-          },
-          "required": ["length", "width", "height"]
-        },
         "Product": {
           "title": "Product",
           "description": "A product in a catalog",
@@ -81,14 +70,26 @@ Example
             "tags": {
               "type": "array",
               "items": {"type": "string"},
-              "default": [],
+              "uniqueItems": true,
+              "default": []
             },
             "dimensions": {
-              "anyOf": [{"type": "null"}, {"$ref": "#/$defs/Dimensions"}],
-              "default": null,
+              "anyOf": [{"$ref": "#/$defs/Dimensions"}, {"type": "null"}],
+              "default": null
             }
           },
           "required": ["id", "name", "price"]
+        },
+        "Dimensions": {
+          "title": "Dimensions",
+          "description": "Dimensions for a product, all measurements in centimeters",
+          "type": "object",
+          "properties": {
+            "length": {"type": "number", "exclusiveMinimum": 0},
+            "width": {"type": "number", "exclusiveMinimum": 0},
+            "height": {"type": "number", "exclusiveMinimum": 0}
+          },
+          "required": ["length", "width", "height"]
         }
       }
     }

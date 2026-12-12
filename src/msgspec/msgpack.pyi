@@ -1,114 +1,105 @@
+import decimal
+from collections.abc import Callable
+from types import GenericAlias
 from typing import (
     Any,
-    Callable,
+    Final,
     Generic,
     Literal,
-    Optional,
-    Type,
+    TypeAlias,
     TypeVar,
-    Union,
+    final,
     overload,
 )
 
-from typing_extensions import Buffer
+from typing_extensions import Buffer, TypeForm
 
-T = TypeVar("T")
+_T = TypeVar("_T")
 
-enc_hook_sig = Optional[Callable[[Any], Any]]
-ext_hook_sig = Optional[Callable[[int, memoryview], Any]]
-dec_hook_sig = Optional[Callable[[type, Any], Any]]
+_EncHookSig: TypeAlias = Callable[[Any], Any] | None
+_ExtHookSig: TypeAlias = Callable[[int, memoryview], Any] | None
+_DecHookSig: TypeAlias = Callable[[type[Any], Any], Any] | None
+_DecimalFormatSig: TypeAlias = (
+    Callable[[decimal.Decimal], Any] | Literal["string", "number"]
+)
 
+@final
 class Ext:
-    code: int
-    data: Union[bytes, bytearray, memoryview]
-    def __init__(
-        self, code: int, data: Union[bytes, bytearray, memoryview]
-    ) -> None: ...
+    code: Final[int]
+    data: Final[Buffer]
+    def __init__(self, code: int, data: Buffer, /) -> None: ...
 
-class Decoder(Generic[T]):
-    type: Type[T]
-    strict: bool
-    dec_hook: dec_hook_sig
-    ext_hook: ext_hook_sig
+@final
+class Decoder(Generic[_T]):
+    strict: Final[bool]
+    dec_hook: Final[_DecHookSig]
+    ext_hook: Final[_ExtHookSig]
+
     @overload
     def __init__(
-        self: Decoder[Any],
+        self: Decoder[_T],
+        type: TypeForm[_T],
         *,
         strict: bool = True,
-        dec_hook: dec_hook_sig = None,
-        ext_hook: ext_hook_sig = None,
-    ) -> None: ...
-    @overload
-    def __init__(
-        self: Decoder[T],
-        type: Type[T] = ...,
-        *,
-        strict: bool = True,
-        dec_hook: dec_hook_sig = None,
-        ext_hook: ext_hook_sig = None,
+        dec_hook: _DecHookSig = None,
+        ext_hook: _ExtHookSig = None,
     ) -> None: ...
     @overload
     def __init__(
         self: Decoder[Any],
-        type: Any = ...,
+        type: Any = Any,
         *,
         strict: bool = True,
-        dec_hook: dec_hook_sig = None,
-        ext_hook: ext_hook_sig = None,
+        dec_hook: _DecHookSig = None,
+        ext_hook: _ExtHookSig = None,
     ) -> None: ...
-    def decode(self, buf: Buffer, /) -> T: ...
+    def decode(self, buf: Buffer, /) -> _T: ...
+    def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
+    # This is `READONLY` in C, but we can't use `Final` here:
+    @property
+    def type(self) -> TypeForm[_T]: ...
 
+@final
 class Encoder:
-    enc_hook: enc_hook_sig
-    decimal_format: Literal["string", "number"]
-    uuid_format: Literal["canonical", "hex", "bytes"]
-    order: Literal[None, "deterministic", "sorted"]
+    enc_hook: Final[_EncHookSig]
+    decimal_format: Final[_DecimalFormatSig]
+    uuid_format: Final[Literal["canonical", "hex", "bytes"]]
+    order: Final[Literal["deterministic", "sorted"] | None]
     def __init__(
         self,
         *,
-        enc_hook: enc_hook_sig = None,
-        decimal_format: Literal["string", "number"] = "string",
+        enc_hook: _EncHookSig = None,
+        decimal_format: _DecimalFormatSig = "string",
         uuid_format: Literal["canonical", "hex", "bytes"] = "canonical",
-        order: Literal[None, "deterministic", "sorted"] = None,
-    ): ...
-    def encode(self, obj: Any, /) -> bytes: ...
-    def encode_into(
-        self, obj: Any, buffer: bytearray, offset: Optional[int] = 0, /
+        order: Literal["deterministic", "sorted"] | None = None,
     ) -> None: ...
+    def encode(self, obj: Any, /) -> bytes: ...
+    def encode_into(self, obj: Any, buffer: bytearray, offset: int = 0, /) -> None: ...
 
 @overload
 def decode(
     buf: Buffer,
     /,
     *,
+    type: TypeForm[_T],
     strict: bool = True,
-    dec_hook: dec_hook_sig = None,
-    ext_hook: ext_hook_sig = None,
-) -> Any: ...
+    dec_hook: _DecHookSig = None,
+    ext_hook: _ExtHookSig = None,
+) -> _T: ...
 @overload
 def decode(
     buf: Buffer,
     /,
     *,
-    type: Type[T] = ...,
+    type: Any = Any,
     strict: bool = True,
-    dec_hook: dec_hook_sig = None,
-    ext_hook: ext_hook_sig = None,
-) -> T: ...
-@overload
-def decode(
-    buf: Buffer,
-    /,
-    *,
-    type: Any = ...,
-    strict: bool = True,
-    dec_hook: dec_hook_sig = None,
-    ext_hook: ext_hook_sig = None,
+    dec_hook: _DecHookSig = None,
+    ext_hook: _ExtHookSig = None,
 ) -> Any: ...
 def encode(
     obj: Any,
     /,
     *,
-    enc_hook: enc_hook_sig = None,
-    order: Literal[None, "deterministic", "sorted"] = None,
+    enc_hook: _EncHookSig = None,
+    order: Literal["deterministic", "sorted"] | None = None,
 ) -> bytes: ...

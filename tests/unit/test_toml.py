@@ -4,7 +4,6 @@ import enum
 import sys
 import uuid
 from decimal import Decimal
-from typing import Dict, FrozenSet, List, Set, Tuple
 
 import pytest
 
@@ -23,6 +22,12 @@ try:
 except ImportError:
     tomli_w = None
 
+from .utils import py315_or_later_only
+
+if sys.version_info >= (3, 15):
+    # This is needed for `ruff` to recognize `frozendict` name
+    # and to not raise `F821`:
+    from builtins import frozendict
 
 needs_decode = pytest.mark.skipif(
     tomllib is None, reason="Neither tomllib or tomli are installed"
@@ -37,6 +42,10 @@ UTC = datetime.timezone.utc
 class ExStruct(msgspec.Struct):
     x: int
     y: str
+
+
+class ExArrayStruct(msgspec.Struct, array_like=True):
+    x: int
 
 
 @dataclasses.dataclass
@@ -115,13 +124,19 @@ def test_roundtrip_any(val):
         (uuid.uuid4(), uuid.UUID),
         (ExEnum.one, ExEnum),
         (ExIntEnum.one, ExIntEnum),
-        ([1, 2], List[int]),
-        ((1, 2), Tuple[int, ...]),
-        ({1, 2}, Set[int]),
-        (frozenset({1, 2}), FrozenSet[int]),
-        (("one", 2), Tuple[str, int]),
-        ({"one": 2}, Dict[str, int]),
-        ({1: "two"}, Dict[int, str]),
+        ([1, 2], list[int]),
+        ((1, 2), tuple[int, ...]),
+        ({1, 2}, set[int]),
+        (frozenset({1, 2}), frozenset[int]),
+        (("one", 2), tuple[str, int]),
+        ({"one": 2}, dict[str, int]),
+        ({1: "two"}, dict[int, str]),
+        ({datetime.date(2022, 1, 2): 1}, dict[datetime.date, int]),
+        (
+            {datetime.datetime(2022, 1, 2, 3, 4, 5, 6, UTC): 1},
+            dict[datetime.datetime, int],
+        ),
+        ({datetime.time(12, 34): 1}, dict[datetime.time, int]),
         (ExStruct(1, "two"), ExStruct),
         (ExDataclass(1, "two"), ExDataclass),
     ],
@@ -130,8 +145,19 @@ def test_roundtrip_any(val):
 @needs_decode
 def test_roundtrip_typed(val, type):
     msg = msgspec.toml.encode({"x": val})
-    res = msgspec.toml.decode(msg, type=Dict[str, type])["x"]
+    res = msgspec.toml.decode(msg, type=dict[str, type])["x"]
     assert res == val
+
+
+@py315_or_later_only
+@needs_encode
+@needs_decode
+def test_roundtrip_frozendict():
+    val = frozendict({"x": 1})
+    msg = msgspec.toml.encode(val)
+    res = msgspec.toml.decode(msg, type=frozendict[str, int])
+    assert res == val
+    assert type(res) is frozendict
 
 
 @needs_encode
@@ -147,6 +173,24 @@ def test_encode_error():
 
     with pytest.raises(TypeError, match="Encoding objects of type Oops is unsupported"):
         msgspec.toml.encode({"x": Oops()})
+
+
+@needs_encode
+@pytest.mark.parametrize("val", [[1, 2], 1, "x", None, ExArrayStruct(1)])
+def test_encode_non_table_error(val):
+    with pytest.raises(
+        TypeError, match="TOML documents must be tables, got an object of type"
+    ):
+        msgspec.toml.encode(val)
+
+
+@needs_encode
+@pytest.mark.parametrize(
+    "val",
+    [{"x": 1, "y": "a"}, ExStruct(1, "a"), ExDataclass(1, "a")],
+)
+def test_encode_table_output(val):
+    assert msgspec.toml.encode(val) == b'x = 1\ny = "a"\n'
 
 
 @needs_encode
@@ -187,16 +231,26 @@ def test_decode_parse_error(msg):
 
 
 @needs_decode
+@pytest.mark.parametrize("buffer_type", [bytes, bytearray, memoryview])
+def test_decode_invalid_utf8(buffer_type):
+    with pytest.raises(msgspec.DecodeError, match="utf-8"):
+        msgspec.toml.decode(buffer_type(b"name = '\xff'"))
+    assert msgspec.toml.decode(buffer_type(b"name = 'caf\xc3\xa9'")) == {
+        "name": "caf\u00e9"
+    }
+
+
+@needs_decode
 def test_decode_validation_error():
     with pytest.raises(msgspec.ValidationError, match="Expected `str`"):
-        msgspec.toml.decode(b"a = [1, 2, 3]", type=Dict[str, List[str]])
+        msgspec.toml.decode(b"a = [1, 2, 3]", type=dict[str, list[str]])
 
 
 @needs_decode
 @pytest.mark.parametrize("strict", [True, False])
 def test_decode_strict_or_lax(strict):
     msg = b"a = ['1', '2']"
-    typ = Dict[str, List[int]]
+    typ = dict[str, list[int]]
 
     if strict:
         with pytest.raises(msgspec.ValidationError, match="Expected `int`"):
@@ -213,5 +267,5 @@ def test_decode_dec_hook():
             return Decimal(val)
         raise TypeError
 
-    res = msgspec.toml.decode("a = '1.5'", type=Dict[str, Decimal], dec_hook=dec_hook)
+    res = msgspec.toml.decode("a = '1.5'", type=dict[str, Decimal], dec_hook=dec_hook)
     assert res == {"a": Decimal("1.5")}

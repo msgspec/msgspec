@@ -1,122 +1,117 @@
+import decimal
 from collections.abc import Callable, Iterable
+from types import GenericAlias
 from typing import (
     Any,
-    Dict,
+    Final,
     Generic,
     Literal,
-    Optional,
-    Tuple,
-    Type,
+    TypeAlias,
     TypeVar,
-    Union,
+    final,
     overload,
 )
 
-from typing_extensions import Buffer
+from typing_extensions import Buffer, TypeForm
 
-T = TypeVar("T")
+_T = TypeVar("_T")
 
-enc_hook_sig = Optional[Callable[[Any], Any]]
-dec_hook_sig = Optional[Callable[[type, Any], Any]]
-float_hook_sig = Optional[Callable[[str], Any]]
-schema_hook_sig = Optional[Callable[[type], dict[str, Any]]]
+_EncHookSig: TypeAlias = Callable[[Any], Any] | None
+_DecHookSig: TypeAlias = Callable[[type, Any], Any] | None
+_FloatHookSig: TypeAlias = Callable[[str], Any] | None
+_SchemaHookSig: TypeAlias = Callable[[type], dict[str, Any]] | None
+_DecimalFormatSig: TypeAlias = (
+    Callable[[decimal.Decimal], Any] | Literal["string", "number"]
+)
 
+@final
 class Encoder:
-    enc_hook: enc_hook_sig
-    decimal_format: Literal["string", "number"]
-    uuid_format: Literal["canonical", "hex"]
-    order: Literal[None, "deterministic", "sorted"]
+    enc_hook: Final[_EncHookSig]
+    decimal_format: Final[_DecimalFormatSig]
+    uuid_format: Final[Literal["canonical", "hex"]]
+    order: Final[Literal["deterministic", "sorted"] | None]
 
     def __init__(
         self,
         *,
-        enc_hook: enc_hook_sig = None,
-        decimal_format: Literal["string", "number"] = "string",
+        enc_hook: _EncHookSig = None,
+        decimal_format: _DecimalFormatSig = "string",
         uuid_format: Literal["canonical", "hex"] = "canonical",
-        order: Literal[None, "deterministic", "sorted"] = None,
-    ): ...
+        order: Literal["deterministic", "sorted"] | None = None,
+    ) -> None: ...
     def encode(self, obj: Any, /) -> bytes: ...
-    def encode_lines(self, items: Iterable, /) -> bytes: ...
-    def encode_into(
-        self, obj: Any, buffer: bytearray, offset: Optional[int] = 0, /
-    ) -> None: ...
+    def encode_lines(self, items: Iterable[Any], /) -> bytes: ...
+    def encode_into(self, obj: Any, buffer: bytearray, offset: int = 0, /) -> None: ...
 
-class Decoder(Generic[T]):
-    type: Type[T]
-    strict: bool
-    dec_hook: dec_hook_sig
-    float_hook: float_hook_sig
+@final
+class Decoder(Generic[_T]):
+    strict: Final[bool]
+    dec_hook: Final[_DecHookSig]
+    float_hook: Final[_FloatHookSig]
 
     @overload
     def __init__(
-        self: Decoder[Any],
+        self: Decoder[_T],
+        type: TypeForm[_T],
         *,
         strict: bool = True,
-        dec_hook: dec_hook_sig = None,
-        float_hook: float_hook_sig = None,
-    ) -> None: ...
-    @overload
-    def __init__(
-        self: Decoder[T],
-        type: Type[T] = ...,
-        *,
-        strict: bool = True,
-        dec_hook: dec_hook_sig = None,
-        float_hook: float_hook_sig = None,
+        dec_hook: _DecHookSig = None,
+        float_hook: _FloatHookSig = None,
     ) -> None: ...
     @overload
     def __init__(
         self: Decoder[Any],
-        type: Any = ...,
+        type: Any = Any,
         *,
         strict: bool = True,
-        dec_hook: dec_hook_sig = None,
-        float_hook: float_hook_sig = None,
+        dec_hook: _DecHookSig = None,
+        float_hook: _FloatHookSig = None,
     ) -> None: ...
-    def decode(self, buf: Union[Buffer, str], /) -> T: ...
-    def decode_lines(self, buf: Union[Buffer, str], /) -> list[T]: ...
+    def decode(self, buf: Buffer | str, /) -> _T: ...
+    def decode_lines(self, buf: Buffer | str, /) -> list[_T]: ...
+    def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
+    # This is `READONLY` in C, but we can't use `Final` here:
+    @property
+    def type(self) -> TypeForm[_T]: ...
 
 @overload
 def decode(
-    buf: Union[Buffer, str],
+    buf: Buffer | str,
     /,
     *,
+    type: TypeForm[_T],
     strict: bool = True,
-    dec_hook: dec_hook_sig = None,
-) -> Any: ...
+    dec_hook: _DecHookSig = None,
+) -> _T: ...
 @overload
 def decode(
-    buf: Union[Buffer, str],
+    buf: Buffer | str,
     /,
     *,
-    type: Type[T] = ...,
+    type: Any = Any,
     strict: bool = True,
-    dec_hook: dec_hook_sig = None,
-) -> T: ...
-@overload
-def decode(
-    buf: Union[Buffer, str],
-    /,
-    *,
-    type: Any = ...,
-    strict: bool = True,
-    dec_hook: dec_hook_sig = None,
+    dec_hook: _DecHookSig = None,
 ) -> Any: ...
 def encode(
     obj: Any,
     /,
     *,
-    enc_hook: enc_hook_sig = None,
-    order: Literal[None, "deterministic", "sorted"] = None,
+    enc_hook: _EncHookSig = None,
+    order: Literal["deterministic", "sorted"] | None = None,
 ) -> bytes: ...
-def schema(type: Any, *, schema_hook: schema_hook_sig = None) -> Dict[str, Any]: ...
+def schema(
+    type: Any,
+    *,
+    schema_hook: _SchemaHookSig = None,
+    ref_template: str = "#/$defs/{name}",
+) -> dict[str, Any]: ...
 def schema_components(
     types: Iterable[Any],
     *,
-    schema_hook: schema_hook_sig = None,
+    schema_hook: _SchemaHookSig = None,
     ref_template: str = "#/$defs/{name}",
-) -> Tuple[Tuple[Dict[str, Any], ...], Dict[str, Any]]: ...
+) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]: ...
 @overload
-def format(buf: str, /, *, indent: int = 2) -> str: ...
+def format(buf: str, *, indent: int = 2) -> str: ...
 @overload
-def format(buf: Buffer, /, *, indent: int = 2) -> bytes: ...
+def format(buf: Buffer, *, indent: int = 2) -> bytes: ...

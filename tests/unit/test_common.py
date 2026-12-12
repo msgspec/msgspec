@@ -6,7 +6,11 @@ import datetime
 import decimal
 import enum
 import gc
+import inspect
+import subprocess
 import sys
+import textwrap
+import types
 import typing
 import uuid
 import weakref
@@ -15,17 +19,15 @@ from dataclasses import dataclass, field, make_dataclass
 from datetime import timedelta
 from typing import (
     Annotated,
+    Any,
+    Callable,
     ClassVar,
     Deque,
-    Dict,
     Final,
     Generic,
-    List,
     Literal,
     NamedTuple,
     NewType,
-    Optional,
-    Tuple,
     TypedDict,
     TypeVar,
     Union,
@@ -33,7 +35,15 @@ from typing import (
 
 import pytest
 
-from .utils import max_call_depth, temp_module
+from .utils import (
+    CustomRow,
+    DescriptorRow,
+    emscripten_stack_limited,
+    max_call_depth,
+    py315_or_later_only,
+    temp_module,
+    win_arm64_py312_stack_limited,
+)
 
 try:
     import attrs
@@ -43,17 +53,27 @@ except ImportError:
 import msgspec
 from msgspec import UNSET, Meta, Struct, UnsetType, ValidationError
 
+if sys.version_info >= (3, 15):
+    # This is needed for `ruff` to recognize `frozendict` name
+    # and to not raise `F821`:
+    from builtins import frozendict
+
 UTC = datetime.timezone.utc
 
-PY310 = sys.version_info[:2] >= (3, 10)
 PY311 = sys.version_info[:2] >= (3, 11)
 PY312 = sys.version_info[:2] >= (3, 12)
 
-py310_plus = pytest.mark.skipif(not PY310, reason="3.10+ only")
 py311_plus = pytest.mark.skipif(not PY311, reason="3.11+ only")
 py312_plus = pytest.mark.skipif(not PY312, reason="3.12+ only")
 
 T = TypeVar("T")
+
+
+def make_new_alias(alias):
+    """Replicate the logic to produce a typing._GenericAlias from a types.GenericAlias"""
+    return typing._GenericAlias(alias.__origin__, alias.__origin__.__parameters__)[
+        alias.__args__
+    ]
 
 
 def assert_eq(x, y):
@@ -161,6 +181,18 @@ class TestDecoder:
         msg = proto.encode(2)
         assert dec.decode(msg) == 2
 
+    def test_decoder_unhashable_origin(self, proto):
+        class Origin:
+            def __hash__(self):
+                raise RuntimeError("hash failed")
+
+        class Ex:
+            __origin__ = Origin()
+            __args__ = ()
+
+        with pytest.raises(TypeError, match="not supported"):
+            proto.Decoder(Ex())
+
     def test_decoder_dec_hook_attribute(self, proto):
         def dec_hook(typ, obj):
             pass
@@ -197,7 +229,7 @@ class TestDecoder:
             assert typ is Custom
             return Custom(*obj)
 
-        dec = proto.Decoder(type=List[Custom], dec_hook=dec_hook)
+        dec = proto.Decoder(type=list[Custom], dec_hook=dec_hook)
         buf = proto.encode([[1, 2], [3, 4], [5, 6]])
         msg = dec.decode(buf)
         assert called
@@ -211,7 +243,7 @@ class TestDecoder:
             nonlocal called
             called = True
 
-        dec = proto.Decoder(type=Optional[Custom], dec_hook=dec_hook)
+        dec = proto.Decoder(type=Custom | None, dec_hook=dec_hook)
         msg = dec.decode(proto.encode(None))
         assert not called
         assert msg is None
@@ -231,7 +263,7 @@ class TestDecoder:
 
         msg = proto.encode(["some string"])
         with pytest.raises(msgspec.ValidationError, match=r"Oh no! - at `\$\[0\]`"):
-            proto.decode(msg, type=List[Custom], dec_hook=dec_hook)
+            proto.decode(msg, type=list[Custom], dec_hook=dec_hook)
 
     def test_decode_dec_hook_errors_passthrough(self, proto):
         def dec_hook(typ, obj):
@@ -244,7 +276,7 @@ class TestDecoder:
 
         msg = proto.encode(["some string"])
         with pytest.raises(NotImplementedError, match=r"Oh no!"):
-            proto.decode(msg, type=List[Custom], dec_hook=dec_hook)
+            proto.decode(msg, type=list[Custom], dec_hook=dec_hook)
 
     def test_decode_dec_hook_wrong_type(self, proto):
         dec = proto.Decoder(type=Custom, dec_hook=lambda t, o: o)
@@ -291,6 +323,83 @@ class TestDecoder:
         msg = proto.encode(1)
         with pytest.raises(TypeError, match="Oh no!"):
             dec.decode(msg)
+
+    @pytest.mark.parametrize(
+        "base_error_cls", [msgspec.ValidationError, msgspec.DecodeError]
+    )
+    def test_dec_hook_validation_error_subclass_propagates_directly(
+        self, proto, base_error_cls
+    ):
+        class MyError(base_error_cls):
+            pass
+
+        class Foo:
+            pass
+
+        def dec_hook(tp, val):
+            raise MyError("custom message")
+
+        dec = proto.Decoder(type=Foo, dec_hook=dec_hook)
+
+        with pytest.raises(MyError, match="custom message"):
+            dec.decode(b"[]")
+
+
+class TestInvalidUTF8:
+    @pytest.mark.parametrize("raw", [b"\xff", b"\xed\xa0\x80"])
+    def test_invalid_utf8_strings(self, proto, raw):
+        marker = "x" * len(raw)
+        buf = proto.encode(marker).replace(marker.encode(), raw)
+        decoder = proto.Decoder()
+        for decode in [proto.decode, decoder.decode]:
+            with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+                decode(buf)
+        assert decoder.decode(proto.encode("caf\u00e9")) == "caf\u00e9"
+
+    def test_invalid_utf8_releases_buffer(self, proto):
+        buf = bytearray(proto.encode("x").replace(b"x", b"\xff"))
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            proto.decode(buf)
+        # Resizing a bytearray fails while its buffer is still exported
+        buf.extend(b"x")
+
+    @pytest.mark.parametrize(
+        "obj, target",
+        [
+            ("MARKER", str),
+            ("MARKER", decimal.Decimal),
+            ("MARKER", Literal["apple", "banana"]),
+            ("MARKER", FruitStr),
+            ({"MARKER": 1}, dict),
+            ({"MARKER": 1}, dict[Literal["apple"], int]),
+            ({"value": ["MARKER"]}, dict[str, list[str]]),
+        ],
+    )
+    def test_invalid_utf8_typed(self, proto, obj, target):
+        buf = proto.encode(obj).replace(b"MARKER", b"\xffXXXXX")
+        decoder = proto.Decoder(target)
+        for decode in [lambda b: proto.decode(b, type=target), decoder.decode]:
+            with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+                decode(buf)
+
+    def test_invalid_utf8_unknown_field(self, proto):
+        class Ex(Struct, forbid_unknown_fields=True):
+            x: int = 0
+
+        buf = proto.encode({"MARKER": 1}).replace(b"MARKER", b"\xffXXXXX")
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            proto.decode(buf, type=Ex)
+
+    def test_invalid_utf8_union_tag(self, proto):
+        class A(Struct, tag="a"):
+            x: int
+
+        class B(Struct, tag="b"):
+            x: int
+
+        buf = proto.encode({"type": "MARKER", "x": 1}).replace(b"MARKER", b"\xffXXXXX")
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            proto.decode(buf, type=A | B)
 
 
 @pytest.mark.skipif(
@@ -375,7 +484,7 @@ class TestThreadSafe:
             msg = base64.b64decode(obj)
             return Custom(dec.decode(msg))
 
-        dec = proto.Decoder(Tuple[Union[Custom, None], int], dec_hook=dec_hook)
+        dec = proto.Decoder(tuple[Custom | None, int], dec_hook=dec_hook)
         msg = proto.encode(
             (base64.b64encode(proto.encode((None, 1))).decode("utf-8"), 2)
         )
@@ -648,6 +757,20 @@ class TestEnum:
 
         assert proto.encode(Test.A) == proto.encode("apple")
 
+    @pytest.mark.parametrize(
+        "base_metacls", [enum.EnumMeta] + ([enum.EnumType] if PY311 else [])
+    )
+    def test_enum_with_custom_enum_metaclass(self, proto, base_metacls):
+        class ChoicesMeta(base_metacls):
+            """My custom enum metaclass"""
+
+        class Test(enum.Enum, metaclass=ChoicesMeta):
+            A = "apple"
+            B = "banana"
+
+        assert proto.encode(Test.A) == proto.encode("apple")
+        assert proto.decode(proto.encode("apple"), type=Test) is Test.A
+
     @pytest.mark.parametrize("base_cls", [StrEnum, enum.Enum])
     def test_decode(self, proto, base_cls):
         class Test(base_cls):
@@ -757,7 +880,7 @@ class TestEnum:
     def test_random_enum_different_lengths(self, rand, nitems):
         def strgen():
             """Yields unique random strings"""
-            seen = set()
+            seen = {"mro"}  # names that `Enum` does not allow, see #1286
             while True:
                 x = rand.str(1, 32)
                 if x in seen:
@@ -819,6 +942,31 @@ class TestLiterals:
         ):
             msgspec.msgpack.Decoder(Literal[()])
 
+    def test_native_literal_generic_alias(self):
+        typ = Literal[1, 2]
+        assert type(typ) is typing._LiteralGenericAlias
+        dec = msgspec.json.Decoder(typ)
+        info = typ.__msgspec_cache__
+        assert info is not None
+        # a second decoder reuses the info cached on the alias itself
+        dec2 = msgspec.json.Decoder(typ)
+        assert typ.__msgspec_cache__ is info
+        assert dec.decode(b"2") == 2
+        assert dec2.decode(b"1") == 1
+        with pytest.raises(ValidationError):
+            dec.decode(b"3")
+
+    def test_types_generic_alias_literal(self):
+        typ = types.GenericAlias(typing.Literal, (1, 2))
+        assert type(typ) is types.GenericAlias
+        dec = msgspec.json.Decoder(typ)
+        assert dec.decode(b"1") == 1
+        assert dec.decode(b"2") == 2
+        with pytest.raises(ValidationError):
+            dec.decode(b"3")
+        # building a second decoder must not error either
+        assert msgspec.json.Decoder(typ).decode(b"2") == 2
+
     @pytest.mark.parametrize(
         "values",
         [
@@ -835,15 +983,10 @@ class TestLiterals:
     @pytest.mark.parametrize(
         "typ",
         [
-            Literal[1, False],
             Literal["ok", b"bad"],
             Literal[1, object()],
-            Union[Literal[1, 2], Literal[3, False]],
-            Union[Literal["one", "two"], Literal[3, False]],
-            Literal[Literal[1, 2], Literal[3, False]],
-            Literal[Literal["one", "two"], Literal[3, False]],
-            Literal[1, 2, List[int]],
-            Literal[1, 2, List],
+            Literal[1, 2, list[int]],
+            Literal[1, 2, list],
         ],
     )
     def test_invalid_values(self, typ):
@@ -885,7 +1028,7 @@ class TestLiterals:
     def test_multiple_literals(self):
         integers = Literal[-1, -2, -3]
         strings = Literal["apple", "banana"]
-        both = Union[integers, strings]
+        both = integers | strings
 
         dec = msgspec.msgpack.Decoder(both)
 
@@ -918,15 +1061,61 @@ class TestLiterals:
         with pytest.raises(ValidationError, match="Invalid enum value 'carrot'"):
             dec.decode(msgspec.msgpack.encode("carrot"))
 
+    @pytest.mark.parametrize(
+        "typ, good, bad",
+        [
+            (Literal[True], [True], [False]),
+            (Literal[False], [False], [True]),
+            (Literal[True, False], [True, False], []),
+            (Literal[1, False], [1, False], [True]),
+            (Literal[True, "yes", None], [True, "yes", None], [False]),
+        ],
+    )
+    def test_literal_bool(self, typ, good, bad):
+        dec = msgspec.msgpack.Decoder(typ)
+        for val in good:
+            assert dec.decode(msgspec.msgpack.encode(val)) == val
+        for val in bad:
+            with pytest.raises(ValidationError):
+                dec.decode(msgspec.msgpack.encode(val))
+
+    def test_literal_bool_error_message(self):
+        dec = msgspec.msgpack.Decoder(Literal[True])
+        with pytest.raises(ValidationError, match="Invalid enum value False"):
+            dec.decode(msgspec.msgpack.encode(False))
+
+    def test_mix_bool_and_bool_literal(self):
+        dec = msgspec.msgpack.Decoder(Literal[True] | bool)
+        assert dec.decode(msgspec.msgpack.encode(True)) is True
+        assert dec.decode(msgspec.msgpack.encode(False)) is False
+
     def test_mix_int_and_int_literal(self):
-        dec = msgspec.msgpack.Decoder(Union[Literal[-1, 1], int])
+        dec = msgspec.msgpack.Decoder(Literal[-1, 1] | int)
         for x in [-1, 1, 10]:
             assert dec.decode(msgspec.msgpack.encode(x)) == x
 
     def test_mix_str_and_str_literal(self):
-        dec = msgspec.msgpack.Decoder(Union[Literal["a", "b"], str])
+        dec = msgspec.msgpack.Decoder(Literal["a", "b"] | str)
         for x in ["a", "b", "c"]:
             assert dec.decode(msgspec.msgpack.encode(x)) == x
+
+
+class TestCallable:
+    @pytest.mark.parametrize(
+        "typ",
+        [
+            pytest.param(typing.Callable[[int], str], id="typing"),
+            pytest.param(collections.abc.Callable[[int], str], id="collections.abc"),
+        ],
+    )
+    def test_callable_generic_alias(self, typ):
+        # 'Callable[...]' is a '_CallableGenericAlias'. The 'typing' flavour subclasses
+        # 'typing._GenericAlias' while the 'collections.abc' flavour subclasses
+        # 'types.GenericAlias' - but neither is an *exact* 'types.GenericAlias', so the
+        # conversion leaves both untouched
+        dec = msgspec.json.Decoder(typ)
+        with pytest.raises(ValidationError, match="Expected `Callable`"):
+            dec.decode(b"null")
 
 
 class TestUnionTypeErrors:
@@ -943,7 +1132,7 @@ class TestUnionTypeErrors:
         with pytest.raises(TypeError):
             proto.Decoder(Test)
 
-    @pytest.mark.parametrize("typ", [Union[int, Deque], Union[Deque, int]])
+    @pytest.mark.parametrize("typ", [int | Deque, Deque | int])
     def test_err_union_with_custom_type(self, typ, proto):
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
@@ -953,11 +1142,11 @@ class TestUnionTypeErrors:
     @pytest.mark.parametrize(
         "typ",
         [
-            Union[dict, Person],
-            Union[Person, dict],
-            Union[PersonDict, dict],
-            Union[PersonDataclass, dict],
-            Union[Person, PersonDict],
+            dict | Person,
+            Person | dict,
+            PersonDict | dict,
+            PersonDataclass | dict,
+            Person | PersonDict,
         ],
     )
     def test_err_union_with_multiple_dict_like_types(self, typ, proto):
@@ -966,13 +1155,41 @@ class TestUnionTypeErrors:
         assert "more than one dict-like type" in str(rec.value)
         assert repr(typ) in str(rec.value)
 
+    @py315_or_later_only
+    def test_err_union_frozendict_dict_like_types(self, proto):
+        for typ in [
+            frozendict | Person,
+            Person | frozendict,
+            PersonDict | frozendict,
+            Union[PersonDataclass, frozendict],
+        ]:
+            with pytest.raises(TypeError) as rec:
+                proto.Decoder(typ)
+            assert "more than one dict-like type" in str(rec.value)
+            assert repr(typ) in str(rec.value)
+
+    @py315_or_later_only
+    def test_err_union_frozendict_and_dict(self, proto):
+        for typ in [
+            frozendict | dict,
+            dict | frozendict,
+            dict[str, int] | frozendict,
+            frozendict[str, int] | dict,
+            frozendict[str, int] | dict[str, bool],
+        ]:
+            with pytest.raises(TypeError) as rec:
+                proto.Decoder(typ)
+            assert "more than one dict type" in str(rec.value)
+            assert repr(typ) in str(rec.value)
+
     @pytest.mark.parametrize(
         "typ",
         [
+            PersonArray | list,
+            tuple | PersonArray,
+            PersonArray | PersonTuple,
+            PersonTuple | frozenset,
             Union[PersonArray, list],
-            Union[tuple, PersonArray],
-            Union[PersonArray, PersonTuple],
-            Union[PersonTuple, frozenset],
         ],
     )
     def test_err_union_with_struct_array_like_and_array(self, typ, proto):
@@ -981,9 +1198,15 @@ class TestUnionTypeErrors:
         assert "more than one array-like type" in str(rec.value)
         assert repr(typ) in str(rec.value)
 
-    @pytest.mark.parametrize("types", [(FruitInt, int), (FruitInt, Literal[1, 2])])
-    def test_err_union_with_multiple_int_like_types(self, types, proto):
-        typ = Union[types]
+    @pytest.mark.parametrize(
+        "typ",
+        [
+            FruitInt | int,
+            FruitInt | Literal[1, 2],
+            Union[FruitInt, int],
+        ],
+    )
+    def test_err_union_with_multiple_int_like_types(self, typ, proto):
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
         assert "int-like" in str(rec.value)
@@ -1001,7 +1224,7 @@ class TestUnionTypeErrors:
         ],
     )
     def test_err_union_with_multiple_str_like_types(self, typ, proto):
-        union = Union[FruitStr, typ]
+        union = FruitStr | typ
         with pytest.raises(TypeError) as rec:
             proto.Decoder(union)
         assert "str-like" in str(rec.value)
@@ -1010,15 +1233,15 @@ class TestUnionTypeErrors:
     @pytest.mark.parametrize(
         "typ,kind",
         [
-            (Union[FruitInt, VeggieInt], "int enum"),
-            (Union[FruitStr, VeggieStr], "str enum"),
-            (Union[Dict[int, float], dict], "dict"),
-            (Union[List[int], List[float]], "array-like"),
-            (Union[List[int], tuple], "array-like"),
-            (Union[set, tuple], "array-like"),
-            (Union[Tuple[int, ...], list], "array-like"),
-            (Union[Tuple[int, float, str], set], "array-like"),
-            (Union[Deque, int, Custom], "custom"),
+            (FruitInt | VeggieInt, "int enum"),
+            (FruitStr | VeggieStr, "str enum"),
+            (dict[int, float] | dict, "dict"),
+            (list[int] | list[float], "array-like"),
+            (list[int] | tuple, "array-like"),
+            (set | tuple, "array-like"),
+            (tuple[int, ...] | list, "array-like"),
+            (tuple[int, float, str] | set, "array-like"),
+            (Deque | int | Custom, "custom"),
         ],
     )
     def test_err_union_conflicts(self, typ, kind, proto):
@@ -1027,13 +1250,33 @@ class TestUnionTypeErrors:
         assert f"more than one {kind}" in str(rec.value)
         assert repr(typ) in str(rec.value)
 
-    @py310_plus
     def test_310_union_types(self, proto):
         dec = proto.Decoder(int | str | None)
         for msg in [1, "abc", None]:
             assert dec.decode(proto.encode(msg)) == msg
         with pytest.raises(ValidationError):
             assert dec.decode(proto.encode(1.5))
+
+
+class _UnionLeakCustom:
+    pass
+
+
+class _UnionLeakPoint(msgspec.Struct):
+    x: int
+
+
+@pytest.mark.skipif(not hasattr(sys, "getrefcount"), reason="needs refcounts")
+@pytest.mark.parametrize(
+    "member, other", [(_UnionLeakCustom, type(None)), (_UnionLeakPoint, int)]
+)
+def test_resolving_a_union_does_not_leak_its_args(member, other):
+    msgspec.json.Decoder(member | other)
+    before = sys.getrefcount(member)
+    for _ in range(10):
+        msgspec.json.Decoder(member | other)
+        msgspec.convert(1 if other is int else None, member | other)
+    assert sys.getrefcount(member) == before
 
 
 class TestStructUnion:
@@ -1044,7 +1287,7 @@ class TestStructUnion:
         class Test2(Struct, tag=True, array_like=False):
             x: int
 
-        typ = Union[Test1, Test2]
+        typ = Test1 | Test2
 
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
@@ -1062,7 +1305,7 @@ class TestStructUnion:
         class Test2(Struct, array_like=array_like):
             x: int
 
-        typ = Union[Test1, Test2]
+        typ = Test1 | Test2
 
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
@@ -1081,7 +1324,7 @@ class TestStructUnion:
 
         other = list if array_like else dict
 
-        typ = Union[Test1, Test2, other]
+        typ = Test1 | Test2 | other
 
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
@@ -1101,7 +1344,7 @@ class TestStructUnion:
         class Test2(Struct, tag_field="bar", array_like=array_like):
             x: int
 
-        typ = Union[Test1, Test2]
+        typ = Test1 | Test2
 
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
@@ -1118,7 +1361,7 @@ class TestStructUnion:
         class Test2(Struct, tag="two", array_like=array_like):
             x: int
 
-        typ = Union[Test1, Test2]
+        typ = Test1 | Test2
 
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
@@ -1149,7 +1392,7 @@ class TestStructUnion:
         class Test3(Struct, tag=tags[2], array_like=array_like):
             x: int
 
-        typ = Union[Test1, Test2, Test3]
+        typ = Test1 | Test2 | Test3
 
         with pytest.raises(TypeError) as rec:
             proto.Decoder(typ)
@@ -1176,7 +1419,7 @@ class TestStructUnion:
             x: int
             y: int
 
-        dec = proto.Decoder(Union[Test1, Test2])
+        dec = proto.Decoder(Test1 | Test2)
         enc = proto.Encoder()
 
         # Tag can be in any position
@@ -1234,7 +1477,7 @@ class TestStructUnion:
         class Test3(Struct, tag=tag3, array_like=True):
             pass
 
-        dec = proto.Decoder(Union[Test1, Test2, Test3])
+        dec = proto.Decoder(Test1 | Test2 | Test3)
         enc = proto.Encoder()
 
         # Decoding works
@@ -1282,7 +1525,7 @@ class TestStructUnion:
             x: int
             y: int
 
-        dec = proto.Decoder(Union[Test1, Test2, None, int, str])
+        dec = proto.Decoder(Test1 | Test2 | int | str | None)
         enc = proto.Encoder()
 
         for msg in [Test1(1, 2), Test2(3, 4), None, 5, 6]:
@@ -1309,9 +1552,9 @@ class TestStructUnion:
             x: int
             y: int
 
-        typ1 = Union[Test2, Test1]
-        typ2 = Union[Test1, Test2]
-        typ3 = Union[Test1, Test2, int, None]
+        typ1 = Test2 | Test1
+        typ2 = Test1 | Test2
+        typ3 = Test1 | Test2 | int | None
 
         for typ in [typ1, typ2, typ3]:
             for msg in [Test1(1, 2), Test2(3, 4)]:
@@ -1319,6 +1562,24 @@ class TestStructUnion:
 
         assert len(cache) == 1
         assert frozenset((Test1, Test2)) in cache
+
+    def test_failed_recursive_schema_does_not_cache_struct_union(self):
+        from msgspec._core import _struct_lookup_cache as cache
+
+        source = """
+        from msgspec import Struct
+
+        class Leaf(Struct, tag=True):
+            pass
+
+        class Node(Struct, tag=True):
+            child: "Node | Leaf"
+            bad: list | tuple
+        """
+        with temp_module(source) as mod:
+            with pytest.raises(TypeError, match="more than one array-like"):
+                msgspec.json.Decoder(mod.Node)
+            assert frozenset((mod.Node, mod.Leaf)) not in cache
 
     def test_struct_union_cache_evicted(self, proto):
         from msgspec._core import _struct_lookup_cache as cache
@@ -1341,7 +1602,7 @@ class TestStructUnion:
             return frozenset(typ)
 
         first = call_with_new_types()
-        assert first in cache
+        first_lookup = cache[first]
 
         # Fill up the cache
         for _ in range(MAX_CACHE_SIZE - 1):
@@ -1358,6 +1619,12 @@ class TestStructUnion:
         assert len(cache) == MAX_CACHE_SIZE
         assert first not in cache
         assert frozenset(new) in cache
+
+        # An already oversized cache must return to its limit in FIFO order.
+        cache[first] = first_lookup
+        before = list(cache)
+        latest = call_with_new_types()
+        assert list(cache) == before[2:] + [latest]
 
 
 class TestGenericStruct:
@@ -1382,7 +1649,7 @@ class TestGenericStruct:
 
     def test_generic_struct_invalid_types_not_cached(self, proto):
         class Ex(Struct, Generic[T]):
-            x: Union[List[T], Tuple[float]]
+            x: list[T] | tuple[float]
 
         for typ in [Ex, Ex[int]]:
             for _ in range(2):
@@ -1405,7 +1672,7 @@ class TestGenericStruct:
     def test_generic_struct(self, proto, array_like):
         class Ex(Struct, Generic[T], array_like=array_like):
             x: T
-            y: List[T]
+            y: list[T]
 
         sol = Ex(1, [1, 2])
         msg = proto.encode(sol)
@@ -1416,7 +1683,7 @@ class TestGenericStruct:
         res = proto.decode(msg, type=Ex[int])
         assert res == sol
 
-        res = proto.decode(msg, type=Ex[Union[int, str]])
+        res = proto.decode(msg, type=Ex[int | str])
         assert res == sol
 
         res = proto.decode(msg, type=Ex[float])
@@ -1425,18 +1692,56 @@ class TestGenericStruct:
         with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
             proto.decode(msg, type=Ex[str])
 
+    @py312_plus
+    def test_generic_with_typevar_syntax(self, proto):
+        source = """
+        from msgspec import Struct
+        class Ex[T](Struct):
+            x: T
+            y: list[T]
+        """
+
+        with temp_module(source) as mod:
+            sol = mod.Ex(1, [1, 2])
+            msg = proto.encode(sol)
+
+            res = proto.decode(msg, type=mod.Ex)
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[int])
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[Union[int, str]])
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[int | str])
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[float])
+            assert type(res.x) is float
+
+            with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
+                proto.decode(msg, type=mod.Ex[str])
+
+    @pytest.mark.parametrize(
+        "optional_union",
+        [
+            pytest.param("Ex[T] | None", id="native-union"),
+            pytest.param("Optional[Ex[T]]", id="typing.Optional"),
+        ],
+    )
     @pytest.mark.parametrize("array_like", [False, True])
-    def test_recursive_generic_struct(self, proto, array_like):
+    def test_recursive_generic_struct(self, proto, array_like, optional_union):
         source = f"""
         from __future__ import annotations
-        from typing import Union, Generic, TypeVar
+        from typing import Union, Generic, TypeVar, Optional
         from msgspec import Struct
 
         T = TypeVar("T")
 
         class Ex(Struct, Generic[T], array_like={array_like}):
             a: T
-            b: Union[Ex[T], None]
+            b: {optional_union}
         """
 
         with temp_module(source) as mod:
@@ -1457,14 +1762,14 @@ class TestGenericStruct:
     @pytest.mark.parametrize("array_like", [False, True])
     def test_generic_struct_union(self, proto, array_like):
         class Test1(Struct, Generic[T], tag=True, array_like=array_like):
-            a: Union[T, None]
+            a: T | None
             b: int
 
         class Test2(Struct, Generic[T], tag=True, array_like=array_like):
             x: T
             y: int
 
-        typ = Union[Test1[T], Test2[T]]
+        typ = Test1[T] | Test2[T]
 
         msg1 = Test1(1, 2)
         s1 = proto.encode(msg1)
@@ -1495,9 +1800,9 @@ class TestGenericStruct:
         assert loc in str(rec.value)
 
     def test_unbound_typevars_use_bound_if_set(self, proto):
-        T = TypeVar("T", bound=Union[int, str])
+        T = TypeVar("T", bound=int | str)
 
-        dec = proto.Decoder(List[T])
+        dec = proto.Decoder(list[T])
         sol = [1, "two", 3, "four"]
         msg = proto.encode(sol)
         assert dec.decode(msg) == sol
@@ -1512,9 +1817,339 @@ class TestGenericStruct:
     def test_unbound_typevars_with_constraints_unsupported(self, proto):
         T = TypeVar("T", int, str)
         with pytest.raises(TypeError) as rec:
-            proto.Decoder(List[T])
+            proto.Decoder(list[T])
 
         assert "Unbound TypeVar `~T` has constraints" in str(rec.value)
+
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(True, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    def test_inherited_builtin_generic(self, mapping_type: str, future: bool):
+        source = f"""
+            from msgspec import Struct, StructMeta
+            import collections
+            import abc
+            import typing
+
+            T = typing.TypeVar("T")
+
+            class CombinedMeta(StructMeta, abc.ABCMeta):
+                pass
+
+            class Foo({mapping_type}[str, T], Struct, typing.Generic[T], metaclass=CombinedMeta):
+                data: dict[str, T]
+
+                def __getitem__(self, x):
+                    return self.data[x]
+
+                def __len__(self):
+                    return len(self.data)
+
+                def __iter__(self):
+                    return iter(self.data)
+            """
+
+        if future:
+            source = "from __future__ import annotations\n" + textwrap.dedent(source)
+
+        with temp_module(source) as mod, pytest.raises(ValidationError):
+            msgspec.msgpack.decode(
+                msgspec.msgpack.encode(mod.Foo({"x": "foo"})), type=mod.Foo[int]
+            )
+
+        msgspec.msgpack.decode(
+            msgspec.msgpack.encode(mod.Foo({"x": 1})), type=mod.Foo[int]
+        )
+
+    @pytest.mark.parametrize("leaf", ["Child1", "Child2", "Child3"])
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(True, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    def test_inherited_builtin_generic_multilevel(
+        self, mapping_type: str, future: bool, leaf: str
+    ):
+        # the builtin generic must be listed *before* 'typing.Generic[T]'. With
+        # 'Generic' first its '__class_getitem__' wins, so 'Base[U]' resolves to a
+        # 'typing._GenericAlias' instead of a 'types.GenericAlias'
+        source = f"""
+            from msgspec import Struct, StructMeta
+            import collections
+            import abc
+            import typing
+
+            T = typing.TypeVar("T")
+            U = typing.TypeVar("U")
+            V = typing.TypeVar("V")
+            W = typing.TypeVar("W")
+
+            class CombinedMeta(StructMeta, abc.ABCMeta):
+                pass
+
+            class Base({mapping_type}[str, T], Struct, typing.Generic[T], metaclass=CombinedMeta):
+                data: dict[str, T]
+
+                def __getitem__(self, x):
+                    return self.data[x]
+
+                def __len__(self):
+                    return len(self.data)
+
+                def __iter__(self):
+                    return iter(self.data)
+
+            class Child1(Base[U], typing.Generic[U]):
+                pass
+
+            class Child2(Child1[V], typing.Generic[V]):
+                pass
+
+            class Child3(Child2[W], typing.Generic[W]):
+                pass
+            """
+
+        if future:
+            source = "from __future__ import annotations\n" + textwrap.dedent(source)
+
+        with temp_module(source) as mod:
+            typ = getattr(mod, leaf)[int]
+            msgspec.json.decode(b'{"data": {"x": 1}}', type=typ)
+            with pytest.raises(ValidationError):
+                msgspec.json.decode(b'{"data": {"x": "not_an_int"}}', type=typ)
+
+    @pytest.mark.parametrize("leaf", ["Child1", "Child2", "Child3"])
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    @py312_plus
+    def test_inherited_builtin_generic_multilevel_typevar_syntax(
+        self, mapping_type: str, leaf: str
+    ):
+        source = f"""
+            from msgspec import Struct, StructMeta
+            import collections
+            import abc
+            import typing
+
+            class CombinedMeta(StructMeta, abc.ABCMeta):
+                pass
+
+            class Base[T]({mapping_type}[str, T], Struct, metaclass=CombinedMeta):
+                data: dict[str, T]
+
+                def __getitem__(self, x):
+                    return self.data[x]
+
+                def __len__(self):
+                    return len(self.data)
+
+                def __iter__(self):
+                    return iter(self.data)
+
+            class Child1[U](Base[U]):
+                pass
+
+            class Child2[V](Child1[V]):
+                pass
+
+            class Child3[W](Child2[W]):
+                pass
+            """
+
+        with temp_module(source) as mod:
+            typ = getattr(mod, leaf)[int]
+            msgspec.json.decode(b'{"data": {"x": 1}}', type=typ)
+            with pytest.raises(ValidationError):
+                msgspec.json.decode(b'{"data": {"x": "not_an_int"}}', type=typ)
+
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(False, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    @py312_plus
+    def test_inherited_builtin_generic_typevar_syntax(
+        self, mapping_type: str, future: bool
+    ):
+        source = f"""
+            from msgspec import Struct, StructMeta
+            import collections
+            import abc
+            import typing
+
+            class CombinedMeta(StructMeta, abc.ABCMeta):
+                pass
+
+            class Foo[T]({mapping_type}[str, T], Struct, metaclass=CombinedMeta):
+                data: dict[str, T]
+
+                def __getitem__(self, x):
+                    return self.data[x]
+
+                def __len__(self):
+                    return len(self.data)
+
+                def __iter__(self):
+                    return iter(self.data)
+            """
+
+        if future:
+            source = "from __future__ import annotations\n" + source
+
+        with temp_module(source) as mod, pytest.raises(ValidationError):
+            msgspec.msgpack.decode(
+                msgspec.msgpack.encode(mod.Foo({"x": "foo"})), type=mod.Foo[int]
+            )
+
+        msgspec.msgpack.decode(
+            msgspec.msgpack.encode(mod.Foo({"x": 1})), type=mod.Foo[int]
+        )
+
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    @py312_plus
+    def test_inherited_builtin_generic_typevar_syntax_info_cached(
+        self, mapping_type: str
+    ):
+        source = f"""
+            from msgspec import Struct, StructMeta
+            import collections
+            import abc
+            import typing
+
+            class CombinedMeta(StructMeta, abc.ABCMeta):
+                pass
+
+            class Foo[T]({mapping_type}[str, T], Struct, metaclass=CombinedMeta):
+                data: dict[str, T]
+
+                def __getitem__(self, x):
+                    return self.data[x]
+
+                def __len__(self):
+                    return len(self.data)
+
+                def __iter__(self):
+                    return iter(self.data)
+            """
+
+        with temp_module(source) as mod:
+            typ = mod.Foo[int]
+            dec = msgspec.json.Decoder(typ)
+            info = make_new_alias(typ).__msgspec_cache__
+            gc.collect()
+            assert info is not None
+            assert sys.getrefcount(info) <= 4  # info + attr + decoder + func call
+            dec2 = msgspec.json.Decoder(typ)
+            gc.collect()
+            assert make_new_alias(typ).__msgspec_cache__ is info
+            assert sys.getrefcount(info) <= 5
+
+            del dec
+            del dec2
+            gc.collect()
+            assert sys.getrefcount(info) <= 3
+
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(True, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    def test_inherited_builtin_generic_multiple_typevars(
+        self, mapping_type: str, future: bool
+    ):
+        # struct inheriting a builtin generic with *two* type vars. 'Pair[int, str]'
+        # is a 'types.GenericAlias' carrying two args; the conversion must subscript
+        # the rebuilt alias with the args *tuple* (not spread the args), otherwise
+        # generics with more than one type var raise a 'TypeError'
+        source = f"""
+            from msgspec import Struct, StructMeta
+            import collections
+            import abc
+            import typing
+
+            K = typing.TypeVar("K")
+            V = typing.TypeVar("V")
+
+            class CombinedMeta(StructMeta, abc.ABCMeta):
+                pass
+
+            class Pair({mapping_type}[K, V], Struct, typing.Generic[K, V], metaclass=CombinedMeta):
+                key: K
+                val: V
+
+                def __getitem__(self, x):
+                    return getattr(self, x)
+
+                def __len__(self):
+                    return 2
+
+                def __iter__(self):
+                    return iter(("key", "val"))
+            """
+
+        if future:
+            source = "from __future__ import annotations\n" + textwrap.dedent(source)
+
+        with temp_module(source) as mod:
+            typ = mod.Pair[int, str]
+            assert type(typ) is types.GenericAlias
+            assert msgspec.json.decode(b'{"key": 1, "val": "a"}', type=typ) == mod.Pair(
+                1, "a"
+            )
+            with pytest.raises(ValidationError, match="Expected `int`"):
+                msgspec.json.decode(b'{"key": "x", "val": "a"}', type=typ)
+            with pytest.raises(ValidationError, match="Expected `str`"):
+                msgspec.json.decode(b'{"key": 1, "val": 2}', type=typ)
+
+            # the 'types.GenericAlias' must also be normalised when nested inside a
+            # union (collected via recursion) or a container (collected as its own
+            # node), not just at the top level
+            msg = b'{"key": 1, "val": "a"}'
+            assert msgspec.json.decode(msg, type=typing.Optional[typ]) == mod.Pair(
+                1, "a"
+            )
+            assert msgspec.json.decode(b"[" + msg + b"]", type=list[typ]) == [
+                mod.Pair(1, "a")
+            ]
+
+    def test_manual_types_generic_alias_robustness(self):
+        # 'types.GenericAlias' instances can be built manually around arbitrary
+        # origins (e.g. 'types.GenericAlias(...)' or a C-level 'Py_GenericAlias'),
+        # not just via ordinary subscription. Feeding such aliases to msgspec used to
+        # segfault when the origin wasn't a regularly-parametrised generic; ensure
+        # they now either decode or raise a clean Python error.
+        class GenericStruct(Struct, Generic[T]):
+            x: T
+
+        class PlainStruct(Struct):
+            x: int
+
+        # well-formed manual alias behaves exactly like the native subscription
+        alias = types.GenericAlias(GenericStruct, (int,))
+        assert msgspec.json.decode(b'{"x": 1}', type=alias) == GenericStruct(1)
+        with pytest.raises(ValidationError, match="Expected `int`"):
+            msgspec.json.decode(b'{"x": "bad"}', type=alias)
+
+        # parametrising a non-generic type is meaningless
+        with pytest.raises(TypeError, match="not a generic type"):
+            msgspec.json.Decoder(types.GenericAlias(PlainStruct, (int,)))
+
+        # too many
+        with pytest.raises(TypeError):
+            msgspec.json.Decoder(types.GenericAlias(GenericStruct, (int, str)))
 
 
 class TestStructPostInit:
@@ -1537,7 +2172,7 @@ class TestStructPostInit:
             class Ex2(Struct, array_like=array_like, tag=True):
                 pass
 
-            typ = Union[Ex, Ex2]
+            typ = Ex | Ex2
         else:
             typ = Ex
 
@@ -1566,7 +2201,7 @@ class TestStructPostInit:
             class Ex2(Struct, array_like=array_like, tag=True):
                 pass
 
-            typ = Union[Ex, Ex2]
+            typ = Ex | Ex2
         else:
             typ = Ex
 
@@ -1579,7 +2214,7 @@ class TestStructPostInit:
             expected = exc_class
 
         with pytest.raises(expected, match="Oh no!") as rec:
-            proto.decode(msg, type=List[typ])
+            proto.decode(msg, type=list[typ])
 
         if expected is ValidationError:
             assert "- at `$[0]`" in str(rec.value)
@@ -1619,7 +2254,7 @@ class TestGenericDataclassOrAttrs:
     def test_generic_invalid_types_not_cached(self, decorator, proto):
         @decorator
         class Ex(Generic[T]):
-            x: Union[List[T], Tuple[float]]
+            x: list[T] | tuple[float]
 
         for typ in [Ex, Ex[int]]:
             for _ in range(2):
@@ -1643,7 +2278,7 @@ class TestGenericDataclassOrAttrs:
         @decorator
         class Ex(Generic[T]):
             x: T
-            y: List[T]
+            y: list[T]
 
         sol = Ex(1, [1, 2])
         msg = proto.encode(sol)
@@ -1654,7 +2289,7 @@ class TestGenericDataclassOrAttrs:
         res = proto.decode(msg, type=Ex[int])
         assert res == sol
 
-        res = proto.decode(msg, type=Ex[Union[int, str]])
+        res = proto.decode(msg, type=Ex[int | str])
         assert res == sol
 
         res = proto.decode(msg, type=Ex[float])
@@ -1682,6 +2317,39 @@ class TestGenericDataclassOrAttrs:
         @decorator
         class Ex(Generic[T]):
             a: T
+            b: Ex[T] | None
+        """
+
+        with temp_module(source) as mod:
+            msg = mod.Ex(a=1, b=mod.Ex(a=2, b=None))
+            msg2 = mod.Ex(a=1, b=mod.Ex(a="bad", b=None))
+            assert proto.decode(proto.encode(msg), type=mod.Ex) == msg
+            assert proto.decode(proto.encode(msg2), type=mod.Ex) == msg2
+            assert proto.decode(proto.encode(msg), type=mod.Ex[int]) == msg
+
+            with pytest.raises(ValidationError) as rec:
+                proto.decode(proto.encode(msg2), type=mod.Ex[int])
+            assert "`$.b.a`" in str(rec.value)
+            assert "Expected `int`, got `str`" in str(rec.value)
+
+    @pytest.mark.parametrize("module", ["dataclasses", "attrs"])
+    @py312_plus
+    def test_typevar_syntax(self, module, proto):
+        pytest.importorskip(module)
+        if module == "dataclasses":
+            import_ = "from dataclasses import dataclass as decorator"
+        else:
+            import_ = "from attrs import define as decorator"
+
+        source = f"""
+        from __future__ import annotations
+        from typing import Union
+        from msgspec import Struct
+        {import_}
+
+        @decorator
+        class Ex[T]:
+            a: T
             b: Union[Ex[T], None]
         """
 
@@ -1698,9 +2366,9 @@ class TestGenericDataclassOrAttrs:
             assert "Expected `int`, got `str`" in str(rec.value)
 
     def test_unbound_typevars_use_bound_if_set(self, proto):
-        T = TypeVar("T", bound=Union[int, str])
+        T = TypeVar("T", bound=int | str)
 
-        dec = proto.Decoder(List[T])
+        dec = proto.Decoder(list[T])
         sol = [1, "two", 3, "four"]
         msg = proto.encode(sol)
         assert dec.decode(msg) == sol
@@ -1715,9 +2383,288 @@ class TestGenericDataclassOrAttrs:
     def test_unbound_typevars_with_constraints_unsupported(self, proto):
         T = TypeVar("T", int, str)
         with pytest.raises(TypeError) as rec:
-            proto.Decoder(List[T])
+            proto.Decoder(list[T])
 
         assert "Unbound TypeVar `~T` has constraints" in str(rec.value)
+
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(False, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    def test_inherited_builtin_generic(self, mapping_type: str, future: bool):
+        source = f"""
+        import typing
+        import dataclasses
+        import collections
+
+        T = typing.TypeVar("T")
+
+        @dataclasses.dataclass
+        class Foo(typing.Generic[T], {mapping_type}[str, T]):
+            data: dict[str, T]
+
+            def __getitem__(self, x):
+                return self.data[x]
+
+            def __len__(self):
+                return len(self.data)
+
+            def __iter__(self):
+                return iter(self.data)
+        """
+
+        if future:
+            source = "from __future__ import annotations\n" + source
+
+        with temp_module(source) as mod, pytest.raises(ValidationError):
+            msgspec.msgpack.decode(
+                msgspec.msgpack.encode(mod.Foo({"x": "foo"})), type=mod.Foo[int]
+            )
+
+        msgspec.msgpack.decode(
+            msgspec.msgpack.encode(mod.Foo({"x": 1})), type=mod.Foo[int]
+        )
+
+    @pytest.mark.parametrize("leaf", ["Child1", "Child2", "Child3"])
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(True, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    def test_inherited_builtin_generic_multilevel(
+        self, mapping_type: str, future: bool, leaf: str
+    ):
+        # the builtin generic must be listed *before* 'typing.Generic[T]'. With
+        # 'Generic' first its '__class_getitem__' wins, so 'Base[U]' resolves to a
+        # 'typing._GenericAlias' instead of a 'types.GenericAlias'
+        source = f"""
+        import typing
+        import dataclasses
+        import collections
+
+        T = typing.TypeVar("T")
+        U = typing.TypeVar("U")
+        V = typing.TypeVar("V")
+        W = typing.TypeVar("W")
+
+        @dataclasses.dataclass
+        class Base({mapping_type}[str, T], typing.Generic[T]):
+            data: dict[str, T]
+
+            def __getitem__(self, x):
+                return self.data[x]
+
+            def __len__(self):
+                return len(self.data)
+
+            def __iter__(self):
+                return iter(self.data)
+
+        @dataclasses.dataclass
+        class Child1(Base[U], typing.Generic[U]):
+            pass
+
+        @dataclasses.dataclass
+        class Child2(Child1[V], typing.Generic[V]):
+            pass
+
+        @dataclasses.dataclass
+        class Child3(Child2[W], typing.Generic[W]):
+            pass
+        """
+
+        if future:
+            source = "from __future__ import annotations\n" + textwrap.dedent(source)
+
+        with temp_module(source) as mod:
+            typ = getattr(mod, leaf)[int]
+            msgspec.json.decode(b'{"data": {"x": 1}}', type=typ)
+            with pytest.raises(ValidationError):
+                msgspec.json.decode(b'{"data": {"x": "not_an_int"}}', type=typ)
+
+    @pytest.mark.parametrize("leaf", ["Child1", "Child2", "Child3"])
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    @py312_plus
+    def test_inherited_builtin_generic_multilevel_typevar_syntax(
+        self, mapping_type: str, leaf: str
+    ):
+        source = f"""
+        import typing
+        import dataclasses
+        import collections
+
+        @dataclasses.dataclass
+        class Base[T]({mapping_type}[str, T]):
+            data: dict[str, T]
+
+            def __getitem__(self, x):
+                return self.data[x]
+
+            def __len__(self):
+                return len(self.data)
+
+            def __iter__(self):
+                return iter(self.data)
+
+        @dataclasses.dataclass
+        class Child1[U](Base[U]):
+            pass
+
+        @dataclasses.dataclass
+        class Child2[V](Child1[V]):
+            pass
+
+        @dataclasses.dataclass
+        class Child3[W](Child2[W]):
+            pass
+        """
+
+        with temp_module(source) as mod:
+            typ = getattr(mod, leaf)[int]
+            msgspec.json.decode(b'{"data": {"x": 1}}', type=typ)
+            with pytest.raises(ValidationError):
+                msgspec.json.decode(b'{"data": {"x": "not_an_int"}}', type=typ)
+
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(False, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    @py312_plus
+    def test_inherited_builtin_generic_typevar_syntax(
+        self, mapping_type: str, future: bool
+    ):
+        source = f"""
+        import dataclasses
+        import collections
+        import typing
+
+        @dataclasses.dataclass
+        class Foo[T]({mapping_type}[str, T]):
+            data: dict[str, T]
+
+            def __getitem__(self, x):
+                return self.data[x]
+
+            def __len__(self):
+                return len(self.data)
+
+            def __iter__(self):
+                return iter(self.data)
+        """
+
+        if future:
+            source = "from __future__ import annotations\n" + source
+
+        with temp_module(source) as mod, pytest.raises(ValidationError):
+            msgspec.msgpack.decode(
+                msgspec.msgpack.encode(mod.Foo({"x": "foo"})), type=mod.Foo[int]
+            )
+
+        msgspec.msgpack.decode(
+            msgspec.msgpack.encode(mod.Foo({"x": 1})), type=mod.Foo[int]
+        )
+
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    @py312_plus
+    def test_inherited_builtin_generic_typevar_syntax_info_cached(
+        self, mapping_type: str
+    ):
+        source = f"""
+        import dataclasses
+        import collections
+        import typing
+
+        @dataclasses.dataclass
+        class Foo[T]({mapping_type}[str, T]):
+            data: dict[str, T]
+
+            def __getitem__(self, x):
+                return self.data[x]
+
+            def __len__(self):
+                return len(self.data)
+
+            def __iter__(self):
+                return iter(self.data)
+        """
+
+        with temp_module(source) as mod:
+            typ = mod.Foo[int]
+            dec = msgspec.json.Decoder(typ)
+            info = make_new_alias(typ).__msgspec_cache__
+            assert info is not None
+            assert sys.getrefcount(info) <= 4  # info + attr + decoder + func call
+            dec2 = msgspec.json.Decoder(typ)
+            assert make_new_alias(typ).__msgspec_cache__ is info
+            assert sys.getrefcount(info) <= 5
+
+            del dec
+            del dec2
+            assert sys.getrefcount(info) <= 3
+
+    @pytest.mark.parametrize(
+        "future",
+        [pytest.param(False, id="no future"), pytest.param(True, id="future")],
+    )
+    @pytest.mark.parametrize(
+        "mapping_type", ["collections.abc.Mapping", "typing.Mapping"]
+    )
+    def test_inherited_builtin_generic_multiple_typevars(
+        self, mapping_type: str, future: bool
+    ):
+        # builtin generic is listed *before* 'typing.Generic' so that
+        # 'Pair[int, str]' is a 'types.GenericAlias' (see
+        # test_inherited_builtin_generic_multilevel). it carries two args, so the
+        # conversion must subscript the rebuilt alias with the args *tuple* rather
+        # than spreading them, else generics with more than one type var raise.
+        source = f"""
+        import typing
+        import dataclasses
+        import collections
+
+        K = typing.TypeVar("K")
+        V = typing.TypeVar("V")
+
+        @dataclasses.dataclass
+        class Pair({mapping_type}[K, V], typing.Generic[K, V]):
+            key: K
+            val: V
+
+            def __getitem__(self, x):
+                return getattr(self, x)
+
+            def __len__(self):
+                return 2
+
+            def __iter__(self):
+                return iter(("key", "val"))
+        """
+
+        if future:
+            source = "from __future__ import annotations\n" + textwrap.dedent(source)
+
+        with temp_module(source) as mod:
+            typ = mod.Pair[int, str]
+            assert type(typ) is types.GenericAlias
+            assert msgspec.json.decode(b'{"key": 1, "val": "a"}', type=typ) == mod.Pair(
+                1, "a"
+            )
+            with pytest.raises(ValidationError, match="Expected `int`"):
+                msgspec.json.decode(b'{"key": "x", "val": "a"}', type=typ)
+            with pytest.raises(ValidationError, match="Expected `str`"):
+                msgspec.json.decode(b'{"key": 1, "val": 2}', type=typ)
 
 
 class TestStructOmitDefaults:
@@ -1725,9 +2672,9 @@ class TestStructOmitDefaults:
         class Test(Struct, omit_defaults=True):
             a: int = 0
             b: bool = False
-            c: Optional[str] = None
+            c: str | None = None
             d: list = []
-            e: Union[list, set] = set()
+            e: list | set = set()
             f: dict = {}
 
         cases = [
@@ -1961,6 +2908,141 @@ class TestStructDefaults:
 
 
 class TestTypedDict:
+    def test_failed_recursive_type_releases_field_types(self):
+        source = """
+        from typing import TypedDict
+
+        class Custom:
+            pass
+
+        class A(TypedDict, total=False):
+            first: Custom
+            child: "B"
+            bad: list | tuple
+
+        class B(TypedDict):
+            parent: A
+        """
+        with temp_module(source) as mod:
+            ref = weakref.ref(mod.Custom)
+            with pytest.raises(TypeError, match="more than one array-like"):
+                msgspec.convert({}, mod.A)
+        del mod
+        gc.collect()
+        assert ref() is None
+
+    @pytest.mark.parametrize("module", ["typing", "typing_extensions"])
+    @pytest.mark.parametrize("operation", ["json", "msgpack", "convert"])
+    @pytest.mark.parametrize("value", [{}, {"x": 1}, {"child": {}}])
+    def test_failed_recursive_type_does_not_decode_partial_cache(
+        self, module, operation, value
+    ):
+        if sys.platform == "emscripten":
+            pytest.skip("Subprocesses are not available on Emscripten")
+        ns = pytest.importorskip(module)
+        if not hasattr(ns, "NotRequired"):
+            pytest.skip(f"{module}.NotRequired is not available")
+
+        # Run against the real extension in a child process: on the broken
+        # implementation, nonempty objects can dereference uninitialized keys.
+        source = textwrap.dedent(
+            f"""
+            from {module} import TypedDict, NotRequired
+            import msgspec
+
+            class A(TypedDict):
+                child: NotRequired["B"]
+                bad: list | tuple
+
+            class B(TypedDict):
+                parent: A
+
+            try:
+                msgspec.convert({{}}, A)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("Unsupported union was accepted")
+
+            value = {{"parent": {value!r}}}
+            if {operation!r} == "convert":
+                def decode(value):
+                    return msgspec.convert(value, B)
+            else:
+                proto = getattr(msgspec, {operation!r})
+                def decode(value):
+                    return proto.decode(proto.encode(value), type=B)
+
+            for _ in range(2):
+                try:
+                    decode(value)
+                except TypeError:
+                    pass
+                else:
+                    raise AssertionError("Incomplete TypedDict was decoded")
+
+            assert msgspec.convert({{"x": 1}}, dict[str, int]) == {{"x": 1}}
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", source], capture_output=True, text=True, timeout=30
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_postponed_annotations(self, proto):
+        # Regression test for Python 3.12.0-3.12.3, where the fourth argument
+        # to typing._eval_type is recursive_guard rather than type_params.
+        source = """
+        from __future__ import annotations
+        from typing import TypedDict
+
+        class Ex(TypedDict):
+            x: int
+        """
+
+        with temp_module(source) as mod:
+            msg = proto.encode({"x": 1})
+            assert proto.decode(msg, type=mod.Ex) == {"x": 1}
+
+    # typing.TypedDict can't be generic before 3.11.
+    @py311_plus
+    def test_generic_subclass_keeps_type_argument(self, proto):
+        # TypedDict drops a parametrized base from the MRO and copies its
+        # annotations unchanged, so Sub(Base[int]) used to accept any value
+        # for the inherited field.
+        source = """
+        from typing import Generic, TypedDict, TypeVar
+
+        L = TypeVar("L")
+
+        class Base(TypedDict, Generic[L]):
+            b: L
+
+        class Sub(Base[int]):
+            n: str
+        """
+        with temp_module(source) as mod:
+            msg = proto.encode({"b": 1, "n": "a"})
+            assert proto.decode(msg, type=mod.Sub) == {"b": 1, "n": "a"}
+            bad = proto.encode({"b": "not an int", "n": "a"})
+            with pytest.raises(ValidationError):
+                proto.decode(bad, type=mod.Sub)
+
+            base_msg = proto.encode({"b": 1})
+            assert proto.decode(base_msg, type=mod.Base[int]) == {"b": 1}
+            with pytest.raises(ValidationError):
+                proto.decode(proto.encode({"b": "x"}), type=mod.Base[int])
+
+    def test_types_generic_alias_non_generic_errors(self):
+        # mostly a smoke test to weed out some bogus stuff that may get passed to us.
+        # parametrising a non-generic TypedDict via a manually-built
+        # 'types.GenericAlias' is meaningless and shoulf raise
+        class Ex(TypedDict):
+            a: int
+
+        with pytest.raises(TypeError, match="not a generic type"):
+            msgspec.json.Decoder(types.GenericAlias(Ex, (int,)))
+
     def test_type_cached(self, proto):
         class Ex(TypedDict):
             a: int
@@ -1994,12 +3076,14 @@ class TestTypedDict:
             b: int
 
         with pytest.raises(TypeError, match="may not contain more than one TypedDict"):
+            proto.Decoder(Ex1 | Ex2)
+        with pytest.raises(TypeError, match="may not contain more than one TypedDict"):
             proto.Decoder(Union[Ex1, Ex2])
 
     def test_subtype_error(self, proto):
         class Ex(TypedDict):
             a: int
-            b: Union[list, tuple]
+            b: list | tuple
 
         with pytest.raises(TypeError, match="may not contain more than one array-like"):
             proto.Decoder(Ex)
@@ -2012,7 +3096,7 @@ class TestTypedDict:
 
         class Ex(TypedDict):
             a: int
-            b: Union[Ex, None]
+            b: Ex | None
         """
 
         with temp_module(source) as mod:
@@ -2109,9 +3193,10 @@ class TestTypedDict:
         x2 = {"a": 1, "b": "two"}
         assert dec.decode(proto.encode(x2)) == x2
 
-        with pytest.raises(ValidationError) as rec:
-            dec.decode(proto.encode({"b": "two"}))
-        assert "Object missing required field `a`" == str(rec.value)
+        for msg in [{"b": "two"}, {"b": "two", "c": "extra"}]:
+            with pytest.raises(ValidationError) as rec:
+                dec.decode(proto.encode(msg))
+            assert "Object missing required field `a`" == str(rec.value)
 
     @pytest.mark.parametrize("use_typing_extensions", [False, True])
     def test_broken_typeddict(self, proto, use_typing_extensions):
@@ -2174,6 +3259,70 @@ class TestTypedDict:
                 dec.decode(proto.encode({"a": 2}))
             assert "Object missing required field `d`" == str(rec.value)
 
+    @pytest.mark.parametrize("module", ["typing", "typing_extensions"])
+    @pytest.mark.parametrize("future_annotations", [False, True])
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            "{qualifier}[Annotated[int, Meta(ge=0), Meta(le=10, title='Bounded')]]",
+            "Annotated[{qualifier}[int], Meta(ge=0), Meta(le=10, title='Bounded')]",
+            "Annotated[{qualifier}[Annotated[int, Meta(ge=0)]], Meta(le=10, title='Bounded')]",
+        ],
+        ids=["inner", "outer", "both"],
+    )
+    def test_annotated_required_and_notrequired(
+        self, proto, module, future_annotations, annotation
+    ):
+        ns = pytest.importorskip(module)
+        if not hasattr(ns, "Required"):
+            pytest.skip(f"{module}.Required is not available")
+
+        header = "from __future__ import annotations" if future_annotations else ""
+        source = f"""
+        {header}
+        from typing import Annotated
+        from {module} import TypedDict, Required, NotRequired
+        from msgspec import Meta
+
+        class Base(TypedDict):
+            x: {annotation.format(qualifier="NotRequired")}
+
+        class Ex(Base, total=False):
+            y: {annotation.format(qualifier="Required")}
+            z: Annotated[int, Meta(ge=0)]
+        """
+
+        with temp_module(source) as mod:
+            dec = proto.Decoder(mod.Ex)
+            for value in ({"y": 1}, {"x": 0, "y": 10, "z": 2}):
+                assert dec.decode(proto.encode(value)) == value
+                assert msgspec.convert(value, mod.Ex) == value
+
+            with pytest.raises(ValidationError, match="missing required field `y`"):
+                dec.decode(proto.encode({"x": 1}))
+
+            for field in ("x", "y"):
+                for invalid in (-1, 11):
+                    value = {"y": 1, field: invalid}
+                    with pytest.raises(ValidationError, match=rf"\$\.{field}"):
+                        dec.decode(proto.encode(value))
+                    with pytest.raises(ValidationError, match=rf"\$\.{field}"):
+                        msgspec.convert(value, mod.Ex)
+
+            schema = msgspec.json.schema(mod.Ex)["$defs"]["Ex"]
+            assert schema["required"] == ["y"]
+            field_schema = {
+                "title": "Bounded",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10,
+            }
+            assert schema["properties"] == {
+                "x": field_schema,
+                "y": field_schema,
+                "z": {"type": "integer", "minimum": 0},
+            }
+
     def test_keys_are_their_interned_values(self, proto):
         """Ensure that we're not allocating new keys here, but reusing the
         existing keys on the TypedDict schema"""
@@ -2212,7 +3361,7 @@ class TestTypedDict:
         TypedDict = pytest.importorskip("typing_extensions").TypedDict
 
         class Ex(TypedDict, Generic[T]):
-            x: Union[List[T], Tuple[float]]
+            x: list[T] | tuple[float]
 
         for typ in [Ex, Ex[int]]:
             for _ in range(2):
@@ -2226,7 +3375,7 @@ class TestTypedDict:
 
         class Ex(TypedDict, Generic[T]):
             x: T
-            y: List[T]
+            y: list[T]
 
         sol = Ex(x=1, y=[1, 2])
         msg = proto.encode(sol)
@@ -2237,7 +3386,7 @@ class TestTypedDict:
         res = proto.decode(msg, type=Ex[int])
         assert res == sol
 
-        res = proto.decode(msg, type=Ex[Union[int, str]])
+        res = proto.decode(msg, type=Ex[int | str])
         assert res == sol
 
         res = proto.decode(msg, type=Ex[float])
@@ -2245,6 +3394,37 @@ class TestTypedDict:
 
         with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
             proto.decode(msg, type=Ex[str])
+
+    @py312_plus
+    def test_generic_with_typevar_syntax(self, proto):
+        # `from __future__ import annotations` is load-bearing: it triggers the
+        # module-bound ForwardRefs that previously failed to resolve `T`.
+        source = """
+        from __future__ import annotations
+        from typing import TypedDict
+        class Ex[T](TypedDict):
+            x: T
+            y: list[T]
+        """
+
+        with temp_module(source) as mod:
+            sol = mod.Ex(x=1, y=[1, 2])
+            msg = proto.encode(sol)
+
+            res = proto.decode(msg, type=mod.Ex)
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[int])
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[Union[int, str]])
+            assert res == sol
+
+            res = proto.decode(msg, type=mod.Ex[float])
+            assert type(res["x"]) is float
+
+            with pytest.raises(ValidationError, match="Expected `str`, got `int`"):
+                proto.decode(msg, type=mod.Ex[str])
 
     def test_recursive_generic_typeddict(self, proto):
         pytest.importorskip("typing_extensions")
@@ -2258,7 +3438,7 @@ class TestTypedDict:
 
         class Ex(TypedDict, Generic[T]):
             a: T
-            b: Union[Ex[T], None]
+            b: Ex[T] | None
         """
 
         with temp_module(source) as mod:
@@ -2275,6 +3455,16 @@ class TestTypedDict:
 
 
 class TestNamedTuple:
+    def test_types_generic_alias_non_generic_errors(self):
+        # Parametrizing a non-generic NamedTuple via a manually-built
+        # 'types.GenericAlias' is meaningless and must raise, not silently ignore the
+        # args.
+        class Ex(NamedTuple):
+            a: int
+
+        with pytest.raises(TypeError, match="not a generic type"):
+            msgspec.json.Decoder(types.GenericAlias(Ex, (int,)))
+
     def test_type_cached(self, proto):
         class Ex(NamedTuple):
             a: int
@@ -2308,12 +3498,14 @@ class TestNamedTuple:
             b: int
 
         with pytest.raises(TypeError, match="may not contain more than one NamedTuple"):
+            proto.Decoder(Ex1 | Ex2)
+        with pytest.raises(TypeError, match="may not contain more than one NamedTuple"):
             proto.Decoder(Union[Ex1, Ex2])
 
     def test_subtype_error(self, proto):
         class Ex(NamedTuple):
             a: int
-            b: Union[list, tuple]
+            b: list | tuple
 
         with pytest.raises(TypeError, match="may not contain more than one array-like"):
             proto.Decoder(Ex)
@@ -2326,7 +3518,7 @@ class TestNamedTuple:
 
         class Ex(NamedTuple):
             a: int
-            b: Union[Ex, None]
+            b: Ex | None
         """
 
         with temp_module(source) as mod:
@@ -2431,7 +3623,7 @@ class TestNamedTuple:
         NamedTuple = pytest.importorskip("typing_extensions").NamedTuple
 
         class Ex(NamedTuple, Generic[T]):
-            x: Union[List[T], Tuple[float]]
+            x: list[T] | tuple[float]
 
         for typ in [Ex, Ex[int]]:
             for _ in range(2):
@@ -2445,7 +3637,7 @@ class TestNamedTuple:
 
         class Ex(NamedTuple, Generic[T]):
             x: T
-            y: List[T]
+            y: list[T]
 
         sol = Ex(1, [1, 2])
         msg = proto.encode(sol)
@@ -2456,7 +3648,7 @@ class TestNamedTuple:
         res = proto.decode(msg, type=Ex[int])
         assert res == sol
 
-        res = proto.decode(msg, type=Ex[Union[int, str]])
+        res = proto.decode(msg, type=Ex[int | str])
         assert res == sol
 
         res = proto.decode(msg, type=Ex[float])
@@ -2477,7 +3669,7 @@ class TestNamedTuple:
 
         class Ex(NamedTuple, Generic[T]):
             a: T
-            b: Union[Ex[T], None]
+            b: Ex[T] | None
         """
 
         with temp_module(source) as mod:
@@ -2492,8 +3684,115 @@ class TestNamedTuple:
             assert "`$[1][0]`" in str(rec.value)
             assert "Expected `int`, got `str`" in str(rec.value)
 
+    def test_namedtuple_hash_preserved_after_roundtrip(self, proto):
+        """Hash of deserialized NamedTuple matches hash of original.
+
+        Regression test for gh-967. In Python 3.14+, tuples cache their hash
+        in ob_hash. When msgspec allocates NamedTuples via tp_alloc (which
+        zero-initializes memory), ob_hash was left at 0 — a valid cached hash
+        — so hash() returned 0 for all deserialized NamedTuples."""
+
+        class Key(NamedTuple):
+            value: int
+
+        original = Key(value=42)
+        encoded = proto.encode(original)
+        decoded = proto.decode(encoded, type=Key)
+
+        assert original == decoded
+        assert hash(original) == hash(decoded)
+
+        # Verify dict lookup works (requires matching hash)
+        d = {original: "found"}
+        assert decoded in d
+        assert d[decoded] == "found"
+
 
 class TestDataclass:
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_dataclass_partial_values_released(self, proto, order):
+        class Payload(list):
+            pass
+
+        class Leaf:
+            pass
+
+        leaf = Leaf()
+        first = Payload([leaf])
+        first_ref = weakref.ref(first)
+        leaf_ref = weakref.ref(leaf)
+        error = RuntimeError("field failure")
+        row = DescriptorRow(first, error)
+        with pytest.raises(RuntimeError) as caught:
+            proto.encode(row, order=order, enc_hook=lambda obj: None)
+        assert caught.value is error
+        # Tracebacks retain the call's frame and its arguments until cleared.
+        error.__traceback__ = None
+        del caught, error, row, first, leaf
+        gc.collect()
+        assert first_ref() is None
+        assert leaf_ref() is None
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize(
+        "error_type", [ValueError, RuntimeError, MemoryError, KeyboardInterrupt]
+    )
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_field_exception_identity(self, proto, row_type, error_type, order):
+        error = error_type("field access failed")
+        row = row_type([1, 2], error)
+        with pytest.raises(error_type) as caught:
+            proto.encode(row, order=order)
+        assert caught.value is error
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_attribute_error_key_error_and_unset_still_omitted(
+        self, proto, row_type, order
+    ):
+        for value in [AttributeError("missing"), KeyError("missing"), msgspec.UNSET]:
+            assert proto.decode(proto.encode(row_type(1, value), order=order)) == {
+                "first": 1,
+                "last": 3,
+            }
+
+    @pytest.mark.parametrize("slots", [False, True])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_deleted_fields_still_omitted(self, proto, slots, order):
+        row_type = make_dataclass(
+            "DeletedRow", [("first", int), ("value", int)], slots=slots
+        )
+        row = row_type(1, 2)
+        del row.value
+        assert proto.decode(proto.encode(row, order=order)) == {"first": 1}
+
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_encoder_reuse_after_partial_field_failure(self, proto, order):
+        encoder = proto.Encoder(order=order)
+        error = RuntimeError("field failure")
+        row = DescriptorRow(list(range(100)), error)
+        for _ in range(3):
+            with pytest.raises(RuntimeError) as caught:
+                encoder.encode(row)
+            assert caught.value is error
+            assert proto.decode(encoder.encode(DescriptorRow([1], 2))) == {
+                "first": [1],
+                "value": 2,
+                "last": 3,
+            }
+            error.__traceback__ = None
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_key_error_subclass_compatibility(self, proto, row_type, order):
+
+        class MissingKey(KeyError):
+            pass
+
+        assert proto.decode(
+            proto.encode(row_type(1, MissingKey("missing")), order=order)
+        ) == {"first": 1, "last": 3}
+
     def test_encode_dataclass_err_invalid_dataclass_fields(self, proto):
         @dataclass
         class Ex:
@@ -2512,6 +3811,24 @@ class TestDataclass:
         with pytest.raises(TypeError, match="Encoding objects of type type"):
             proto.encode(Ex)
 
+    def test_encode_dataclass_dict_key_eq_error(self, proto):
+        class Key:
+            def __hash__(self):
+                return hash("x")  # matches the field name
+
+            def __eq__(self, other):
+                raise RuntimeError("eq failed")
+
+        @dataclass
+        class Ex:
+            x: int
+
+        obj = Ex(1)
+        obj.__dict__ = {Key(): 2}
+
+        with pytest.raises(RuntimeError, match="eq failed"):
+            proto.encode(obj)
+
     def test_encode_dataclass_no_slots(self, proto):
         @dataclass
         class Test:
@@ -2523,7 +3840,6 @@ class TestDataclass:
         sol = proto.encode({"x": 1, "y": 2})
         assert res == sol
 
-    @py310_plus
     def test_encode_dataclass_slots(self, proto):
         @dataclass(slots=True)
         class Test:
@@ -2535,7 +3851,6 @@ class TestDataclass:
         sol = proto.encode({"x": 1, "y": 2})
         assert res == sol
 
-    @py310_plus
     @pytest.mark.parametrize("slots", [True, False])
     def test_encode_dataclass_missing_fields(self, proto, slots):
         @dataclass(slots=slots)
@@ -2552,7 +3867,6 @@ class TestDataclass:
             res = proto.decode(proto.encode(x))
             assert res == sol
 
-    @py310_plus
     @pytest.mark.parametrize("slots_base", [True, False])
     @pytest.mark.parametrize("slots", [True, False])
     def test_encode_dataclass_subclasses(self, proto, slots_base, slots):
@@ -2649,6 +3963,18 @@ class TestDataclass:
         sol = proto.encode(msg)
         assert res == sol
 
+    def test_encode_non_dataclass_skips_instance_getattr(self, proto):
+        calls = []
+
+        class Ex:
+            def __getattr__(self, key):
+                calls.append(key)
+                raise AttributeError(key)
+
+        res = proto.encode([Ex()], enc_hook=lambda x: "hook")
+        assert res == proto.encode(["hook"])
+        assert calls == []
+
     @pytest.mark.parametrize("field", "xyz")
     def test_encode_dataclass_invalid_field_errors(self, proto, field):
         @dataclass
@@ -2709,7 +4035,7 @@ class TestDataclass:
         @dataclass
         class Ex:
             a: int
-            b: Union[list, tuple]
+            b: list | tuple
 
         with pytest.raises(TypeError, match="may not contain more than one array-like"):
             proto.Decoder(Ex)
@@ -2724,7 +4050,7 @@ class TestDataclass:
         @dataclass
         class Ex:
             a: int
-            b: Union[Ex, None]
+            b: Ex | None
         """
 
         with temp_module(source) as mod:
@@ -2772,8 +4098,6 @@ class TestDataclass:
     @pytest.mark.parametrize("slots", [False, True])
     def test_decode_dataclass(self, proto, slots):
         if slots:
-            if not PY310:
-                pytest.skip(reason="Python 3.10+ required")
             kws = {"slots": True}
         else:
             kws = {}
@@ -2809,8 +4133,6 @@ class TestDataclass:
     @pytest.mark.parametrize("slots", [False, True])
     def test_decode_dataclass_defaults(self, proto, frozen, slots):
         if slots:
-            if not PY310:
-                pytest.skip(reason="Python 3.10+ required")
             kws = {"slots": True}
         else:
             kws = {}
@@ -2884,7 +4206,7 @@ class TestDataclass:
         )
 
         with pytest.raises(expected, match="Oh no!") as rec:
-            proto.decode(proto.encode([{"a": 1}]), type=List[Example])
+            proto.decode(proto.encode([{"a": 1}]), type=list[Example])
 
         if expected is ValidationError:
             assert "- at `$[0]`" in str(rec.value)
@@ -3016,6 +4338,72 @@ class TestAttrs:
         ):
             dec.decode(proto.encode({"a": "bad"}))
 
+    @pytest.mark.parametrize("kind", ["field", "type", "make_class"])
+    def test_decode_attrs_without_annotations(self, proto, kind):
+        if kind == "field":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field()
+
+        elif kind == "type":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field(type=int)
+
+        else:
+            Example = attrs.make_class("Example", ["a"])
+
+        dec = proto.Decoder(Example)
+        assert dec.decode(proto.encode({"a": 1})) == Example(1)
+
+        # Missing fields error
+        with pytest.raises(ValidationError, match="missing required field `a`"):
+            dec.decode(proto.encode({}))
+
+        msg = proto.encode({"a": "bad"})
+        if kind == "type":
+            with pytest.raises(
+                ValidationError, match=r"Expected `int`, got `str` - at `\$.a`"
+            ):
+                dec.decode(msg)
+        else:
+            # No annotation means `Any`
+            assert dec.decode(msg) == Example("bad")
+
+    def test_decode_attrs_mixed_annotations(self, proto):
+        @attrs.define(auto_attribs=False)
+        class Example:
+            a: int = attrs.field()
+            b = attrs.field(default="x")
+            c = attrs.field(type=str, default="y")
+
+        dec = proto.Decoder(Example)
+        res = dec.decode(proto.encode({"a": 1, "b": [2]}))
+        assert res == Example(1, [2], "y")
+
+        with pytest.raises(
+            ValidationError, match=r"Expected `int`, got `str` - at `\$.a`"
+        ):
+            dec.decode(proto.encode({"a": "bad"}))
+        with pytest.raises(
+            ValidationError, match=r"Expected `str`, got `int` - at `\$.c`"
+        ):
+            dec.decode(proto.encode({"a": 1, "c": 2}))
+
+    def test_decode_attrs_generic_without_annotation(self, proto):
+        @attrs.define(auto_attribs=False)
+        class G(Generic[T]):
+            x = attrs.field(type=T)
+
+        dec = proto.Decoder(G[int])
+        assert dec.decode(proto.encode({"x": 1})) == G(1)
+        with pytest.raises(
+            ValidationError, match=r"Expected `int`, got `str` - at `\$.x`"
+        ):
+            dec.decode(proto.encode({"x": "s"}))
+
     @pytest.mark.parametrize("frozen", [False, True])
     @pytest.mark.parametrize("slots", [False, True])
     def test_decode_attrs_defaults(self, proto, frozen, slots):
@@ -3088,7 +4476,7 @@ class TestAttrs:
         )
 
         with pytest.raises(expected, match="Oh no!") as rec:
-            proto.decode(proto.encode([{"a": 1}]), type=List[Example])
+            proto.decode(proto.encode([{"a": 1}]), type=list[Example])
 
         if expected is ValidationError:
             assert "- at `$[0]`" in str(rec.value)
@@ -3259,10 +4647,6 @@ class TestTime:
         "offset",
         [
             datetime.timedelta(0),
-            datetime.timedelta(days=1, microseconds=-1),
-            datetime.timedelta(days=-1, microseconds=1),
-            datetime.timedelta(days=1, seconds=-29),
-            datetime.timedelta(days=-1, seconds=29),
             datetime.timedelta(days=0, seconds=30),
             datetime.timedelta(days=0, seconds=-30),
         ],
@@ -3288,6 +4672,22 @@ class TestTime:
                 datetime.timedelta(minutes=19, seconds=32, microseconds=130000),
                 "14:56:27.123456+00:20",
             ),
+            (
+                datetime.timedelta(days=1, seconds=-29),
+                "14:56:27.123456+23:59",
+            ),
+            (
+                datetime.timedelta(days=-1, seconds=29),
+                "14:56:27.123456-23:59",
+            ),
+            (
+                datetime.timedelta(days=1, microseconds=-1),
+                "14:56:27.123456+23:59",
+            ),
+            (
+                datetime.timedelta(days=-1, microseconds=1),
+                "14:56:27.123456-23:59",
+            ),
         ],
     )
     def test_encode_time_offset_rounds_to_nearest_minute(self, proto, offset, t_str):
@@ -3300,8 +4700,11 @@ class TestTime:
         import zoneinfo
 
         try:
-            x = datetime.time(1, 2, 3, 456789, zoneinfo.ZoneInfo("America/Chicago"))
+            x = datetime.datetime(
+                2023, 1, 2, 3, 4, 5, 678, zoneinfo.ZoneInfo("America/Chicago")
+            )
         except zoneinfo.ZoneInfoNotFoundError:
+            # Some envs in CI do not have `tzdata`:
             pytest.skip(reason="Failed to load timezone")
         sol = msgspec.json.encode(x.isoformat())
         res = msgspec.json.encode(x)
@@ -3414,6 +4817,10 @@ class TestTime:
             "01:02:03.0000004+00:000",
             "01:02:03.0000004+00000",
             "01:02:03.0000004Z0",
+            # NUL byte
+            "01:02:03\x00",
+            "01:02:03\x00Z",
+            "01:02:03.004\x00+05:06",
             # Truncated
             "01:02:3",
             # Missing +/-
@@ -3606,6 +5013,10 @@ class TestTimeDelta:
         "msg",
         [
             "P1000000000D",
+            "P106751991167301D",
+            "-P106751991167301D",
+            "P140737488355328D",
+            "-P140737488355328D",
             "PT140737488355329S",
             "P999999999DT86399.9999995S",
             "-P999999999DT0.0000005S",
@@ -3874,6 +5285,8 @@ class TestTypeAlias:
             "type Temp[T] = tuple[T, Ex[T]]; type Ex[T] = tuple[Temp[T], T];",
         ],
     )
+    @emscripten_stack_limited
+    @win_arm64_py312_stack_limited
     def test_recursive_typealias_errors(self, src):
         """Eventually we should support this, but for now just test that it
         errors cleanly"""
@@ -3894,12 +5307,107 @@ class TestDecimal:
         assert proto.Encoder(decimal_format="string").decimal_format == "string"
         assert proto.Encoder(decimal_format="number").decimal_format == "number"
 
-    def test_encoder_invalid_decimal_format(self, proto):
-        with pytest.raises(ValueError, match="must be 'string' or 'number', got 'bad'"):
-            proto.Encoder(decimal_format="bad")
+        def fn(x):
+            return str(x)
 
-        with pytest.raises(ValueError, match="must be 'string' or 'number', got 1"):
-            proto.Encoder(decimal_format=1)
+        enc = proto.Encoder(decimal_format=fn)
+        assert enc.decimal_format is fn
+
+    @pytest.mark.parametrize("decimal_format", ["bad", 1, {}])
+    def test_encoder_invalid_decimal_format(self, proto, decimal_format):
+        with pytest.raises(
+            ValueError,
+            match=f"must be 'string', 'number', or a callable, got {decimal_format!r}",
+        ):
+            proto.Encoder(decimal_format=decimal_format)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (decimal.Decimal("1.3449"), "1.345"),
+            ([decimal.Decimal("1.3449")], ["1.345"]),
+            (
+                [decimal.Decimal("1.3449"), [decimal.Decimal("1.3449")]],
+                ["1.345", ["1.345"]],
+            ),
+            (
+                (decimal.Decimal("1.3449"), decimal.Decimal("1.3449")),
+                ("1.345", "1.345"),
+            ),
+            (
+                {"key": decimal.Decimal("1.3449"), decimal.Decimal("1.3449"): "value"},
+                {"key": "1.345", "1.345": "value"},
+            ),
+            (
+                {
+                    "key": {
+                        "sub_key": [
+                            decimal.Decimal("1.3449"),
+                            decimal.Decimal("1.3449"),
+                        ]
+                    }
+                },
+                {"key": {"sub_key": ["1.345", "1.345"]}},
+            ),
+        ],
+    )
+    def test_encoder_decimal_callable_convert_value_to_string(
+        self, proto, value, expected
+    ):
+        enc = proto.Encoder(
+            decimal_format=lambda d: str(d.quantize(decimal.Decimal("0.000")))
+        )
+        msg = enc.encode(value)
+        assert msg == enc.encode(expected)
+
+    @pytest.mark.parametrize(
+        ("fn", "expected"),
+        [
+            (lambda x: [str(x), str(x)], ["1.21", "1.21"]),
+            (lambda x: {"key": str(x)}, {"key": "1.21"}),
+            (lambda x: {str(x): "value"}, {"1.21": "value"}),
+            (lambda x: {str(x)}, {"1.21"}),
+            (lambda x: (str(x),), ("1.21",)),
+            (lambda x: float(x.quantize(decimal.Decimal("0.0"))), 1.2),
+            (lambda x: int(x.quantize(decimal.Decimal("0.0")) * 100), 120),
+        ],
+    )
+    def test_encoder_decimal_callable_convert_value_into_different_types(
+        self, proto, fn, expected
+    ):
+        enc = proto.Encoder(decimal_format=lambda d: fn(d))
+        msg = enc.encode(decimal.Decimal("1.21"))
+        assert msg == enc.encode(expected)
+
+    @pytest.mark.parametrize(
+        "fn",
+        [
+            lambda x: [x],
+            lambda x: {"key": x},
+            lambda x: {x: "value"},
+            lambda x: {x},
+            lambda x: (x,),
+            lambda x: x.quantize(decimal.Decimal("0.0")),
+        ],
+    )
+    def test_encoder_decimal_callable_returned_a_value_containing_a_decimal(
+        self,
+        proto,
+        fn: Callable[[decimal.Decimal], Any],
+    ):
+        enc = proto.Encoder(decimal_format=fn)
+        with pytest.raises(
+            TypeError, match="callable returned a value containing a Decimal"
+        ):
+            enc.encode(decimal.Decimal("1"))
+
+    def test_encoder_decimal_callable_raise_error(self, proto):
+        def bad_fn(x):
+            raise NotImplementedError
+
+        enc = proto.Encoder(decimal_format=bad_fn)
+        with pytest.raises(NotImplementedError):
+            enc.encode(decimal.Decimal("1.5"))
 
     def test_encoder_encode_decimal(self, proto):
         enc = proto.Encoder()
@@ -4021,11 +5529,34 @@ class TestAbstractTypes:
         with pytest.raises(ValidationError, match="Expected `int`, got `str`"):
             proto.decode(proto.encode({"a": "b"}), type=typ[str, int])
 
+    @py315_or_later_only
+    @pytest.mark.parametrize(
+        "typ",
+        [
+            typing.MutableMapping,
+            typing.Mapping,
+            collections.abc.MutableMapping,
+            collections.abc.Mapping,
+        ],
+    )
+    def test_abstract_mapping_frozendict(self, proto, typ):
+        sol = frozendict({"x": 1, "y": 2})
+        msg = proto.encode(sol)
+        res = proto.decode(msg, type=typ)
+        assert res == sol
+        assert type(res) is dict  # does not roundtrip
+        with pytest.raises(ValidationError, match="Expected `object`, got `str`"):
+            proto.decode(proto.encode("a"), type=typ)
+
+        assert proto.decode(msg, type=typ[str, int]) == sol
+        with pytest.raises(ValidationError, match="Expected `int`, got `str`"):
+            proto.decode(proto.encode(frozendict({"a": "b"})), type=typ[str, int])
+
 
 class TestUnset:
     def test_unset_type_annotation_ignored(self, proto):
         class Ex(Struct):
-            x: Union[int, UnsetType]
+            x: int | UnsetType
 
         dec = proto.Decoder(Ex)
         msg = proto.encode({"x": 1})
@@ -4040,23 +5571,23 @@ class TestUnset:
         if kind == "struct":
 
             class Ex(Struct):
-                x: Union[int, UnsetType]
-                y: Union[int, UnsetType]
+                x: int | UnsetType
+                y: int | UnsetType
 
         elif kind == "dataclass":
 
             @dataclass
             class Ex:
-                x: Union[int, UnsetType]
-                y: Union[int, UnsetType]
+                x: int | UnsetType
+                y: int | UnsetType
 
         elif kind == "attrs":
             attrs = pytest.importorskip("attrs")
 
             @attrs.define
             class Ex:
-                x: Union[int, UnsetType]
-                y: Union[int, UnsetType]
+                x: int | UnsetType
+                y: int | UnsetType
 
         res = proto.encode(Ex(1, UNSET))
         sol = proto.encode({"x": 1})
@@ -4072,14 +5603,52 @@ class TestUnset:
 
     def test_unset_encode_struct_omit_defaults(self, proto):
         class Ex(Struct, omit_defaults=True):
-            x: Union[int, UnsetType] = UNSET
-            y: Union[int, UnsetType] = UNSET
+            x: int | UnsetType = UNSET
+            y: int | UnsetType = UNSET
             z: int = 0
 
         for x, y in [(Ex(), {}), (Ex(y=2), {"y": 2}), (Ex(z=1), {"z": 1})]:
             res = proto.encode(x)
             sol = proto.encode(y)
             assert res == sol
+
+
+class TestSet:
+    def test_encode_set_doesnt_leak_item_refs(self, proto):
+        class Ex:
+            pass
+
+        items = {Ex(), Ex(), Ex()}
+        refs = [weakref.ref(item) for item in items]
+
+        proto.Encoder(enc_hook=lambda x: None).encode(items)
+
+        del items
+        gc.collect()
+
+        assert all(ref() is None for ref in refs)
+
+    @pytest.mark.parametrize("type", [set, frozenset])
+    def test_decode_unhashable_item(self, proto, type):
+        """Unhashable items can't be added to a set. This should raise a
+        `ValidationError` (a `DecodeError`), not a bare `TypeError`."""
+        msg = proto.encode([{"a": 1}])
+        with pytest.raises(
+            msgspec.ValidationError,
+            match=r"Expected a hashable value, got `dict` - at `\$\[0\]`",
+        ):
+            proto.decode(msg, type=type)
+
+    def test_decode_unhashable_item_nested_path(self, proto):
+        class Ex(msgspec.Struct):
+            values: set
+
+        msg = proto.encode({"values": [{"a": 1}]})
+        with pytest.raises(
+            msgspec.ValidationError,
+            match=r"Expected a hashable value, got `dict` - at `\$\.values\[0\]`",
+        ):
+            proto.decode(msg, type=Ex)
 
 
 class TestOrder:
@@ -4126,6 +5695,36 @@ class TestOrder:
     def test_order_dict_unsortable(self, proto):
         with pytest.raises(TypeError):
             proto.encode({"x": 1, 1: 2}, order="deterministic")
+
+    @py315_or_later_only
+    @pytest.mark.parametrize("msg", [{}, {"y": 1, "x": 2, "z": 3}])
+    @pytest.mark.parametrize("order", [None, "deterministic", "sorted"])
+    @pytest.mark.parametrize("use_encoder", [False, True])
+    def test_order_frozendict(self, msg, order, use_encoder, proto):
+        if use_encoder:
+            res = proto.Encoder(order=order).encode(frozendict(msg))
+        else:
+            res = proto.encode(frozendict(msg), order=order)
+
+        # `frozendict` must be equal to the regular `dict`:
+        assert isinstance(msg, dict)
+        if order is not None:
+            sol = proto.encode(dict(sorted(msg.items())))
+        else:
+            sol = proto.encode(msg)
+
+        assert isinstance(res, bytes)
+        assert res == sol
+
+    @py315_or_later_only
+    def test_order_frozendict_non_str_errors(self, proto):
+        with pytest.raises(TypeError, match="Only dicts with str keys"):
+            proto.encode(frozendict({"b": 2, 1: "a"}), order="deterministic")
+
+    @py315_or_later_only
+    def test_order_frozendict_unsortable(self, proto):
+        with pytest.raises(TypeError):
+            proto.encode(frozendict({"x": 1, 1: 2}), order="deterministic")
 
     @pytest.mark.parametrize("typ", [set, frozenset])
     @pytest.mark.parametrize("order", ["deterministic", "sorted"])
@@ -4186,21 +5785,21 @@ class TestOrder:
         if kind == "struct":
 
             class Ex(Struct):
-                z: Union[int, UnsetType] = UNSET
-                x: Union[int, UnsetType] = UNSET
+                z: int | UnsetType = UNSET
+                x: int | UnsetType = UNSET
         elif kind == "dataclass":
 
             @dataclass
             class Ex:
-                z: Union[int, UnsetType] = UNSET
-                x: Union[int, UnsetType] = UNSET
+                z: int | UnsetType = UNSET
+                x: int | UnsetType = UNSET
         else:
             attrs = pytest.importorskip("attrs")
 
             @attrs.define(slots=(kind == "attrs"))
             class Ex:
-                z: Union[int, UnsetType] = UNSET
-                x: Union[int, UnsetType] = UNSET
+                z: int | UnsetType = UNSET
+                x: int | UnsetType = UNSET
 
         res = proto.encode(Ex(), order="sorted")
         sol = proto.encode({})
@@ -4278,7 +5877,7 @@ class TestFinal:
 class TestLax:
     @pytest.mark.parametrize("strict", [True, False])
     def test_strict_lax_decoder(self, proto, strict):
-        dec = proto.Decoder(List[int], strict=strict)
+        dec = proto.Decoder(list[int], strict=strict)
 
         assert dec.strict is strict
 
@@ -4444,7 +6043,7 @@ class TestLax:
             with pytest.raises(ValidationError, match="Invalid epoch timestamp"):
                 proto.decode(msg, type=datetime.datetime, strict=False)
 
-    @pytest.mark.parametrize("val", [-62135596801, 253402300801])
+    @pytest.mark.parametrize("val", [-62135596801, 253402300800, 253402300801])
     @pytest.mark.parametrize("type", [int, float, str])
     def test_lax_datetime_out_of_range(self, val, type, proto):
         msg = proto.encode(type(val))
@@ -4524,13 +6123,13 @@ class TestLax:
         ],
     )
     def test_lax_union_valid(self, x, sol, proto):
-        typ = Union[int, float, bool, None]
+        typ = int | float | bool | None
         msg = proto.encode(x)
         assert_eq(proto.decode(msg, type=typ, strict=False), sol)
 
     @pytest.mark.parametrize("x", ["1a", "1.5a", "falsx", "trux", "nulx"])
     def test_lax_union_invalid(self, x, proto):
-        typ = Union[int, float, bool, None]
+        typ = int | float | bool | None
         msg = proto.encode(x)
         with pytest.raises(
             ValidationError, match="Expected `int | float | bool | null`"
@@ -4551,10 +6150,7 @@ class TestLax:
         """Ensure that values that parse properly but don't meet the specified
         constraints error with a specific constraint error"""
         msg = proto.encode(x)
-        typ = Union[
-            Annotated[int, Meta(ge=0), Meta(le=1000)],
-            Annotated[float, Meta(le=100)],
-        ]
+        typ = Annotated[int, Meta(ge=0), Meta(le=1000)] | Annotated[float, Meta(le=100)]
         with pytest.raises(ValidationError, match=err):
             proto.decode(msg, type=typ, strict=False)
 
@@ -4570,6 +6166,86 @@ class TestLax:
         ],
     )
     def test_lax_union_extended(self, proto, x, sol):
-        typ = Union[int, float, bool, None, datetime.date]
+        typ = int | float | bool | datetime.date | None
         msg = proto.encode(x)
         assert_eq(proto.decode(msg, type=typ, strict=False), sol)
+
+
+@py315_or_later_only
+class TestFrozendict:
+    def test_decode_frozendict_not_object(self, proto):
+        dec = proto.Decoder(frozendict[str, int])
+        msg = proto.encode([])
+        with pytest.raises(ValidationError, match="Expected `object`, got `array`"):
+            dec.decode(msg)
+
+    def test_decode_frozendict_typed(self, proto):
+        dec = proto.Decoder(frozendict[str, int])
+        msg = proto.encode(frozendict({"abc": 1}))
+
+        res = dec.decode(msg)
+        assert res == {"abc": 1}
+        assert type(res) is frozendict
+
+        msg = proto.encode(frozendict({"abc": "xyz"}))
+        with pytest.raises(ValidationError, match="Expected `int`, got `str`"):
+            dec.decode(msg)
+
+
+@pytest.mark.parametrize(
+    "func, expected",
+    [
+        pytest.param(msgspec.Raw, "(msg=b'', /)", id="Raw"),
+        pytest.param(msgspec.msgpack.Ext, "(code, data, /)", id="Ext"),
+        pytest.param(msgspec.structs.replace, "(struct, /, **changes)", id="replace"),
+        pytest.param(msgspec.structs.asdict, "(struct, /)", id="asdict"),
+        pytest.param(msgspec.structs.astuple, "(struct, /)", id="astuple"),
+        pytest.param(
+            msgspec.structs.force_setattr,
+            "(struct, name, value, /)",
+            id="force_setattr",
+        ),
+        pytest.param(msgspec.Raw(b"1").copy, "()", id="Raw.copy"),
+        pytest.param(
+            msgspec.json.Encoder().encode, "(obj, /)", id="json.Encoder.encode"
+        ),
+        pytest.param(
+            msgspec.json.Encoder().encode_into,
+            "(obj, buffer, offset=0, /)",
+            id="json.Encoder.encode_into",
+        ),
+        pytest.param(
+            msgspec.json.Encoder().encode_lines,
+            "(items, /)",
+            id="json.Encoder.encode_lines",
+        ),
+        pytest.param(
+            msgspec.json.Decoder().decode, "(buf, /)", id="json.Decoder.decode"
+        ),
+        pytest.param(
+            msgspec.json.Decoder().decode_lines,
+            "(buf, /)",
+            id="json.Decoder.decode_lines",
+        ),
+        pytest.param(
+            msgspec.msgpack.Encoder().encode, "(obj, /)", id="msgpack.Encoder.encode"
+        ),
+        pytest.param(
+            msgspec.msgpack.Encoder().encode_into,
+            "(obj, buffer, offset=0, /)",
+            id="msgpack.Encoder.encode_into",
+        ),
+        pytest.param(
+            msgspec.msgpack.Decoder().decode, "(buf, /)", id="msgpack.Decoder.decode"
+        ),
+    ],
+)
+def test_reported_signature(func, expected):
+    """The reported signature must match how the callable is really called"""
+    assert str(inspect.signature(func)) == expected
+
+
+def test_structmeta_text_signature_is_valid():
+    """`StructMeta` has a `__signature__` getset, so only the text form is checkable"""
+    text_signature = msgspec.StructMeta.__text_signature__
+    exec(compile(f"def _f{text_signature}: pass", "<signature>", "exec"), {})

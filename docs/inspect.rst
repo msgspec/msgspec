@@ -68,15 +68,15 @@ Compound types like :doc:`structs` are also supported:
 
     >>> msgspec.inspect.type_info(User)
     StructType(
-        cls=User,
+        cls=<class '__main__.User'>,
         fields=(
             Field(
                 name='name',
                 encode_name='name',
                 type=StrType(min_length=None, max_length=None, pattern=None),
                 required=True,
-                default=UNSET,
-                default_factory=UNSET
+                default=NODEFAULT,
+                default_factory=NODEFAULT
             ),
             Field(
                 name='groups',
@@ -87,8 +87,8 @@ Compound types like :doc:`structs` are also supported:
                     max_length=None
                 ),
                 required=False,
-                default=[],
-                default_factory=UNSET
+                default=NODEFAULT,
+                default_factory=<class 'list'>
             ),
             Field(
                 name='email',
@@ -101,7 +101,7 @@ Compound types like :doc:`structs` are also supported:
                 ),
                 required=False,
                 default=None,
-                default_factory=UNSET
+                default_factory=NODEFAULT
             )
         ),
         tag_field=None,
@@ -133,7 +133,8 @@ specific fields are merged into a single ``extra_json_schema`` dict.
             max_length=32,
             pattern='^[a-z_][a-z0-9_-]*$'
         ),
-        extra_json_schema={'description': 'A valid UNIX username'}
+        extra_json_schema={'description': 'A valid UNIX username'},
+        extra=None
     )
 
 Every type supported by ``msgspec`` has a corresponding `msgspec.inspect.Type`
@@ -142,7 +143,7 @@ subclass. See the :ref:`API docs <inspect-api>` for a complete list of types.
 For an example of using these functions, you might find our builtin
 :doc:`jsonschema` generator implementation useful - the code for this can be
 found `here
-<https://github.com/jcrist/msgspec/blob/main/src/msgspec/_json_schema.py>`__. In
+<https://github.com/msgspec/msgspec/blob/main/src/msgspec/_json_schema.py>`__. In
 particular, take a look at the large if-else statement in ``_to_schema``.
 
 
