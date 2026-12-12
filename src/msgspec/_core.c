@@ -526,7 +526,8 @@ typedef struct {
     PyObject *UUIDType;
     PyObject *uuid_safeuuid_unknown;
     PyObject *DecimalType;
-    PyObject *decimal_neg_zero;
+    PyObject *decimal_getcontext;
+    PyObject *decimal_zero_copy_negate;
     PyObject *typing_union;
     PyObject *typing_any;
     PyObject *typing_literal;
@@ -12223,6 +12224,87 @@ ms_decode_decimal(
     return out;
 }
 
+/* Set up the fast path only for the native Decimal already imported by decimal. */
+static int
+ms_init_decimal_neg_zero(MsgspecState *st) {
+    PyObject *name = PyUnicode_FromString("_decimal");
+    if (name == NULL) return -1;
+    PyObject *backend = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (backend == NULL) return PyErr_Occurred() ? -1 : 0;
+
+    int status = 0;
+    PyObject *decimal = NULL, *getcontext = NULL, *context_type = NULL;
+    if (!PyModule_Check(backend) || PyModule_GetDef(backend) == NULL) goto done;
+    decimal = PyObject_GetAttrString(backend, "Decimal");
+    if (decimal == NULL) goto missing;
+    if (
+        decimal != st->DecimalType || !PyType_Check(decimal) ||
+        !PyType_HasFeature((PyTypeObject *)decimal, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)decimal)->tp_name, "decimal.Decimal") != 0
+    ) goto done;
+
+    getcontext = PyObject_GetAttrString(backend, "getcontext");
+    if (getcontext == NULL) goto missing;
+    if (
+        !PyCFunction_Check(getcontext) || PyCFunction_GetSelf(getcontext) != backend ||
+        PyCFunction_GetFlags(getcontext) != METH_NOARGS
+    ) goto done;
+
+    context_type = PyObject_GetAttrString(backend, "Context");
+    if (context_type == NULL) goto missing;
+    if (
+        !PyType_Check(context_type) ||
+        !PyType_HasFeature((PyTypeObject *)context_type, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)context_type)->tp_name, "decimal.Context") != 0
+    ) goto done;
+
+    /* Use a temporary context so importing msgspec leaves the current one alone. */
+    PyObject *context = PyObject_CallNoArgs(context_type);
+    if (context == NULL) goto error;
+    PyObject *zero = PyObject_CallFunction(decimal, "iO", 0, context);
+    Py_DECREF(context);
+    if (zero == NULL) goto error;
+    st->decimal_zero_copy_negate = PyObject_GetAttrString(zero, "copy_negate");
+    Py_DECREF(zero);
+    if (st->decimal_zero_copy_negate == NULL) goto error;
+    st->decimal_getcontext = Py_NewRef(getcontext);
+    goto done;
+
+missing:
+    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+        goto done;
+    }
+error:
+    status = -1;
+done:
+    Py_XDECREF(context_type);
+    Py_XDECREF(getcontext);
+    Py_XDECREF(decimal);
+    Py_DECREF(backend);
+    return status;
+}
+
+static MS_NOINLINE PyObject *
+ms_decode_decimal_neg_zero(PathNode *path) {
+    MsgspecState *mod = msgspec_get_global_state();
+    if (mod->decimal_zero_copy_negate == NULL) {
+        return ms_decode_decimal("-0", 2, true, path, mod);
+    }
+
+    /* Match the native Decimal constructor's context lookup. */
+    PyObject *out = PyObject_CallNoArgs(mod->decimal_getcontext);
+    if (out != NULL) {
+        Py_DECREF(out);
+        out = PyObject_CallNoArgs(mod->decimal_zero_copy_negate);
+    }
+    if (out == NULL) {
+        ms_error_with_path("Invalid decimal string%U", path);
+    }
+    return out;
+}
+
 static PyObject *
 ms_decode_decimal_from_int64(int64_t x, PathNode *path) {
     PyObject *temp = PyLong_FromLongLong(x);
@@ -12783,9 +12865,7 @@ end_parsing:
                 if (type->types & MS_TYPE_FLOAT) {
                     return ms_decode_float(-0.0, type, path);
                 }
-                /* Decimal is immutable; reuse the shared signed zero rather
-                 * than building a fresh Decimal from the token each time. */
-                return Py_NewRef(msgspec_get_global_state()->decimal_neg_zero);
+                return ms_decode_decimal_neg_zero(path);
             }
             if (is_negative) {
                 return ms_post_decode_int64(
@@ -23200,7 +23280,8 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->UUIDType);
     Py_CLEAR(st->uuid_safeuuid_unknown);
     Py_CLEAR(st->DecimalType);
-    Py_CLEAR(st->decimal_neg_zero);
+    Py_CLEAR(st->decimal_getcontext);
+    Py_CLEAR(st->decimal_zero_copy_negate);
     Py_CLEAR(st->typing_union);
     Py_CLEAR(st->typing_any);
     Py_CLEAR(st->typing_literal);
@@ -23300,7 +23381,8 @@ msgspec_traverse(PyObject *m, visitproc visit, void *arg)
     Py_VISIT(st->UUIDType);
     Py_VISIT(st->uuid_safeuuid_unknown);
     Py_VISIT(st->DecimalType);
-    Py_VISIT(st->decimal_neg_zero);
+    Py_VISIT(st->decimal_getcontext);
+    Py_VISIT(st->decimal_zero_copy_negate);
     Py_VISIT(st->astimezone);
     Py_VISIT(st->re_compile);
     return 0;
@@ -23530,10 +23612,7 @@ PyInit__core(void)
     /* decimal module imports */
     IMPORT_TEMP_MODULE("decimal");
     SET_REF(DecimalType, "Decimal");
-    /* Decimal is immutable, so one signed zero can be shared by every "-0"
-     * decode. Constructing it per token costs more than Decimal(0) does. */
-    st->decimal_neg_zero = PyObject_CallFunction(st->DecimalType, "s", "-0");
-    if (st->decimal_neg_zero == NULL) goto error;
+    if (ms_init_decimal_neg_zero(st) < 0) goto error;
 
     /* Get the re.compile function */
     IMPORT_TEMP_MODULE("re");
