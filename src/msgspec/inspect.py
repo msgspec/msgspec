@@ -6,7 +6,7 @@ import enum
 import sys
 import uuid
 from collections.abc import Iterable
-from types import UnionType as _types_UnionType
+from types import MappingProxyType as _MappingProxyType, UnionType as _types_UnionType
 from typing import Any, Final, Literal, TypeVar, Union
 
 try:
@@ -64,6 +64,7 @@ __all__ = (
     "VarTupleType",
     "TupleType",
     "DictType",
+    "MappingProxyType",
     "Field",
     "TypedDictType",
     "NamedTupleType",
@@ -459,6 +460,27 @@ class DictType(Type):
     max_length: int, optional
         If set, an instance of this type must have length less than or equal
         to ``max_length``.
+    """
+
+    key_type: Type
+    value_type: Type
+    min_length: int | None = None
+    max_length: int | None = None
+
+
+class MappingProxyType(Type):
+    """A type corresponding to `types.MappingProxyType`.
+
+    Parameters
+    ----------
+    key_type: Type
+        The key type.
+    value_type: Type
+        The value type.
+    min_length: int, optional
+        The minimum number of entries.
+    max_length: int, optional
+        The maximum number of entries.
     """
 
     key_type: Type
@@ -908,8 +930,9 @@ class _Translator:
                 )
             else:
                 return TupleType(tuple(self.translate(a) for a in args))
-        elif t is dict:
-            return DictType(
+        elif t is dict or t is _MappingProxyType:
+            mapping_type = DictType if t is dict else MappingProxyType
+            return mapping_type(
                 self.translate(args[0]) if args else AnyType(),
                 self.translate(args[1]) if args else AnyType(),
                 min_length=min_length,
