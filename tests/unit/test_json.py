@@ -546,6 +546,46 @@ class TestDecoderMisc:
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
             msgspec.json.decode(buf)
 
+    @pytest.mark.parametrize(
+        "buf",
+        [
+            b'{"y": "\xff", "x": 1}',
+            b'{"k\xff": 1, "x": 1}',
+            b'{"y": {"k": "\xff"}, "x": 1}',
+            b'{"y": ["\xff"], "x": 1}',
+            b'{"y": "\xc0\x80", "x": 1}',  # overlong encoding of NUL
+            b'{"y": "\xed\xa0\x80", "x": 1}',  # surrogate code point
+            b'{"y": "\xf4\x90\x80\x80", "x": 1}',  # above U+10FFFF
+            b'{"y": "\xc3", "x": 1}',  # truncated multi-byte sequence
+            # Invalid byte after an escape (exercises the copy path that
+            # decodes escapes into the scratch buffer).
+            b'{"k\\n\xff": 1, "x": 1}',
+        ],
+    )
+    def test_decode_invalid_utf8_in_skipped_field(self, buf):
+        # Skipped (unknown) fields must be validated like converted ones:
+        # JSON input must be valid UTF-8 throughout (RFC 8259 §8.1).
+        class S(msgspec.Struct):
+            x: int
+
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(buf, type=S)
+
+    def test_decode_valid_utf8_in_skipped_field(self):
+        class S(msgspec.Struct):
+            x: int
+
+        buf = b'{"y": "caf\xc3\xa9", "x": 1}'
+        assert msgspec.json.decode(buf, type=S).x == 1
+
+    def test_decode_valid_escaped_utf8_in_skipped_field(self):
+        class S(msgspec.Struct):
+            x: int
+
+        # An escaped key containing valid non-ASCII UTF-8 (copy path).
+        buf = b'{"k\\ncaf\xc3\xa9": 1, "x": 1}'
+        assert msgspec.json.decode(buf, type=S).x == 1
+
     def test_decode_lines_invalid_utf8(self):
         decoder = msgspec.json.Decoder()
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):

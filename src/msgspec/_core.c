@@ -591,6 +591,58 @@ ms_decode_utf8(const char *buf, Py_ssize_t size) {
     return out;
 }
 
+/* Validate UTF-8 without decoding/allocating. Returns 0 if valid, -1
+ * (with a DecodeError set) otherwise. */
+static int
+ms_check_valid_utf8(const unsigned char *buf, Py_ssize_t size) {
+    Py_ssize_t i = 0;
+    while (i < size) {
+        unsigned char c = buf[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        uint32_t cp;
+        int extra;
+        if ((c & 0xE0) == 0xC0) {
+            if (c < 0xC2) goto invalid;
+            cp = c & 0x1F;
+            extra = 1;
+        }
+        else if ((c & 0xF0) == 0xE0) {
+            cp = c & 0x0F;
+            extra = 2;
+        }
+        else if ((c & 0xF8) == 0xF0) {
+            if (c > 0xF4) goto invalid;
+            cp = c & 0x07;
+            extra = 3;
+        }
+        else {
+            goto invalid;
+        }
+        if (i + extra >= size) goto invalid;
+        for (int k = 1; k <= extra; k++) {
+            unsigned char cc = buf[i + k];
+            if ((cc & 0xC0) != 0x80) goto invalid;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+            cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            goto invalid;
+        }
+        i += extra + 1;
+    }
+    return 0;
+
+invalid:
+    PyErr_SetString(
+        msgspec_get_global_state()->DecodeError,
+        "Invalid UTF-8 encoded string"
+    );
+    return -1;
+}
+
 static int
 ms_decimal_format_error(void)
 {
@@ -17921,6 +17973,10 @@ top:
     }
     else if (c == '"') {
         if (json_scratch_extend(self, start, self->input_pos - start) < 0) return -1;
+        if (!*is_ascii &&
+            ms_check_valid_utf8((unsigned char *)self->scratch, self->scratch_len) < 0) {
+            return -1;
+        }
         self->input_pos++;
         *out = (char *)(self->scratch);
         return self->scratch_len;
@@ -18014,6 +18070,7 @@ parse_unicode_end:
 
     if (MS_LIKELY(*self->input_pos == '"')) {
         Py_ssize_t size = self->input_pos - start;
+        if (ms_check_valid_utf8(start, size) < 0) return -1;
         self->input_pos++;
         *out = (char *)start;
         return size;
@@ -18025,8 +18082,30 @@ parse_unicode_end:
 static int
 json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
+    const unsigned char *start = self->input_pos;
 
-parse_unicode:
+    bool non_ascii = false;
+
+scan_fragment:
+    /* Detect non-ASCII in the initial scan, without rescanning ASCII strings. */
+    if (!non_ascii) {
+        while (self->input_end - self->input_pos >= 8) {
+            repeat8(parse_ascii_pre);
+            self->input_pos += 8;
+            continue;
+            repeat8(parse_ascii_post);
+        }
+        while (true) {
+            if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
+            if (MS_UNLIKELY(char_is_special_or_nonascii(*self->input_pos))) break;
+            self->input_pos++;
+        }
+    parse_ascii_end:
+        OPT_FORCE_RELOAD(*self->input_pos);
+        if (MS_LIKELY((*self->input_pos & 0x80) == 0)) goto parse_unicode_end;
+        non_ascii = true;
+    }
+
     /* Loop until `"` or `\` */
     while (self->input_end - self->input_pos >= 8) {
         repeat8(parse_unicode_pre);
@@ -18044,7 +18123,12 @@ parse_unicode_end:
     OPT_FORCE_RELOAD(*self->input_pos);
 
     if (MS_LIKELY(*self->input_pos == '"')) {
+        /* JSON escapes consist of ASCII bytes; validate the original span. */
+        const unsigned char *end = self->input_pos;
         self->input_pos++;
+        if (MS_UNLIKELY(non_ascii)) {
+            return ms_check_valid_utf8(start, end - start);
+        }
         return 0;
     }
     else if (*self->input_pos == '\\') {
@@ -18094,7 +18178,7 @@ parse_unicode_end:
                 return -1;
             }
         }
-        goto parse_unicode;
+        goto scan_fragment;
     }
     else {
         json_err_invalid(self, "invalid character");
