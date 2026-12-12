@@ -1,0 +1,96 @@
+name: CodSpeed
+
+on:
+  push:
+    branches:
+    - main
+  pull_request:
+    branches:
+    - main
+    paths:
+      - src/**
+      - tests/prof/**
+      - benchmarks/**
+      - pyproject.toml
+      - uv.lock
+      - MANIFEST.in
+      - setup.py
+      - .pytest.toml
+      - .github/workflows/codspeed.yml
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  UV_NO_EDITABLE: "true"
+  # cisable glibc CPU-feature detection (AVX2) so benchmarks use the same
+  # memory routines regardless of which CPU the runner lands on, reducing
+  # cross-run variance. See:
+  # https://codspeed.io/blog/why-glibc-faster-github-actions#how-to-fix-it-
+  GLIBC_TUNABLES: "glibc.cpu.hwcaps=-AVX512F,-AVX512DQ,-AVX512_VBMI2,-AVX2,-AVX,-ERMS,-FSRM"
+  RANDOMLY_SEED: "3485796098"
+
+jobs:
+  perf_benchmarks:
+    name: performance benchmarks
+    runs-on: codspeed-macro
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version-file: pyproject.toml
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
+      with:
+        enable-cache: false
+
+    - name: Build msgspec and install profiling dependencies
+      run: uv sync --group test-prof
+
+    - name: Run benchmarks
+      uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524  # v5.8.1
+      with:
+        mode: simulation
+        run: uv run --no-sync pytest tests/prof/perf --codspeed --randomly-seed="$RANDOMLY_SEED" -k arm
+
+  memory_benchmarks:
+    name: Memory benchmarks
+    runs-on: codspeed-macro
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version-file: pyproject.toml
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
+      with:
+        enable-cache: false
+
+    - name: Build msgspec and install profiling dependencies
+      run: uv sync --group test-prof
+
+    - name: Run benchmarks
+      uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524  # v5.8.1
+      with:
+        mode: memory
+        run: uv run --no-sync pytest tests/prof/perf --randomly-seed="$RANDOMLY_SEED" --codspeed -k amd -m memory
