@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raise `DecodeError`/`EncodeError` instead of `UnicodeEncodeError` for
+  strings containing lone surrogates ({pr}`1419`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
   with a `propertyNames` pattern ({issue}`1340`).
 

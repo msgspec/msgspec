@@ -98,6 +98,17 @@ class TestEncodeFunction:
         with pytest.raises(TypeError):
             msgspec.json.encode(object())
 
+    @pytest.mark.parametrize(
+        "obj", ["\ud800", "a\ud800b", ["a\ud800b"], {"a\ud800b": 1}]
+    )
+    def test_encode_lone_surrogate(self, obj):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode(obj)
+
+    def test_encode_lone_surrogate_sorted_dict_key(self):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode({"a\ud800b": 1}, order="sorted")
+
     def test_encode_large_object(self):
         """Check that buffer resize works"""
         data = "x" * 4097
@@ -545,6 +556,42 @@ class TestDecoderMisc:
     def test_decode_invalid_utf8_after_escape(self, buf):
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
             msgspec.json.decode(buf)
+
+    def test_decode_lone_surrogate_str_input(self):
+        # A str input containing lone surrogates cannot be encoded to UTF-8
+        # for parsing; this must surface as DecodeError, not a bare
+        # UnicodeEncodeError.
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.decode('"\ud800"')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode('"\ud800"')
+
+    def test_decode_lone_surrogate_str_input_lines_and_format(self):
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode_lines('"\ud800"\n')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.format('"\ud800"')
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="requires Python __buffer__")
+    @pytest.mark.parametrize(
+        "decode",
+        [
+            msgspec.json.decode,
+            msgspec.json.Decoder().decode,
+            msgspec.json.Decoder().decode_lines,
+            msgspec.json.format,
+        ],
+    )
+    def test_decode_buffer_unicode_encode_error_preserved(self, decode):
+        error = UnicodeEncodeError("ascii", "é", 0, 1, "buffer exporter error")
+
+        class Buffer:
+            def __buffer__(self, flags):
+                raise error
+
+        with pytest.raises(UnicodeEncodeError) as exc:
+            decode(Buffer())
+        assert exc.value is error
 
     def test_decode_lines_invalid_utf8(self):
         decoder = msgspec.json.Decoder()

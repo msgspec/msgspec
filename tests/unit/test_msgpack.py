@@ -173,6 +173,15 @@ class TestEncodeFunction:
         with pytest.raises(TypeError):
             msgspec.msgpack.encode(object())
 
+    @pytest.mark.parametrize("obj", ["\ud800", "a\ud800b"])
+    def test_encode_lone_surrogate(self, obj):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.msgpack.encode(obj)
+
+    def test_encode_lone_surrogate_sorted_dict_key(self):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.msgpack.encode({"a\ud800b": 1}, order="sorted")
+
     def test_encode_large_object(self):
         """Check that buffer resize works"""
         data = b"x" * 4097
