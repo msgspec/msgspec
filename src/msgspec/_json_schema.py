@@ -536,7 +536,16 @@ class _SchemaGenerator:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
                     field_schema["default"] = to_builtins(field.default, str_keys=True)
-                elif field.default_factory in (list, dict, set, bytearray):
+                elif field.default_factory in (
+                    list,
+                    dict,
+                    set,
+                    frozenset,
+                    tuple,
+                    bytearray,
+                ):
+                    # Structs store `tuple` and `frozenset` factories as plain
+                    # defaults, so they already get a default in the schema.
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
                     )
