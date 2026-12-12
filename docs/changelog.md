@@ -11,6 +11,9 @@
   `array_like` structs, converting with `from_attributes=True`, and
   `msgspec.structs.replace` ({pr}`1392`).
 
+- Render non-finite float values in generated JSON Schema field defaults as
+  `null`, matching their JSON-encoded form, including nested defaults.
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
