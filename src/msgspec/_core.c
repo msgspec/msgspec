@@ -21352,8 +21352,10 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
             Py_DECREF(fields);
             return out;
         }
-        if (MS_UNLIKELY(PyErr_Occurred())) return NULL;
-        if (PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)) {
+        if (
+            !PyErr_Occurred() &&
+            PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)
+        ) {
             return to_builtins_object(self, obj);
         }
     }
@@ -21362,9 +21364,15 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         PyObject **items = PySequence_Fast_ITEMS(self->builtin_types_seq);
         Py_ssize_t size = PySequence_Fast_GET_SIZE(self->builtin_types_seq);
         for (Py_ssize_t i = 0; i < size; i++) {
-            if (((PyObject *)type) == *(items + i)) goto builtin;
+            if (((PyObject *)type) == *(items + i)) {
+                /* A listed type wins over a failed __dataclass_fields__ lookup */
+                PyErr_Clear();
+                goto builtin;
+            }
         }
     }
+
+    if (MS_UNLIKELY(PyErr_Occurred())) return NULL;
 
     if (self->enc_hook != NULL && obj != UNSET) {
         PyObject *out = NULL;
