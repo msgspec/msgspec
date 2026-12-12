@@ -693,6 +693,25 @@ class TestToBuiltins:
         with pytest.raises(TypeError, match="Encoding objects of type type"):
             to_builtins(Ex)
 
+    def test_dataclass_fields_lookup_error_propagates(self):
+        class Raises:
+            @property
+            def __dataclass_fields__(self):
+                raise ZeroDivisionError("oops")
+
+        class Missing:
+            @property
+            def __dataclass_fields__(self):
+                raise AttributeError("missing")
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+            to_builtins(Raises())
+
+        with pytest.raises(TypeError, match="Encoding objects of type Missing"):
+            to_builtins(Missing())
+
+        assert to_builtins([Missing()], enc_hook=lambda x: "hook") == ["hook"]
+
     @pytest.mark.parametrize("slots", [True, False])
     def test_attrs(self, slots):
         attrs = pytest.importorskip("attrs")
