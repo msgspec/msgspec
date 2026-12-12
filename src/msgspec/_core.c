@@ -526,6 +526,7 @@ typedef struct {
     PyObject *UUIDType;
     PyObject *uuid_safeuuid_unknown;
     PyObject *DecimalType;
+    PyObject *decimal_neg_zero;
     PyObject *typing_union;
     PyObject *typing_any;
     PyObject *typing_literal;
@@ -12782,7 +12783,9 @@ end_parsing:
                 if (type->types & MS_TYPE_FLOAT) {
                     return ms_decode_float(-0.0, type, path);
                 }
-                return ms_decode_decimal((char *)start, (Py_ssize_t)(p - start), true, path, NULL);
+                /* Decimal is immutable; reuse the shared signed zero rather
+                 * than building a fresh Decimal from the token each time. */
+                return Py_NewRef(msgspec_get_global_state()->decimal_neg_zero);
             }
             if (is_negative) {
                 return ms_post_decode_int64(
@@ -23197,6 +23200,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->UUIDType);
     Py_CLEAR(st->uuid_safeuuid_unknown);
     Py_CLEAR(st->DecimalType);
+    Py_CLEAR(st->decimal_neg_zero);
     Py_CLEAR(st->typing_union);
     Py_CLEAR(st->typing_any);
     Py_CLEAR(st->typing_literal);
@@ -23296,6 +23300,7 @@ msgspec_traverse(PyObject *m, visitproc visit, void *arg)
     Py_VISIT(st->UUIDType);
     Py_VISIT(st->uuid_safeuuid_unknown);
     Py_VISIT(st->DecimalType);
+    Py_VISIT(st->decimal_neg_zero);
     Py_VISIT(st->astimezone);
     Py_VISIT(st->re_compile);
     return 0;
@@ -23525,6 +23530,10 @@ PyInit__core(void)
     /* decimal module imports */
     IMPORT_TEMP_MODULE("decimal");
     SET_REF(DecimalType, "Decimal");
+    /* Decimal is immutable, so one signed zero can be shared by every "-0"
+     * decode. Constructing it per token costs more than Decimal(0) does. */
+    st->decimal_neg_zero = PyObject_CallFunction(st->DecimalType, "s", "-0");
+    if (st->decimal_neg_zero == NULL) goto error;
 
     /* Get the re.compile function */
     IMPORT_TEMP_MODULE("re");
