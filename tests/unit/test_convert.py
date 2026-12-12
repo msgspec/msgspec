@@ -2478,16 +2478,23 @@ class TestStructArray:
             roundtrip((), self.Account)
 
     @pytest.mark.parametrize("forbid_unknown_fields", [False, True])
-    def test_struct_extra_fields(self, forbid_unknown_fields):
-        class Ex(Struct, array_like=True, forbid_unknown_fields=forbid_unknown_fields):
+    @pytest.mark.parametrize("tag", [False, True])
+    def test_struct_extra_fields(self, forbid_unknown_fields, tag):
+        class Ex(
+            Struct,
+            array_like=True,
+            forbid_unknown_fields=forbid_unknown_fields,
+            tag=tag,
+        ):
             a: int
             b: int
 
-        msg = (1, 2, 3, 4)
+        msg = ("Ex", 1, 2, 3, 4) if tag else (1, 2, 3, 4)
         if forbid_unknown_fields:
-            with pytest.raises(
-                ValidationError, match="Expected `array` of at most length 2, got 4"
-            ):
+            message = (
+                f"Expected `array` of at most length {len(msg) - 2}, got {len(msg)}"
+            )
+            with pytest.raises(ValidationError, match=message):
                 roundtrip(msg, Ex)
         else:
             res = roundtrip(msg, Ex)

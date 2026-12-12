@@ -16456,8 +16456,8 @@ mpack_decode_struct_array_inner(
             ms_raise_validation_error(
                 path,
                 "Expected `array` of at most length %zd, got %zd%U",
-                nfields,
-                nfields + size
+                nfields + tagged,
+                nfields + tagged + size
             );
             goto error;
         }
@@ -18745,23 +18745,23 @@ json_decode_struct_array_inner(
             if (should_untrack) {
                 should_untrack = !MS_MAYBE_TRACKED(item);
             }
-            i++;
             item_path.index++;
         }
         else {
-            if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
-                ms_raise_validation_error(
-                    path,
-                    "Expected `array` of at most length %zd",
-                    nfields
-                );
-                goto error;
-            }
-            else {
-                /* Skip trailing fields */
-                if (json_skip(self) < 0) goto error;
-            }
+            /* Skip trailing fields. */
+            if (json_skip(self) < 0) goto error;
         }
+        i++;
+    }
+
+    if (MS_UNLIKELY(i > nfields && st_type->forbid_unknown_fields == OPT_TRUE)) {
+        ms_raise_validation_error(
+            path,
+            "Expected `array` of at most length %zd, got %zd%U",
+            nfields + starting_index,
+            i + starting_index
+        );
+        goto error;
     }
 
     /* Check for missing required fields */
@@ -22029,8 +22029,8 @@ convert_seq_to_struct_array_inner(
             ms_raise_validation_error(
                 path,
                 "Expected `array` of at most length %zd, got %zd%U",
-                nfields,
-                nfields + size
+                nfields + tagged,
+                nfields + tagged + size
             );
             goto error;
         }
