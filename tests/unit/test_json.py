@@ -1422,6 +1422,37 @@ class TestFloat:
         assert x == x2
         assert math.copysign(1.0, x) == math.copysign(1.0, x2)
 
+    def test_decode_negative_zero_int_token_as_float(self):
+        x = msgspec.json.decode(b"-0", type=float)
+        assert x == 0.0
+        assert math.copysign(1.0, x) == -1.0
+
+    def test_decode_negative_zero_int_token_as_decimal(self):
+        x = msgspec.json.decode(b"-0", type=decimal.Decimal)
+        assert x == 0
+        assert x.is_signed()
+
+    def test_decode_negative_zero_int_token_as_dict_key(self):
+        x = msgspec.json.decode(b'{"-0": 1}', type=dict[float, int])
+        (key,) = x.keys()
+        assert math.copysign(1.0, key) == -1.0
+
+    def test_decode_negative_zero_int_token_untyped_is_int_zero(self):
+        x = msgspec.json.decode(b"-0")
+        assert x == 0
+        assert isinstance(x, int)
+
+    def test_decode_negative_zero_int_token_prefers_int_in_union(self):
+        x = msgspec.json.decode(b"-0", type=float | int)
+        assert type(x) is int
+        assert x == 0
+
+    def test_decode_negative_zero_int_token_prefers_signed_float_in_union(self):
+        x = msgspec.json.decode(b"-0", type=Decimal | float)
+        assert type(x) is float
+        assert x == 0.0
+        assert math.copysign(1.0, x) == -1.0
+
     @pytest.mark.parametrize("n", range(-15, 15))
     def test_roundtrip_float_powers_10(self, n):
         x = 10.0**n
