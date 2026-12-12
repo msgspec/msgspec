@@ -730,7 +730,7 @@ class TestStrings:
         with pytest.raises(msgspec.DecodeError, match="truncated"):
             msgspec.json.decode(b'"test')
 
-    @pytest.mark.parametrize("length", range(10))
+    @pytest.mark.parametrize("length", [*range(18), 31, 32, 33, 48, 64])
     @pytest.mark.parametrize("in_list", [False, True])
     @pytest.mark.parametrize("unicode", [False, True])
     @pytest.mark.parametrize("escape", [False, True])
@@ -741,7 +741,7 @@ class TestStrings:
             prefix = "𝄞\nÁ\t\n𝄞Á" if escape else "𝄞Á"
         else:
             prefix = "a\nb\t\ncd" if escape else ""
-        s = prefix + string.ascii_letters[:length]
+        s = prefix + (string.ascii_letters * 2)[:length]
         sol = [s, 1] if in_list else s
         buf = msgspec.json.encode(sol)
         res = msgspec.json.decode(buf)
@@ -758,6 +758,92 @@ class TestStrings:
 
         buf3 = msgspec.json.encode({"y": sol, "x": 1})
         msgspec.json.decode(buf3, type=Test)
+
+    @pytest.mark.parametrize("lane", range(16))
+    @pytest.mark.parametrize("prefix_blocks", [0, 1, 2])
+    @pytest.mark.parametrize(
+        "char",
+        ['"', "\\", "\x00", "\x08", "\x0a", "\x1f", "\x7f", "Á", "€", "𝄞"],
+    )
+    def test_encode_str_simd_lanes(self, lane, prefix_blocks, char):
+        """Exercise every 16-byte lane for special, control, DEL, and UTF-8 bytes."""
+        s = ("a" * (prefix_blocks * 16 + lane)) + char + ("b" * (32 - lane))
+        sol = json.dumps(s, ensure_ascii=False).encode("utf-8")
+        assert msgspec.json.encode(s) == sol
+
+    @pytest.mark.parametrize("control", [chr(i) for i in range(0x20)])
+    def test_encode_decode_all_control_chars_across_block(self, control):
+        """Verify all 0x00..0x1F control bytes escape on encode and fail with exact offset on decode."""
+        s = ("a" * 17) + control + ("b" * 17)
+        sol = json.dumps(s, ensure_ascii=False).encode("utf-8")
+        encoded = msgspec.json.encode(s)
+        assert encoded == sol
+        assert msgspec.json.decode(encoded) == s
+
+        raw = b'"' + (b"a" * 17) + control.encode("latin-1") + (b"b" * 17) + b'"'
+        with pytest.raises(msgspec.DecodeError, match=r"invalid character \(byte 18\)"):
+            msgspec.json.decode(raw)
+
+    @pytest.mark.parametrize(
+        "s",
+        [
+            '"' * 32,
+            'a"b\\c\nd' * 4,
+            'abc"def\\ghi\njkl' * 2,
+            "\x00\x1f" * 16,
+            "\x7f" * 33,
+            ("a" * 32) + "\n" + ("b" * 32) + '"' + ("c" * 32),
+            ("Á" * 20) + "\t" + ("€" * 20) + "\\" + ("𝄞" * 20),
+        ],
+    )
+    def test_encode_decode_escape_heavy_and_del(self, s):
+        """Verify escape-heavy, sparse-escape, and 0x7F DEL strings across 16-byte boundaries."""
+        sol = json.dumps(s, ensure_ascii=False).encode("utf-8")
+        encoded = msgspec.json.encode(s)
+        assert encoded == sol
+        assert msgspec.json.decode(encoded) == s
+
+        class SkipTarget(msgspec.Struct):
+            x: int
+
+        skip_payload = b'{"skip":' + encoded + b',"x":1}'
+        assert msgspec.json.decode(skip_payload, type=SkipTarget) == SkipTarget(x=1)
+
+    @pytest.mark.parametrize("lane", range(16))
+    @pytest.mark.parametrize(
+        "prefix",
+        [b"", b"a" * 16, b"a\\n" + (b"b" * 16), "Á".encode() + (b"b" * 16)],
+    )
+    def test_decode_and_skip_invalid_control_byte_offset(self, lane, prefix):
+        """Verify exact DecodeError byte offset across all 16 lanes in decode and skip."""
+        body = prefix + (b"x" * lane) + b"\x01" + (b"y" * 20)
+        raw = b'"' + body + b'"'
+        expected_offset = 1 + len(prefix) + lane
+        with pytest.raises(
+            msgspec.DecodeError,
+            match=rf"invalid character \(byte {expected_offset}\)",
+        ):
+            msgspec.json.decode(raw)
+
+        class SkipTarget(msgspec.Struct):
+            x: int
+
+        skip_payload = b'{"skip":' + raw + b',"x":1}'
+        skip_offset = len(b'{"skip":') + expected_offset
+        with pytest.raises(
+            msgspec.DecodeError,
+            match=rf"invalid character \(byte {skip_offset}\)",
+        ):
+            msgspec.json.decode(skip_payload, type=SkipTarget)
+
+    @pytest.mark.parametrize("length", [15, 16, 17, 31, 32, 33, 48])
+    @pytest.mark.parametrize("unicode", [False, True])
+    def test_decode_str_truncated_at_block_boundaries(self, length, unicode):
+        """Verify truncated strings at 16-byte boundaries raise DecodeError."""
+        prefix = "Á".encode() if unicode else b""
+        raw = b'"' + prefix + (b"a" * length)
+        with pytest.raises(msgspec.DecodeError, match="truncated"):
+            msgspec.json.decode(raw)
 
 
 class TestBinary:
