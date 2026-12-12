@@ -1,6 +1,11 @@
 import datetime
 import decimal
 import enum
+import json
+import re
+import subprocess
+import sys
+import textwrap
 import typing
 import uuid
 from base64 import b64encode
@@ -16,6 +21,7 @@ from typing import (
     Literal,
     NamedTuple,
     NewType,
+    Optional,
     Set,
     Tuple,
     TypedDict,
@@ -28,7 +34,23 @@ import pytest
 import msgspec
 from msgspec import Meta
 
-from .utils import temp_module
+from .utils import (
+    THREE_KINDS,
+    WRAP_KINDS,
+    layered_type,
+    py315_or_later_only,
+    temp_module,
+    three_metas,
+    wrapped_type,
+)
+
+if sys.version_info >= (3, 15):
+    # This is needed for `ruff` to recognize `frozendict` name
+    # and to not raise `F821`:
+    from builtins import frozendict
+
+
+PY311 = sys.version_info[:2] >= (3, 11)
 
 T = TypeVar("T")
 
@@ -74,6 +96,53 @@ def test_custom_schema_hook():
 
     with pytest.raises(TypeError, match="Generating JSON schema for custom types"):
         msgspec.json.schema(slice, schema_hook=schema_hook)
+
+
+@pytest.mark.parametrize("kind", ["struct", "dataclass", "namedtuple"])
+def test_custom_schema_hook_shared_defaults(kind):
+    class CustomUUID(uuid.UUID):
+        pass
+
+    first = CustomUUID(int=1)
+    second = CustomUUID(int=2)
+    if kind == "struct":
+
+        class Example(msgspec.Struct):
+            a: CustomUUID = first
+            b: CustomUUID = second
+
+    elif kind == "dataclass":
+
+        @dataclass
+        class Example:
+            a: CustomUUID = first
+            b: CustomUUID = second
+
+    else:
+
+        class Example(NamedTuple):
+            a: CustomUUID = first
+            b: CustomUUID = second
+
+    shared = {"type": "string", "format": "uuid"}
+
+    def schema_hook(cls):
+        assert cls is CustomUUID
+        return shared
+
+    result = msgspec.json.schema(Example, schema_hook=schema_hook)
+    component = result["$defs"]["Example"]
+    fields = (
+        component["prefixItems"]
+        if kind == "namedtuple"
+        else list(component["properties"].values())
+    )
+    assert fields == [
+        {"type": "string", "format": "uuid", "default": str(first)},
+        {"type": "string", "format": "uuid", "default": str(second)},
+    ]
+    assert shared == {"type": "string", "format": "uuid"}
+    assert msgspec.json.schema(CustomUUID, schema_hook=schema_hook) == shared
 
 
 def test_none():
@@ -173,20 +242,80 @@ def test_newtype():
     }
 
 
-@pytest.mark.parametrize(
-    "typ", [list, tuple, set, frozenset, List, Tuple, Set, FrozenSet]
-)
+@pytest.mark.parametrize("kind", WRAP_KINDS)
+def test_metadata_outer_wins_through_alias(kind):
+    inner = Meta(
+        title="inner title",
+        description="inner description",
+        examples=["inner"],
+        extra_json_schema={"x": "inner", "inner_only": 1},
+    )
+    outer = Meta(
+        title="outer title",
+        description="outer description",
+        examples=["outer"],
+        extra_json_schema={"x": "outer", "outer_only": 2},
+    )
+
+    # The annotation closest to the use site wins, whether or not a NewType or
+    # type alias sits between the two
+    with wrapped_type(kind, Annotated[int, inner]) as typ:
+        assert msgspec.json.schema(Annotated[typ, outer]) == {
+            "type": "integer",
+            "title": "outer title",
+            "description": "outer description",
+            "examples": ["outer"],
+            "x": "outer",
+            "inner_only": 1,
+            "outer_only": 2,
+        }
+
+
+@pytest.mark.parametrize("kind", THREE_KINDS)
+def test_metadata_three_layers_through_alias(kind):
+    inner, middle, outer = three_metas()
+
+    with layered_type(kind, inner, middle) as typ:
+        # Outer beats middle beats inner; keys set by fewer layers survive, and
+        # list values concatenate from inner to outer
+        assert msgspec.json.schema(Annotated[typ, outer]) == {
+            "type": "integer",
+            "title": "outer title",
+            "description": "middle description",
+            "examples": ["middle"],
+            "x": "outer",
+            "tags": ["i", "m", "o"],
+            "inner_only": 1,
+            "middle_only": 2,
+            "outer_only": 3,
+        }
+
+
+@pytest.mark.parametrize("typ", [list, tuple, List, Tuple])
 def test_sequence_any(typ):
     assert msgspec.json.schema(typ) == {"type": "array"}
 
 
-@pytest.mark.parametrize(
-    "cls", [list, tuple, set, frozenset, List, Tuple, Set, FrozenSet]
-)
+@pytest.mark.parametrize("cls", [list, tuple, List, Tuple])
 def test_sequence_typed(cls):
     args = (int, ...) if cls in (tuple, Tuple) else int
     typ = cls[args]
     assert msgspec.json.schema(typ) == {"type": "array", "items": {"type": "integer"}}
+
+
+@pytest.mark.parametrize("typ", [set, frozenset, Set, FrozenSet])
+def test_set_any(typ):
+    assert msgspec.json.schema(typ) == {"type": "array", "uniqueItems": True}
+
+
+@pytest.mark.parametrize("cls", [set, frozenset, Set, FrozenSet])
+def test_set_typed(cls):
+    typ = cls[int]
+    assert msgspec.json.schema(typ) == {
+        "type": "array",
+        "uniqueItems": True,
+        "items": {"type": "integer"},
+    }
 
 
 @pytest.mark.parametrize("cls", [tuple, Tuple])
@@ -229,6 +358,20 @@ def test_dict_typed(cls):
     }
 
 
+@py315_or_later_only
+def test_frozendict_any():
+    assert msgspec.json.schema(frozendict) == {"type": "object"}
+
+
+@py315_or_later_only
+def test_frozendict_typed():
+    typ = frozendict[str, bool]
+    assert msgspec.json.schema(typ) == {
+        "type": "object",
+        "additionalProperties": {"type": "boolean"},
+    }
+
+
 def test_abstract_sequence():
     # Only testing one here, the main tests are in `test_inspect`
     typ = typing.Sequence[int]
@@ -256,6 +399,25 @@ def test_int_enum():
     }
 
 
+@pytest.mark.parametrize("base_cls", [enum.Enum, enum.IntEnum])
+@pytest.mark.parametrize(
+    "base_metacls", [enum.EnumMeta] + ([enum.EnumType] if PY311 else [])
+)
+def test_enum_with_custom_enum_metaclass(base_cls, base_metacls):
+    class ChoicesMeta(base_metacls):
+        """My custom enum metaclass"""
+
+    class Example(base_cls, metaclass=ChoicesMeta):
+        C = 1
+        B = 3
+        A = 2
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": [1, 2, 3]}},
+    }
+
+
 def test_enum():
     class Example(enum.Enum):
         """A docstring"""
@@ -263,6 +425,7 @@ def test_enum():
         C = "x"
         B = "z"
         A = "y"
+        ALIAS = "x"
 
     assert msgspec.json.schema(Example) == {
         "$ref": "#/$defs/Example",
@@ -276,12 +439,112 @@ def test_enum():
     }
 
 
+@pytest.mark.parametrize(
+    "enum_type", [enum.Enum, enum.IntEnum, enum.Flag, enum.IntFlag]
+)
+def test_enum_zero_composite_and_alias_members(enum_type):
+    class Example(enum_type):
+        NONE = 0
+        READ = 1
+        WRITE = 2
+        BOTH = 3
+        BOTH_ALIAS = 3
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": [0, 1, 2, 3]}},
+    }
+
+
+@pytest.mark.parametrize("enum_type", [enum.Flag, enum.IntFlag])
+@pytest.mark.parametrize("value", [0, 3])
+def test_enum_single_flag_member(enum_type, value):
+    Example = enum_type("Example", {"MEMBER": value})
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": [value]}},
+    }
+
+
+@pytest.mark.parametrize("value_type,values", [(int, [1, 2]), (str, ["a", "b"])])
+def test_enum_unhashable_scalar_values(value_type, values):
+    class Value(value_type):
+        __hash__ = None
+
+    class Example(enum.Enum):
+        A = values[0]
+        B = Value(values[1])
+        ALIAS = B
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": values}},
+    }
+
+
+@pytest.mark.parametrize(
+    "enum_type", [enum.Enum, enum.IntEnum, enum.Flag, enum.IntFlag]
+)
+@pytest.mark.parametrize("value", [10_000, 1 << 60])
+def test_enum_large_value_aliases(enum_type, value):
+    class Example(enum_type):
+        # Construct equal values separately instead of reusing an integer constant.
+        A = int(str(value))
+        ALIAS = int(str(value))
+        ALIAS2 = value
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": [value]}},
+    }
+
+
+@pytest.mark.parametrize("enum_type", [enum.Flag, enum.IntFlag])
+@pytest.mark.parametrize("shift", [0, 60])
+def test_enum_flag_expressions(enum_type, shift):
+    class Example(enum_type):
+        A = 1 << shift
+        B = 2 << shift
+        C = A | B
+        D = ~A
+        C_ALIAS = A | B
+        D_ALIAS = ~A
+
+    # Python 3.15 normalizes negative flag declarations during class creation.
+    values = sorted({Example.D.value, 1 << shift, 2 << shift, 3 << shift})
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": values}},
+    }
+
+
+def test_enum_unhashable_members():
+    class Example(enum.Enum):
+        __hash__ = None
+        A = 1
+        B = 2
+        ALIAS = B
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": [1, 2]}},
+    }
+
+
 def test_int_literal():
     assert msgspec.json.schema(Literal[3, 1, 2]) == {"enum": [1, 2, 3]}
 
 
 def test_str_literal():
     assert msgspec.json.schema(Literal["c", "a", "b"]) == {"enum": ["a", "b", "c"]}
+
+
+def test_mixed_literal():
+    # A Literal may mix value types; building its schema must not crash trying
+    # to sort values of incomparable types (gh#1018).
+    assert msgspec.json.schema(Literal[1, None]) == {"enum": [None, 1]}
+    assert msgspec.json.schema(Literal[True, "yes"]) == {"enum": [True, "yes"]}
 
 
 def test_struct_object():
@@ -292,9 +555,9 @@ def test_struct_object():
     class Polygon(msgspec.Struct):
         """An example docstring"""
 
-        vertices: List[Point]
-        name: Union[str, None] = None
-        metadata: Dict[str, str] = {}
+        vertices: list[Point]
+        name: str | None = None
+        metadata: dict[str, str] = {}
 
     assert msgspec.json.schema(Polygon) == {
         "$ref": "#/$defs/Polygon",
@@ -334,6 +597,24 @@ def test_struct_object():
     }
 
 
+@pytest.mark.parametrize(
+    "factory, default",
+    [
+        (list, []),
+        (dict, {}),
+        (set, []),
+        (bytearray, ""),
+    ],
+)
+def test_struct_default_factory_default(factory, default):
+    class Example(msgspec.Struct):
+        x: factory = msgspec.field(default_factory=factory)
+
+    schema = msgspec.json.schema(Example)["$defs"]["Example"]
+    assert schema["properties"]["x"]["default"] == default
+    json.dumps(schema)
+
+
 @pytest.mark.parametrize("forbid_unknown_fields", [False, True])
 def test_struct_array_like(forbid_unknown_fields):
     class Example(
@@ -343,8 +624,8 @@ def test_struct_array_like(forbid_unknown_fields):
 
         a: int
         b: str
-        c: List[int] = []
-        d: Dict[str, int] = {}
+        c: list[int] = []
+        d: dict[str, int] = {}
 
     sol = {
         "$ref": "#/$defs/Example",
@@ -370,6 +651,45 @@ def test_struct_array_like(forbid_unknown_fields):
     if forbid_unknown_fields:
         sol["$defs"]["Example"]["maxItems"] = 4
     assert msgspec.json.schema(Example) == sol
+
+
+@pytest.mark.parametrize(
+    "tag, min_items, payload",
+    [(False, 0, b"[]"), (True, 1, b'["Example"]')],
+)
+def test_struct_array_like_all_fields_optional(tag, min_items, payload):
+    class Example(msgspec.Struct, array_like=True, tag=tag):
+        a: int = 1
+        b: list[int] = msgspec.field(default_factory=list)
+
+    schema = msgspec.json.schema(Example)["$defs"]["Example"]
+    assert msgspec.json.decode(payload, type=Example) == Example()
+    assert schema["minItems"] == min_items
+
+
+@pytest.mark.parametrize("tag", [False, True])
+@pytest.mark.parametrize("forbid_unknown_fields", [False, True])
+def test_struct_array_like_no_fields(tag, forbid_unknown_fields):
+    class Example(
+        msgspec.Struct,
+        array_like=True,
+        tag=tag,
+        forbid_unknown_fields=forbid_unknown_fields,
+    ):
+        pass
+
+    expected = {"title": "Example", "type": "array", "minItems": int(tag)}
+    if tag:
+        expected["prefixItems"] = [{"enum": ["Example"]}]
+    if forbid_unknown_fields:
+        expected["maxItems"] = int(tag)
+
+    assert msgspec.json.schema(Example)["$defs"]["Example"] == expected
+    schemas, components = msgspec.json.schema_components([Example])
+    assert schemas == ({"$ref": "#/$defs/Example"},)
+    assert components == {"Example": expected}
+    payload = b'["Example"]' if tag else b"[]"
+    assert msgspec.json.decode(payload, type=Example) == Example()
 
 
 def test_struct_no_fields():
@@ -535,6 +855,24 @@ def test_collections_namedtuple():
     }
 
 
+@pytest.mark.parametrize("typed", [False, True])
+def test_namedtuple_no_fields(typed):
+    if typed:
+
+        class Example(NamedTuple):
+            pass
+
+    else:
+        Example = namedtuple("Example", [])
+
+    expected = {"title": "Example", "type": "array", "minItems": 0, "maxItems": 0}
+    assert msgspec.json.schema(Example)["$defs"]["Example"] == expected
+    schemas, components = msgspec.json.schema_components([Example])
+    assert schemas == ({"$ref": "#/$defs/Example"},)
+    assert components == {"Example": expected}
+    assert msgspec.json.decode(b"[]", type=Example) == Example()
+
+
 def test_generic_namedtuple():
     NamedTuple = pytest.importorskip("typing_extensions").NamedTuple
 
@@ -542,7 +880,7 @@ def test_generic_namedtuple():
         """An example docstring"""
 
         x: T
-        y: List[T]
+        y: list[T]
 
     assert msgspec.json.schema(Ex) == {
         "$ref": "#/$defs/Ex",
@@ -651,7 +989,7 @@ def test_generic_typeddict():
         """An example docstring"""
 
         x: T
-        y: List[T]
+        y: list[T]
 
     assert msgspec.json.schema(Ex) == {
         "$ref": "#/$defs/Ex",
@@ -705,9 +1043,9 @@ def test_dataclass_or_attrs(module):
     class Polygon:
         """An example docstring"""
 
-        vertices: List[Point]
-        name: Union[str, None] = None
-        metadata: Dict[str, str] = factory_default
+        vertices: list[Point]
+        name: str | None = None
+        metadata: dict[str, str] = factory_default
 
     assert msgspec.json.schema(Polygon) == {
         "$ref": "#/$defs/Polygon",
@@ -728,6 +1066,7 @@ def test_dataclass_or_attrs(module):
                     "metadata": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
+                        "default": {},
                     },
                 },
                 "required": ["vertices"],
@@ -745,6 +1084,34 @@ def test_dataclass_or_attrs(module):
     }
 
 
+def test_attrs_without_annotations():
+    attrs = pytest.importorskip("attrs")
+
+    @attrs.define(auto_attribs=False)
+    class Example:
+        a = attrs.field()
+        b = attrs.field(type=int)
+        c: str = attrs.field()
+        d = attrs.field(default=1)
+
+    assert msgspec.json.schema(Example) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {
+            "Example": {
+                "title": "Example",
+                "type": "object",
+                "properties": {
+                    "a": {},
+                    "b": {"type": "integer"},
+                    "c": {"type": "string"},
+                    "d": {"default": 1},
+                },
+                "required": ["a", "b", "c"],
+            }
+        },
+    }
+
+
 @pytest.mark.parametrize("module", ["dataclasses", "attrs"])
 def test_generic_dataclass_or_attrs(module):
     m = pytest.importorskip(module)
@@ -755,7 +1122,7 @@ def test_generic_dataclass_or_attrs(module):
         """An example docstring"""
 
         x: T
-        y: List[T]
+        y: list[T]
 
     assert msgspec.json.schema(Ex) == {
         "$ref": "#/$defs/Ex",
@@ -790,6 +1157,29 @@ def test_generic_dataclass_or_attrs(module):
     }
 
 
+def test_optional_struct_null_last():
+    class Example(msgspec.Struct):
+        x: int
+
+    assert msgspec.json.schema(Optional[Example]) == {
+        "anyOf": [{"$ref": "#/$defs/Example"}, {"type": "null"}],
+        "$defs": {
+            "Example": {
+                "title": "Example",
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "required": ["x"],
+            }
+        },
+    }
+
+
+def test_optional_union_null_last():
+    assert msgspec.json.schema(Union[int, None, str]) == {
+        "anyOf": [{"type": "integer"}, {"type": "string"}, {"type": "null"}],
+    }
+
+
 @pytest.mark.parametrize("use_union_operator", [False, True])
 def test_union(use_union_operator):
     class Example(msgspec.Struct):
@@ -797,10 +1187,7 @@ def test_union(use_union_operator):
         y: int
 
     if use_union_operator:
-        try:
-            typ = int | str | Example
-        except TypeError:
-            pytest.skip("Union operator not supported")
+        typ = int | str | Example
     else:
         typ = Union[int, str, Example]
 
@@ -829,7 +1216,7 @@ def test_struct_tagged_union():
     class Point3D(Point):
         z: int
 
-    assert msgspec.json.schema(Union[Point, Point3D]) == {
+    assert msgspec.json.schema(Point | Point3D) == {
         "anyOf": [{"$ref": "#/$defs/Point"}, {"$ref": "#/$defs/Point3D"}],
         "discriminator": {
             "mapping": {"Point": "#/$defs/Point", "Point3D": "#/$defs/Point3D"},
@@ -859,6 +1246,31 @@ def test_struct_tagged_union():
             },
         },
     }
+    assert msgspec.json.schema(Point | Point3D) == msgspec.json.schema(
+        Union[Point, Point3D]
+    )
+
+
+def test_struct_tagged_union_with_none():
+    class Point(msgspec.Struct, tag=True):
+        x: int
+        y: int
+
+    class Point3D(Point):
+        z: int
+
+    schema = msgspec.json.schema(Union[Point, Point3D, None])
+    assert schema["anyOf"] == [
+        {
+            "anyOf": [{"$ref": "#/$defs/Point"}, {"$ref": "#/$defs/Point3D"}],
+            "discriminator": {
+                "mapping": {"Point": "#/$defs/Point", "Point3D": "#/$defs/Point3D"},
+                "propertyName": "type",
+            },
+        },
+        {"type": "null"},
+    ]
+    assert "discriminator" not in schema
 
 
 def test_struct_tagged_union_mixed_types():
@@ -869,7 +1281,7 @@ def test_struct_tagged_union_mixed_types():
     class Point3D(Point):
         z: int
 
-    assert msgspec.json.schema(Union[Point, Point3D, int, float]) == {
+    assert msgspec.json.schema(Point | Point3D | int | float) == {
         "anyOf": [
             {"type": "integer"},
             {"type": "number"},
@@ -907,6 +1319,40 @@ def test_struct_tagged_union_mixed_types():
     }
 
 
+def test_struct_tagged_union_with_none_and_other():
+    class Point(msgspec.Struct, tag=True):
+        x: int
+        y: int
+
+    class Point3D(Point):
+        z: int
+
+    schema = msgspec.json.schema(Union[Point, Point3D, int, None])
+    assert schema["anyOf"] == [
+        {"type": "integer"},
+        {
+            "anyOf": [{"$ref": "#/$defs/Point"}, {"$ref": "#/$defs/Point3D"}],
+            "discriminator": {
+                "mapping": {"Point": "#/$defs/Point", "Point3D": "#/$defs/Point3D"},
+                "propertyName": "type",
+            },
+        },
+        {"type": "null"},
+    ]
+    assert "discriminator" not in schema
+
+
+def test_optional_union_null_member_metadata_preserved():
+    NullWithMeta = Annotated[None, msgspec.Meta(description="explicitly unset")]
+
+    assert msgspec.json.schema(Union[int, NullWithMeta]) == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "null", "description": "explicitly unset"},
+        ],
+    }
+
+
 def test_struct_array_union():
     class Point(msgspec.Struct, array_like=True, tag=True):
         x: int
@@ -915,7 +1361,7 @@ def test_struct_array_union():
     class Point3D(Point):
         z: int
 
-    assert msgspec.json.schema(Union[Point, Point3D]) == {
+    assert msgspec.json.schema(Point | Point3D) == {
         "anyOf": [{"$ref": "#/$defs/Point"}, {"$ref": "#/$defs/Point3D"}],
         "$defs": {
             "Point": {
@@ -945,7 +1391,7 @@ def test_struct_array_union():
 
 def test_struct_unset_fields():
     class Ex(msgspec.Struct):
-        x: Union[int, msgspec.UnsetType] = msgspec.UNSET
+        x: int | msgspec.UnsetType = msgspec.UNSET
 
     assert msgspec.json.schema(Ex) == {
         "$ref": "#/$defs/Ex",
@@ -965,7 +1411,7 @@ def test_generic_struct():
         """An example docstring"""
 
         x: T
-        y: List[T]
+        y: list[T]
 
     assert msgspec.json.schema(Ex) == {
         "$ref": "#/$defs/Ex",
@@ -1041,7 +1487,7 @@ def test_generic_struct_tagged_union():
             },
         },
     }
-    res = msgspec.json.schema(Union[Point[int], Point3D[int]])
+    res = msgspec.json.schema(Point[int] | Point3D[int])
     assert res == sol
 
 
@@ -1083,11 +1529,291 @@ def test_string_metadata(field, val, constraint):
 )
 def test_dict_key_metadata(field, val, constraint):
     typ = Annotated[str, Meta(**{field: val})]
-    assert msgspec.json.schema(Dict[typ, int]) == {
+    assert msgspec.json.schema(dict[typ, int]) == {
         "type": "object",
         "additionalProperties": {"type": "integer"},
         "propertyNames": {constraint: val},
     }
+
+
+@pytest.mark.parametrize(
+    "meta, property_names",
+    [
+        (Meta(title="key"), {"title": "key"}),
+        (
+            Meta(title="key", pattern="^A$"),
+            {"title": "key", "pattern": "^A$"},
+        ),
+    ],
+)
+def test_dict_key_metadata_with_schema_metadata(meta, property_names):
+    typ = Annotated[str, meta]
+    assert msgspec.json.schema(dict[typ, int]) == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+        "propertyNames": property_names,
+    }
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+def test_dict_string_literal_key_schema(annotated):
+    key_type = Literal["apple", "banana"]
+    if annotated:
+        key_type = Annotated[key_type, Meta(title="fruit")]
+
+    typ = dict[key_type, int]
+    schema = msgspec.json.schema(typ)
+    expected = {"enum": ["apple", "banana"]}
+    if annotated:
+        expected["title"] = "fruit"
+    assert schema["propertyNames"] == expected
+    assert schema["additionalProperties"] == {"type": "integer"}
+    assert msgspec.json.decode(b'{"apple": 1}', type=typ) == {"apple": 1}
+    with pytest.raises(msgspec.ValidationError, match="Invalid enum value"):
+        msgspec.json.decode(b'{"carrot": 1}', type=typ)
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+@pytest.mark.parametrize(
+    "key_type, property_names",
+    [
+        (
+            Literal["apple"] | Literal["banana"],
+            {"anyOf": [{"enum": ["apple"]}, {"enum": ["banana"]}]},
+        ),
+        (
+            Annotated[Literal["apple"], Meta(title="fruit")] | Literal["banana"],
+            {
+                "anyOf": [
+                    {"title": "fruit", "enum": ["apple"]},
+                    {"enum": ["banana"]},
+                ]
+            },
+        ),
+        (
+            Annotated[Literal["apple"] | Literal["banana"], Meta(title="fruit")]
+            | Literal["cherry"],
+            {
+                "anyOf": [
+                    {
+                        "title": "fruit",
+                        "anyOf": [{"enum": ["apple"]}, {"enum": ["banana"]}],
+                    },
+                    {"enum": ["cherry"]},
+                ]
+            },
+        ),
+    ],
+)
+def test_dict_string_union_key_schema(key_type, property_names, annotated):
+    if annotated:
+        key_type = Annotated[key_type, Meta(description="allowed keys")]
+        property_names = {"description": "allowed keys", **property_names}
+
+    typ = dict[key_type, int]
+    schema = msgspec.json.schema(typ)
+    assert schema["propertyNames"] == property_names
+    assert msgspec.json.decode(b'{"apple": 1, "banana": 2}', type=typ) == {
+        "apple": 1,
+        "banana": 2,
+    }
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.json.decode(b'{"carrot": 1}', type=typ)
+
+
+@pytest.mark.parametrize("base", [enum.Enum, str])
+@pytest.mark.parametrize("annotated", [False, True])
+def test_dict_string_enum_key_schema(base, annotated):
+    if base is str:
+
+        class Fruit(str, enum.Enum):
+            APPLE = "apple"
+            BANANA = "banana"
+
+    else:
+
+        class Fruit(enum.Enum):
+            APPLE = "apple"
+            BANANA = "banana"
+
+    key_type = Fruit
+    if annotated:
+        key_type = Annotated[key_type, Meta(title="fruit")]
+
+    typ = dict[key_type, int]
+    schema = msgspec.json.schema(typ)
+    expected = {"$ref": "#/$defs/Fruit"}
+    if annotated:
+        expected["title"] = "fruit"
+    assert schema["propertyNames"] == expected
+    assert schema["$defs"]["Fruit"]["enum"] == ["apple", "banana"]
+    assert msgspec.json.decode(b'{"apple": 1}', type=typ) == {Fruit.APPLE: 1}
+    with pytest.raises(msgspec.ValidationError, match="Invalid enum value"):
+        msgspec.json.decode(b'{"carrot": 1}', type=typ)
+
+
+def test_dict_integer_keys_do_not_use_string_property_names():
+    class Number(enum.IntEnum):
+        ONE = 1
+        TWO = 2
+
+    for key_type in (Literal[1, 2], Number, Literal["a"] | int):
+        schema = msgspec.json.schema(dict[key_type, int])
+        assert "propertyNames" not in schema
+
+
+@pytest.mark.parametrize("key_type", [Any, float, bytes])
+def test_dict_non_string_non_int_keys_have_no_property_names(key_type):
+    assert msgspec.json.schema(dict[key_type, int]) == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+    }
+
+
+@pytest.mark.parametrize(
+    "key_type, extra",
+    [
+        (int, {}),
+        (Annotated[int, Meta(ge=0, title="id")], {"title": "id"}),
+        (
+            Annotated[int, Meta(description="key", examples=[1, -2])],
+            {"description": "key", "examples": ["1", "-2"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"type": "integer", "title": "k"})],
+            {"title": "k"},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"enum": [1, -2, "x"]})],
+            {"enum": ["1", "-2", "x"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"enum": (1, 2)})],
+            {"enum": ["1", "2"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"examples": (4, -5)})],
+            {"examples": ["4", "-5"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"const": 3})],
+            {"const": "3"},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"examples": 5})],
+            {"examples": 5},
+        ),
+    ],
+)
+def test_dict_int_key_schema(key_type, extra):
+    assert msgspec.json.schema(dict[key_type, str]) == {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "propertyNames": {
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "not": {"pattern": "[^0-9-]"},
+            **extra,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"pattern": "^42$"}, {"pattern": "^42$"}),
+        (
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+        ),
+        (
+            {"not": {"const": "0"}},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+        (
+            {"not": {"const": "0"}, "allOf": [{"maxLength": 2}]},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"maxLength": 2}, {"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+    ],
+)
+def test_dict_int_key_schema_pattern_overrides(extra, expected):
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == expected
+
+
+@pytest.mark.parametrize("all_of", [None, []])
+def test_dict_int_key_schema_preserves_invalid_all_of(all_of):
+    extra = {"not": {"const": "0"}, "allOf": all_of}
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == {
+        "pattern": "^-?(0|[1-9][0-9]*)$",
+        **extra,
+    }
+
+
+def test_dict_int_key_schema_int_enum_examples():
+    class Color(enum.IntEnum):
+        RED = 1
+        BLUE = -2
+
+    key_type = Annotated[int, Meta(examples=[Color.RED, Color.BLUE])]
+    schema = msgspec.json.schema(dict[key_type, str])
+    examples = schema["propertyNames"]["examples"]
+    assert examples == ["1", "-2"]
+    encoded = msgspec.json.encode({Color.RED: "a", Color.BLUE: "b"})
+    assert list(json.loads(encoded)) == examples
+
+
+@pytest.mark.parametrize("stored, converted", [(137, 1), (-419, None)])
+def test_dict_int_key_schema_int_enum_examples_with_int_override(stored, converted):
+    class Number(enum.IntEnum):
+        ITEM = stored
+
+        def __int__(self):
+            if converted is None:
+                raise AssertionError("unexpected integer conversion")
+            return converted
+
+    encoded = msgspec.json.encode({Number.ITEM: "x"})
+    key_names = list(json.loads(encoded))
+    assert key_names == [str(stored)]
+
+    key_type = Annotated[int, Meta(examples=[Number.ITEM])]
+    schema = msgspec.json.schema(dict[key_type, str])
+    assert schema["propertyNames"]["examples"] == key_names
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["0", "-0", "7", "-12", "10000000000000000000000", "", "-", "+1", "01", "-01"]
+    + ["1.0", "1e3", " 1", "1 ", "1\n", "abc"],
+)
+def test_dict_int_key_property_names_match_decoder(key):
+    property_names = msgspec.json.schema(dict[int, str])["propertyNames"]
+    try:
+        msgspec.json.decode(json.dumps({key: "x"}).encode(), type=dict[int, str])
+    except msgspec.ValidationError:
+        decodes = False
+    else:
+        decodes = True
+    matches_pattern = re.search(property_names["pattern"], key) is not None
+    has_invalid_chars = re.search(property_names["not"]["pattern"], key) is not None
+    assert (matches_pattern and not has_invalid_chars) == decodes
+
+
+@py315_or_later_only
+def test_frozendict_string_literal_key_schema():
+    typ = frozendict[Literal["apple", "banana"], int]
+    schema = msgspec.json.schema(typ)
+    assert schema["propertyNames"] == {"enum": ["apple", "banana"]}
+    assert msgspec.json.decode(b'{"apple": 1}', type=typ) == frozendict(apple=1)
 
 
 @pytest.mark.parametrize("typ", [bytes, bytearray, memoryview])
@@ -1105,7 +1831,7 @@ def test_binary_metadata(typ, field, n, constraint):
     }
 
 
-@pytest.mark.parametrize("typ", [list, tuple, set, frozenset])
+@pytest.mark.parametrize("typ", [list, tuple])
 @pytest.mark.parametrize(
     "field, constraint",
     [("min_length", "minItems"), ("max_length", "maxItems")],
@@ -1113,6 +1839,21 @@ def test_binary_metadata(typ, field, n, constraint):
 def test_array_metadata(typ, field, constraint):
     typ = Annotated[typ, Meta(**{field: 2})]
     assert msgspec.json.schema(typ) == {"type": "array", constraint: 2}
+
+
+@pytest.mark.parametrize("typ", [set, frozenset])
+@pytest.mark.parametrize(
+    "field, constraint",
+    [("min_length", "minItems"), ("max_length", "maxItems")],
+)
+def test_set_metadata(typ, field, constraint):
+    typ = Annotated[typ[int], Meta(**{field: 2})]
+    assert msgspec.json.schema(typ) == {
+        "type": "array",
+        "uniqueItems": True,
+        "items": {"type": "integer"},
+        constraint: 2,
+    }
 
 
 @pytest.mark.parametrize(
@@ -1141,6 +1882,38 @@ def test_generic_metadata():
         "examples": [1, 2, 3],
         "default": 1,
     }
+
+
+@pytest.mark.parametrize("name", ["", "Node"])
+@pytest.mark.parametrize("recursive", [False, True])
+@pytest.mark.parametrize("ref_template", ["#/$defs/{name}", "#/components/{name}"])
+def test_component_name_references(name, recursive, ref_template):
+    fields = '[("child", "Node | None", None)]' if recursive else '[("value", int)]'
+    code = f"import msgspec\nNode = msgspec.defstruct({name!r}, {fields})"
+    ref = {"$ref": ref_template.format(name=name)}
+    properties = (
+        {"child": {"anyOf": [ref, {"type": "null"}], "default": None}}
+        if recursive
+        else {"value": {"type": "integer"}}
+    )
+    expected = {
+        name: {
+            "title": name,
+            "type": "object",
+            "properties": properties,
+            "required": [] if recursive else ["value"],
+        }
+    }
+    with temp_module(code) as mod:
+        obj = mod.Node(mod.Node()) if recursive else mod.Node(1)
+        assert msgspec.json.decode(msgspec.json.encode(obj), type=mod.Node) == obj
+        assert msgspec.json.schema_components(
+            [mod.Node], ref_template=ref_template
+        ) == ((ref,), expected)
+        assert msgspec.json.schema(mod.Node, ref_template=ref_template) == {
+            **ref,
+            "$defs": expected,
+        }
 
 
 def test_component_names_collide():
@@ -1175,24 +1948,96 @@ def test_component_names_collide():
     }
 
 
+@pytest.mark.parametrize("ref_template", ["#/$defs/{name}", "#/components/{name}"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_component_names_collide_in_same_module(ref_template, reverse):
+    first = msgspec.defstruct("Response", [("value", int)])
+    second = msgspec.defstruct("Response", [("value", str)])
+    third = msgspec.defstruct("Response", [("value", bool)])
+    cases = [(first, 1, "integer"), (second, "ok", "string"), (third, True, "boolean")]
+    if reverse:
+        cases.reverse()
+    types = [case[0] for case in cases]
+    schemas, components = msgspec.json.schema_components(
+        types, ref_template=ref_template
+    )
+    assert len(components) == 3
+    assert len({schema["$ref"] for schema in schemas}) == 3
+    for (cls, value, expected_type), schema in zip(cases, schemas):
+        encoded = msgspec.json.encode(cls(value))
+        assert msgspec.json.decode(encoded, type=cls) == cls(value)
+        name = schema["$ref"].rsplit("/", 1)[1]
+        assert components[name]["properties"]["value"] == {"type": expected_type}
+    assert msgspec.json.schema_components(types, ref_template=ref_template) == (
+        schemas,
+        components,
+    )
+
+
+def test_component_names_collide_with_reserved_suffix():
+    first = msgspec.defstruct("Response", [("value", int)])
+    second = msgspec.defstruct("Response", [("value", str)])
+    # A normal class in the same module already needs the generated suffix.
+    third = msgspec.defstruct("Response_2", [("value", bool)])
+    fourth = msgspec.defstruct("Response_2", [("value", float)])
+    types = [first, second, third, fourth]
+    schemas, components = msgspec.json.schema_components(types)
+    assert len(components) == 4
+    assert len({schema["$ref"] for schema in schemas}) == 4
+    for schema, expected in zip(schemas, ["integer", "string", "boolean", "number"]):
+        name = schema["$ref"].rsplit("/", 1)[1]
+        assert components[name]["properties"]["value"] == {"type": expected}
+    assert schemas[2]["$ref"] == f"#/$defs/{third.__module__}.Response_2"
+
+
+def test_component_names_collide_recursive_union():
+    source = """
+    import msgspec
+    ResponseA = msgspec.defstruct(
+        "Response", [("value", int), ("child", "ResponseA | None", None)], tag="a"
+    )
+    ResponseB = msgspec.defstruct(
+        "Response", [("value", str), ("child", "ResponseB | None", None)], tag="b"
+    )
+    """
+    with temp_module(source) as mod:
+        typ = mod.ResponseA | mod.ResponseB
+        schema = msgspec.json.schema(typ)
+        refs = [item["$ref"] for item in schema["anyOf"]]
+        assert len(set(refs)) == 2
+        assert len(schema["$defs"]) == 2
+        for cls, tag, value, ref in zip(
+            [mod.ResponseA, mod.ResponseB], ["a", "b"], [1, "ok"], refs
+        ):
+            obj = cls(value, cls(value))
+            assert msgspec.json.decode(msgspec.json.encode(obj), type=typ) == obj
+            component = schema["$defs"][ref.rsplit("/", 1)[1]]
+            assert component["properties"]["type"] == {"enum": [tag]}
+            assert component["properties"]["child"]["anyOf"] == [
+                {"$ref": ref},
+                {"type": "null"},
+            ]
+            assert schema["discriminator"]["mapping"][tag] == ref
+
+
 def test_schema_components_collects_subtypes():
     class ExEnum(enum.Enum):
         A = 1
 
     class ExStruct(msgspec.Struct):
-        b: Union[Set[FrozenSet[ExEnum]], int]
+        b: set[frozenset[ExEnum]] | int
 
     class ExDict(TypedDict):
-        c: Tuple[ExStruct, ...]
+        c: tuple[ExStruct, ...]
 
     class ExTuple(NamedTuple):
-        d: List[ExDict]
+        d: list[ExDict]
 
     @dataclass
     class ExDataclass:
-        e: List[ExTuple]
+        e: list[ExTuple]
 
-    (s,), components = msgspec.json.schema_components([Dict[str, ExDataclass]])
+    (s,), components = msgspec.json.schema_components([dict[str, ExDataclass]])
 
     r1 = {"$ref": "#/$defs/ExEnum"}
     r2 = {"$ref": "#/$defs/ExStruct"}
@@ -1209,7 +2054,15 @@ def test_schema_components_collects_subtypes():
             "properties": {
                 "b": {
                     "anyOf": [
-                        {"items": {"items": r1, "type": "array"}, "type": "array"},
+                        {
+                            "items": {
+                                "items": r1,
+                                "type": "array",
+                                "uniqueItems": True,
+                            },
+                            "type": "array",
+                            "uniqueItems": True,
+                        },
                         {"type": "integer"},
                     ]
                 }
@@ -1290,3 +2143,91 @@ def test_multiline_docstring():
             }
         },
     }
+
+
+def test_multiline_docstring_summary_on_first_line():
+    class Example(msgspec.Struct):
+        pass
+
+    # A docstring as Python 3.12 and older store it: the compiler keeps the
+    # indentation of every line but the first
+    Example.__doc__ = "Summary line.\n\n    More **details**.\n    "
+
+    assert msgspec.json.schema(Example)["$defs"]["Example"]["description"] == (
+        "Summary line.\n\nMore **details**."
+    )
+
+
+@pytest.mark.parametrize(
+    "doc, expected",
+    [
+        # Only whitespace: no description
+        ("   \n    ", None),
+        # Closing quotes indented deeper than the text
+        ("Summary.\n\nMore.\n  ", "Summary.\n\nMore."),
+        # A continuation line at column 0
+        ("Summary.\nNot indented.\n    ", "Summary.\nNot indented."),
+        ("Summary.\n\n\tMore\ttext.\n\t", "Summary.\n\nMore    text."),
+    ],
+)
+def test_docstring_trailing_whitespace_only_line(doc, expected):
+    class Example(msgspec.Struct):
+        pass
+
+    Example.__doc__ = doc
+
+    out = msgspec.json.schema(Example)["$defs"]["Example"]
+    assert out.get("description") == expected
+
+
+def test_docstring_nonstandard_indentation():
+    import inspect
+
+    class Example(msgspec.Struct):
+        pass
+
+    Example.__doc__ = "\u00a0Summary.\n\n  \u2003More details.\n"
+    expected = inspect.cleandoc(textwrap.dedent(Example.__doc__))
+    assert msgspec.json.schema(Example)["$defs"]["Example"]["description"] == expected
+
+
+@pytest.mark.skipif(
+    not getattr(subprocess, "_can_fork_exec", True),
+    reason="subprocess support required",
+)
+def test_docstring_schema_does_not_import_inspect():
+    script = textwrap.dedent(
+        r"""
+        import importlib.util
+        import os
+        import sys
+
+        assert "inspect" not in sys.modules
+        spec = importlib.util.spec_from_file_location(
+            "msgspec", sys.argv[1],
+            submodule_search_locations=[os.path.dirname(sys.argv[1])],
+        )
+        msgspec = importlib.util.module_from_spec(spec)
+        sys.modules["msgspec"] = msgspec
+        spec.loader.exec_module(msgspec)
+        assert "inspect" not in sys.modules
+
+        class Example(msgspec.Struct):
+            x: int
+
+        for doc, expected in [
+            ("Summary.\n\n\tMore.\n", "Summary.\n\nMore."),
+            ("Summary.\n\n    More\u00a0details: \u2603.", "Summary.\n\nMore\u00a0details: \u2603."),
+        ]:
+            Example.__doc__ = doc
+            assert msgspec.json.schema(Example)["$defs"]["Example"]["description"] == expected
+        assert "inspect" not in sys.modules
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script, msgspec.__file__],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

@@ -2,24 +2,35 @@ import base64
 import datetime
 import decimal
 import enum
+import gc
 import os
 import sys
 import uuid
 import weakref
 from dataclasses import dataclass, make_dataclass
-from typing import Any, NamedTuple, Union
+from typing import Any, NamedTuple
 
 import pytest
 
 from msgspec import UNSET, Struct, UnsetType, defstruct, to_builtins
 
-PY310 = sys.version_info[:2] >= (3, 10)
+from .utils import (
+    CustomRow,
+    DescriptorRow,
+    emscripten_stack_limited,
+    py315_or_later_only,
+)
+
+if sys.version_info >= (3, 15):
+    # This is needed for `ruff` to recognize `frozendict` name
+    # and to not raise `F821`:
+    from builtins import frozendict
+
 PY311 = sys.version_info[:2] >= (3, 11)
 
-py310_plus = pytest.mark.skipif(not PY310, reason="3.10+ only")
 py311_plus = pytest.mark.skipif(not PY311, reason="3.11+ only")
 
-slots_params = [False, pytest.param(True, marks=[py310_plus])]
+slots_params = [False, True]
 
 
 class FruitInt(enum.IntEnum):
@@ -51,6 +62,75 @@ class Bad:
 
 
 class TestToBuiltins:
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_dataclass_partial_values_released(self, order):
+        class Payload(list):
+            pass
+
+        class Leaf:
+            pass
+
+        leaf = Leaf()
+        first = Payload([leaf])
+        first_ref = weakref.ref(first)
+        leaf_ref = weakref.ref(leaf)
+        error = RuntimeError("field failure")
+        row = DescriptorRow(first, error)
+        with pytest.raises(RuntimeError) as caught:
+            to_builtins(row, order=order, builtin_types=(Leaf,))
+        assert caught.value is error
+        # Tracebacks retain the call's frame and its arguments until cleared.
+        error.__traceback__ = None
+        del caught, error, row, first, leaf
+        gc.collect()
+        assert first_ref() is None
+        assert leaf_ref() is None
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize(
+        "error_type", [ValueError, RuntimeError, MemoryError, KeyboardInterrupt]
+    )
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_dataclass_field_exception_identity(self, row_type, error_type, order):
+        error = error_type("field access failed")
+        row = row_type([1, 2], error)
+        with pytest.raises(error_type) as caught:
+            to_builtins(row, order=order)
+        assert caught.value is error
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_dataclass_attribute_error_key_error_and_unset_still_omitted(
+        self, row_type, order
+    ):
+        for value in [AttributeError("missing"), KeyError("missing"), UNSET]:
+            assert to_builtins(row_type(1, value), order=order) == {
+                "first": 1,
+                "last": 3,
+            }
+
+    @pytest.mark.parametrize("slots", [False, True])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_dataclass_deleted_fields_still_omitted(self, slots, order):
+        row_type = make_dataclass(
+            "DeletedRow", [("first", int), ("value", int)], slots=slots
+        )
+        row = row_type(1, 2)
+        del row.value
+        assert to_builtins(row, order=order) == {"first": 1}
+
+    @pytest.mark.parametrize("row_type", [DescriptorRow, CustomRow])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_dataclass_key_error_subclass_compatibility(self, row_type, order):
+
+        class MissingKey(KeyError):
+            pass
+
+        assert to_builtins(row_type(1, MissingKey("missing")), order=order) == {
+            "first": 1,
+            "last": 3,
+        }
+
     def test_to_builtins_bad_calls(self):
         with pytest.raises(TypeError):
             to_builtins()
@@ -75,6 +155,7 @@ class TestToBuiltins:
         assert to_builtins(1, enc_hook=None) == 1
 
     @pytest.mark.parametrize("case", [1, 2, 3, 4, 5])
+    @emscripten_stack_limited
     def test_to_builtins_recursive(self, case):
         if case == 1:
             o = []
@@ -299,9 +380,146 @@ class TestToBuiltins:
         assert to_builtins({FruitInt.BANANA: 1}, str_keys=True) == {"2": 1}
         assert to_builtins({2: 1}, str_keys=True) == {"2": 1}
 
+    def test_dict_str_keys_builtin_types(self):
+        """With `str_keys`, keys of a type in `builtin_types` still become strings"""
+        builtin_types = (datetime.datetime, datetime.date, datetime.time)
+        msg = {
+            datetime.datetime(2022, 1, 2, 3, 4, 5): 1,
+            datetime.date(2022, 1, 2): 2,
+            datetime.time(12, 34): 3,
+        }
+        res = to_builtins(msg, builtin_types=builtin_types, str_keys=True)
+        assert res == {"2022-01-02T03:04:05": 1, "2022-01-02": 2, "12:34:00": 3}
+
+        # Values are still passed through unchanged
+        dt = datetime.datetime(2022, 1, 2, 3, 4, 5)
+        res = to_builtins({"x": dt}, builtin_types=builtin_types, str_keys=True)
+        assert res["x"] is dt
+
     def test_dict_sequence_keys(self):
         msg = {frozenset([1, 2]): 1}
         assert to_builtins(msg) == {(1, 2): 1}
+
+        with pytest.raises(
+            TypeError,
+            match="Only dicts with str-like or number-like keys are supported",
+        ):
+            to_builtins(msg, str_keys=True)
+
+    def check_non_frozen(self, val, expected):
+        assert type(val) is dict
+        assert type(expected) is dict
+        assert val == expected
+
+    def check_frozen(self, val, expected):
+        assert type(val) is frozendict
+        assert type(expected) is frozendict
+        assert val == expected
+
+    @py315_or_later_only
+    @pytest.mark.parametrize("subclass", [False, True])
+    def test_frozendict(self, subclass):
+        if subclass:
+
+            class in_type(frozendict):
+                pass
+
+        else:
+            in_type = frozendict
+
+        raw = {FruitStr.BANANA: 1, "b": [FruitInt.APPLE], 3: "three"}
+        msg = in_type(raw)
+
+        res = to_builtins(msg)
+        self.check_non_frozen(res, {"banana": 1, "b": [-1], 3: "three"})
+        assert res is not msg
+
+        self.check_frozen(
+            to_builtins(msg, builtin_types=[frozendict]),
+            frozendict({"banana": 1, "b": [-1], 3: "three"}),
+        )
+        self.check_non_frozen(
+            to_builtins(raw, builtin_types=[frozendict]),
+            {"banana": 1, "b": [-1], 3: "three"},
+        )
+
+        self.check_non_frozen(to_builtins(in_type()), {})
+        self.check_frozen(
+            to_builtins(in_type(), builtin_types=[frozendict]),
+            frozendict(),
+        )
+
+    @py315_or_later_only
+    def test_frozendict_builtin_types(self):
+        msg = to_builtins(frozendict({"test": 1}), builtin_types=(frozendict,))
+        assert type(msg) is frozendict
+        assert msg == frozendict({"test": 1})
+
+        msg = to_builtins(
+            frozendict(
+                {
+                    "test": frozendict({1: "a"}),
+                    FruitStr.BANANA: 1,
+                    "b": [FruitInt.APPLE],
+                }
+            ),
+            builtin_types=(frozendict,),
+        )
+        assert type(msg) is frozendict
+        assert type(msg["test"]) is frozendict
+        assert type(list(msg.keys())[1]) is str
+        assert msg == frozendict(
+            {
+                "test": frozendict({1: "a"}),
+                "banana": 1,
+                "b": [-1],
+            }
+        )
+
+    @py315_or_later_only
+    def test_frozendict_str_subclass_key(self):
+        class mystr(str):
+            pass
+
+        msg = to_builtins(frozendict({mystr("test"): 1}))
+        self.check_non_frozen(msg, {"test": 1})
+        assert type(list(msg.keys())[0]) is str
+
+    @py315_or_later_only
+    def test_frozendict_unsupported_key(self):
+        msg = frozendict({Bad(): 1})
+        with pytest.raises(TypeError, match="Encoding objects of type Bad"):
+            to_builtins(msg)
+
+    @py315_or_later_only
+    def test_frozendict_unsupported_value(self):
+        msg = frozendict({"x": Bad()})
+        with pytest.raises(TypeError, match="Encoding objects of type Bad"):
+            to_builtins(msg)
+
+    @py315_or_later_only
+    def test_frozendict_str_keys(self):
+        self.check_non_frozen(
+            to_builtins(frozendict({FruitStr.BANANA: 1}), str_keys=True),
+            {"banana": 1},
+        )
+        self.check_non_frozen(
+            to_builtins(frozendict({"banana": 1}), str_keys=True),
+            {"banana": 1},
+        )
+        self.check_non_frozen(
+            to_builtins(frozendict({FruitInt.BANANA: 1}), str_keys=True),
+            {"2": 1},
+        )
+        self.check_non_frozen(
+            to_builtins(frozendict({2: 1}), str_keys=True),
+            {"2": 1},
+        )
+
+    @py315_or_later_only
+    def test_frozendict_sequence_keys(self):
+        msg = frozendict({frozenset([1, 2]): 1})
+        self.check_non_frozen(to_builtins(msg), {(1, 2): 1})
 
         with pytest.raises(
             TypeError,
@@ -348,6 +566,27 @@ class TestToBuiltins:
         sol = {("Ex", 1, -1) if tagged else (1, -1): "abc"}
         assert to_builtins(msg) == sol
 
+    @pytest.mark.parametrize("tagged", [False, True])
+    @pytest.mark.parametrize("is_key", [False, True])
+    @pytest.mark.parametrize("error", [False, True])
+    def test_struct_array_field_refcounts(self, tagged, is_key, error):
+        class Ex(Struct, array_like=True, tag=tagged, frozen=True):
+            x: Any
+            y: Any
+
+        value = float("1.5")
+        obj = Ex((value,), Bad() if error else value)
+        msg = {obj: None} if is_key else obj
+        count = sys.getrefcount(value)
+
+        if error:
+            with pytest.raises(TypeError, match="Encoding objects of type Bad"):
+                to_builtins(msg)
+        else:
+            to_builtins(msg)
+
+        assert sys.getrefcount(value) == count
+
     @pytest.mark.parametrize("array_like", [False, True])
     def test_struct_unsupported_value(self, array_like):
         class Ex(Struct):
@@ -382,6 +621,24 @@ class TestToBuiltins:
             delattr(x, key)
             del sol[key]
             assert to_builtins(x) == sol
+
+    def test_dataclass_dict_key_eq_error(self):
+        class Key:
+            def __hash__(self):
+                return hash("x")  # matches the field name
+
+            def __eq__(self, other):
+                raise RuntimeError("eq failed")
+
+        @dataclass
+        class Ex:
+            x: int
+
+        obj = Ex(1)
+        obj.__dict__ = {Key(): 2}
+
+        with pytest.raises(RuntimeError, match="eq failed"):
+            to_builtins(obj)
 
     @pytest.mark.parametrize("slots_base", slots_params)
     @pytest.mark.parametrize("slots", slots_params)
@@ -467,23 +724,23 @@ class TestToBuiltins:
         if kind == "struct":
 
             class Ex(Struct):
-                x: Union[int, UnsetType]
-                y: Union[int, UnsetType]
+                x: int | UnsetType
+                y: int | UnsetType
 
         elif kind == "dataclass":
 
             @dataclass
             class Ex:
-                x: Union[int, UnsetType]
-                y: Union[int, UnsetType]
+                x: int | UnsetType
+                y: int | UnsetType
 
         elif kind == "attrs":
             attrs = pytest.importorskip("attrs")
 
             @attrs.define
             class Ex:
-                x: Union[int, UnsetType]
-                y: Union[int, UnsetType]
+                x: int | UnsetType
+                y: int | UnsetType
 
         res = to_builtins(Ex(1, UNSET))
         assert res == {"x": 1}
@@ -530,9 +787,9 @@ class TestOrder:
             to_builtins(1, order="bad")
 
     @staticmethod
-    def assert_eq(left, right):
+    def assert_eq(left, right, typ=dict):
         assert left == right
-        if isinstance(left, dict):
+        if isinstance(left, typ):
             assert list(left) == list(right)
 
     @pytest.mark.parametrize("msg", [{}, {"y": 1, "x": 2, "z": 3}])
@@ -549,6 +806,16 @@ class TestOrder:
     def test_order_dict_unsortable(self):
         with pytest.raises(TypeError):
             to_builtins({"x": 1, 1: 2}, order="deterministic")
+
+    @py315_or_later_only
+    @pytest.mark.parametrize("msg", [{}, {"y": 1, "x": 2, "z": 3}])
+    @pytest.mark.parametrize("order", [None, "deterministic", "sorted"])
+    def test_frozendict_builtin_types_sorted(self, msg, order):
+        msg = frozendict(msg)
+        res = to_builtins(msg, builtin_types=[frozendict], order=order)
+        sol = frozendict(sorted(msg.items())) if order else msg
+        self.assert_eq(res, sol)
+        assert type(res) is frozendict
 
     @pytest.mark.parametrize("typ", [set, frozenset])
     @pytest.mark.parametrize("order", ["deterministic", "sorted"])
@@ -607,21 +874,21 @@ class TestOrder:
         if kind == "struct":
 
             class Ex(Struct):
-                z: Union[int, UnsetType] = UNSET
-                x: Union[int, UnsetType] = UNSET
+                z: int | UnsetType = UNSET
+                x: int | UnsetType = UNSET
         elif kind == "dataclass":
 
             @dataclass
             class Ex:
-                z: Union[int, UnsetType] = UNSET
-                x: Union[int, UnsetType] = UNSET
+                z: int | UnsetType = UNSET
+                x: int | UnsetType = UNSET
         else:
             attrs = pytest.importorskip("attrs")
 
             @attrs.define(slots=(kind == "attrs"))
             class Ex:
-                z: Union[int, UnsetType] = UNSET
-                x: Union[int, UnsetType] = UNSET
+                z: int | UnsetType = UNSET
+                x: int | UnsetType = UNSET
 
         res = to_builtins(Ex(), order="sorted")
         self.assert_eq(res, {})
@@ -654,3 +921,17 @@ class TestOrder:
 
         res = to_builtins(Ex(0, 1), order="sorted")
         self.assert_eq(res, {"x": 1, "y": 2, "z": 0})
+
+    @pytest.mark.parametrize("fail_on_call", [2, 3, 4])
+    def test_sorted_dict_key_hash_error(self, fail_on_call):
+        class Key:
+            calls = 0
+
+            def __hash__(self):
+                Key.calls += 1
+                if Key.calls == fail_on_call:
+                    raise ValueError("hash failed")
+                return 123
+
+        with pytest.raises(ValueError, match="hash failed"):
+            to_builtins({Key(): 1}, builtin_types=(Key,), order="sorted")

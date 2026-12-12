@@ -62,7 +62,7 @@ def encode(
     obj: Any,
     *,
     enc_hook: Callable[[Any], Any] | None = None,
-    order: Literal[None, "deterministic", "sorted"] = None,
+    order: Literal["deterministic", "sorted"] | None = None,
 ) -> bytes:
     """Serialize an object as TOML.
 
@@ -79,8 +79,9 @@ def encode(
 
         - ``None``: All objects are encoded in the most efficient manner
           matching their in-memory representations. The default.
-        - `'deterministic'`: Unordered collections (sets, dicts) are sorted to
-          ensure a consistent output between runs. Useful when
+        - `'deterministic'`: Dict keys and set elements are sorted so that
+          values which compare equal produce identical encoded output,
+          regardless of insertion or iteration order. Useful when
           comparison/hashing of the encoded binary output is necessary.
         - `'sorted'`: Like `'deterministic'`, but *all* object-like types
           (structs, dataclasses, ...) are also sorted by field name before
@@ -104,31 +105,24 @@ def encode(
         enc_hook=enc_hook,
         order=order,
     )
+    if not isinstance(msg, dict):
+        raise TypeError(
+            f"TOML documents must be tables, got an object of type {type(obj).__name__}"
+        )
     return toml.dumps(msg).encode("utf-8")
 
 
-T = TypeVar("T")
+_T = TypeVar("_T")
 
 
 @overload
 def decode(
     buf: Buffer | str,
     *,
+    type: type[_T],
     strict: bool = True,
-    dec_hook: Callable[[type, Any], Any] | None = None,
-) -> Any:
-    pass
-
-
-@overload
-def decode(
-    buf: Buffer | str,
-    *,
-    type: type[T] = ...,
-    strict: bool = True,
-    dec_hook: Callable[[type, Any], Any] | None = None,
-) -> T:
-    pass
+    dec_hook: Callable[[type[Any], Any], Any] | None = None,
+) -> _T: ...
 
 
 @overload
@@ -137,12 +131,17 @@ def decode(
     *,
     type: Any = ...,
     strict: bool = True,
-    dec_hook: Callable[[type, Any], Any] | None = None,
+    dec_hook: Callable[[type[Any], Any], Any] | None = None,
+) -> Any: ...
+
+
+def decode(
+    buf: Buffer | str,
+    *,
+    type: Any = Any,
+    strict: bool = True,
+    dec_hook: Callable[[type[Any], Any], Any] | None = None,
 ) -> Any:
-    pass
-
-
-def decode(buf, *, type=Any, strict=True, dec_hook=None):
     """Deserialize an object from TOML.
 
     Parameters
@@ -175,16 +174,16 @@ def decode(buf, *, type=Any, strict=True, dec_hook=None):
     encode
     """
     toml = _import_tomllib()
-    if isinstance(buf, str):
-        str_buf = buf
-    elif isinstance(buf, (bytes, bytearray)):
-        str_buf = buf.decode("utf-8")
-    else:
-        # call `memoryview` first, since `bytes(1)` is actually valid
-        str_buf = bytes(memoryview(buf)).decode("utf-8")
     try:
+        if isinstance(buf, str):
+            str_buf = buf
+        elif isinstance(buf, (bytes, bytearray)):
+            str_buf = buf.decode("utf-8")
+        else:
+            # call `memoryview` first, since `bytes(1)` is actually valid
+            str_buf = bytes(memoryview(buf)).decode("utf-8")
         obj = toml.loads(str_buf)
-    except toml.TOMLDecodeError as exc:
+    except (toml.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise _DecodeError(str(exc)) from None
 
     if type is Any:
