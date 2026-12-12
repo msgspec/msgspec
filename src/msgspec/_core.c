@@ -9170,6 +9170,9 @@ TypedDictInfo_Convert(PyObject *obj, TypeBuild *build) {
     Py_ssize_t pos = 0, i = 0;
     PyObject *key, *val;
     while (PyDict_Next(annotations, &pos, &key, &val)) {
+        /* Cache UTF-8 representation once so lookups can use the fast path */
+        Py_ssize_t key_size;
+        if (unicode_str_and_size(key, &key_size) == NULL) goto cleanup;
         TypeNode *type = TypeNode_Convert_inner(val, build);
         if (type == NULL) goto cleanup;
         Py_INCREF(key);
@@ -9371,6 +9374,10 @@ DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
     /* Traverse fields and initialize DataclassInfo */
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *field = PyTuple_GET_ITEM(fields, i);
+        PyObject *key = PyTuple_GET_ITEM(field, 0);
+        /* Cache UTF-8 representation once so lookups and encoding can use the fast path */
+        Py_ssize_t key_size;
+        if (unicode_str_and_size(key, &key_size) == NULL) goto cleanup;
         TypeNode *type = TypeNode_Convert_inner(PyTuple_GET_ITEM(field, 1), build);
         if (type == NULL) goto cleanup;
         /* If field has a default factory, set extra flag bit */
@@ -9378,8 +9385,8 @@ DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
         if (has_df == -1) goto cleanup;
         if (has_df) type->types |= MS_EXTRA_FLAG;
         info->fields[i].type = type;
-        info->fields[i].key = PyTuple_GET_ITEM(field, 0);
-        Py_INCREF(info->fields[i].key);
+        info->fields[i].key = key;
+        Py_INCREF(key);
     }
 
     succeeded = true;
@@ -10416,7 +10423,7 @@ enum typed_source {
 
 static MS_INLINE enum typed_source
 typed_source_of(PyObject *obj) {
-    if (PyDict_Check(obj)) return TYPED_SOURCE_DICT;
+    if (ms_is_any_dict(obj)) return TYPED_SOURCE_DICT;
     if (PyMapping_Check(obj) && !PyList_Check(obj) && !PyTuple_Check(obj)) {
         return TYPED_SOURCE_MAPPING;
     }
@@ -10583,7 +10590,7 @@ TypedFields_FromStructUnion(MsgspecState *mod, PyObject *obj, TypeNode *type) {
             }
         }
     }
-    else if (PyLong_Check(tag)) {
+    else if (PyLong_Check(tag) && !PyBool_Check(tag)) {
         int overflow;
         long long val = PyLong_AsLongLongAndOverflow(tag, &overflow);
         if (!overflow && !(val == -1 && PyErr_Occurred())) {
@@ -10664,7 +10671,7 @@ TypedFields_FromTypedDict(MsgspecState *mod, PyObject *obj, TypedDictInfo *info)
     if (out == NULL) return NULL;
     out->is_typeddict = true;
 
-    if (PyDict_Check(obj)) {
+    if (ms_is_any_dict(obj)) {
         PyObject *key, *val;
         Py_ssize_t pos = 0, hint = 0;
         int err = 0;
@@ -10749,10 +10756,10 @@ TypedFields_FromValue(
     }
     enum typed_source source = typed_source_of(obj);
     if (source == TYPED_SOURCE_OBJECT && !from_attributes) return NULL;
-    if (t & (MS_TYPE_STRUCT | MS_TYPE_STRUCT_ARRAY)) {
+    if (t & MS_TYPE_STRUCT) {
         return TypedFields_FromStruct(mod, obj, TypeNode_get_struct_info(type));
     }
-    if (t & (MS_TYPE_STRUCT_UNION | MS_TYPE_STRUCT_ARRAY_UNION)) {
+    if (t & MS_TYPE_STRUCT_UNION) {
         return TypedFields_FromStructUnion(mod, obj, type);
     }
     if (t & MS_TYPE_DATACLASS) {
@@ -10760,6 +10767,14 @@ TypedFields_FromValue(
     }
     if ((t & MS_TYPE_TYPEDDICT) && source != TYPED_SOURCE_OBJECT) {
         return TypedFields_FromTypedDict(mod, obj, TypeNode_get_typeddict_info(type));
+    }
+    if (from_attributes) {
+        if (t & MS_TYPE_STRUCT_ARRAY) {
+            return TypedFields_FromStruct(mod, obj, TypeNode_get_struct_info(type));
+        }
+        if (t & MS_TYPE_STRUCT_ARRAY_UNION) {
+            return TypedFields_FromStructUnion(mod, obj, type);
+        }
     }
     return NULL;
 }
@@ -11008,7 +11023,6 @@ encoder_encode_into_common(
 
     /* Setup buffer */
     PyObject *type_owner = self->type_owner;
-    Py_XINCREF(type_owner);
     EncoderState state = {
         .mod = self->mod,
         .enc_hook = self->enc_hook,
@@ -11026,7 +11040,12 @@ encoder_encode_into_common(
         .resize_buffer = ms_resize_bytearray
     };
 
+    Py_XINCREF(type_owner);
+    Py_XINCREF(state.enc_hook);
+    Py_XINCREF(state.decimal_callable);
     int status = encode(&state, obj);
+    Py_XDECREF(state.decimal_callable);
+    Py_XDECREF(state.enc_hook);
     Py_XDECREF(type_owner);
 
     /* Drop any unused space, also on error, so old contents of an extended
@@ -11082,7 +11101,11 @@ encoder_encode_common(
     state.output_buffer_raw = PyBytes_AS_STRING(state.output_buffer);
 
     Py_XINCREF(type_owner);
+    Py_XINCREF(state.enc_hook);
+    Py_XINCREF(state.decimal_callable);
     int status = encode(&state, args[0]);
+    Py_XDECREF(state.decimal_callable);
+    Py_XDECREF(state.enc_hook);
     Py_XDECREF(type_owner);
     if (status < 0) {
         Py_DECREF(state.output_buffer);
@@ -16596,7 +16619,7 @@ json_encode_typed_fields(EncoderState *self, TypedFields *fields)
     for (Py_ssize_t i = 0; i < fields->size; i++) {
         TypedField *field = &(fields->fields[i]);
         if (!array_like) {
-            if (fields->is_typeddict) {
+            if (fields->is_typeddict || field->type == &typed_tag_type) {
                 if (json_encode_str(self, field->key) < 0) goto cleanup;
             }
             else {
@@ -16928,13 +16951,29 @@ JSONEncoder_encode_lines(Encoder *self, PyObject *const *args, Py_ssize_t nargs)
     if (state.output_buffer == NULL) return NULL;
     state.output_buffer_raw = PyBytes_AS_STRING(state.output_buffer);
     Py_XINCREF(type_owner);
+    Py_XINCREF(state.enc_hook);
+    Py_XINCREF(state.decimal_callable);
 
     PyObject *iter = NULL;
+    PyObject *items = NULL;
     PyObject *input = args[0];
     if (MS_LIKELY(PyList_Check(input))) {
-        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(input); i++) {
-            if (encode_item(&state, PyList_GET_ITEM(input, i)) < 0) goto error;
-            if (ms_write(&state, "\n", 1) < 0) goto error;
+        if (state.type != NULL) {
+            /* Encode a snapshot, since reading fields may run Python code that
+             * resizes the list */
+            items = PyList_AsTuple(input);
+            if (items == NULL) goto error;
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(items); i++) {
+                if (encode_item(&state, PyTuple_GET_ITEM(items, i)) < 0) goto error;
+                if (ms_write(&state, "\n", 1) < 0) goto error;
+            }
+            Py_CLEAR(items);
+        }
+        else {
+            for (Py_ssize_t i = 0; i < PyList_GET_SIZE(input); i++) {
+                if (encode_item(&state, PyList_GET_ITEM(input, i)) < 0) goto error;
+                if (ms_write(&state, "\n", 1) < 0) goto error;
+            }
         }
     }
     else {
@@ -16952,12 +16991,17 @@ JSONEncoder_encode_lines(Encoder *self, PyObject *const *args, Py_ssize_t nargs)
         Py_DECREF(iter);
     }
 
+    Py_XDECREF(state.decimal_callable);
+    Py_XDECREF(state.enc_hook);
     Py_XDECREF(type_owner);
     FAST_BYTES_SHRINK(state.output_buffer, state.output_len);
     return state.output_buffer;
 
 error:
+    Py_XDECREF(state.decimal_callable);
+    Py_XDECREF(state.enc_hook);
     Py_XDECREF(type_owner);
+    Py_XDECREF(items);
     Py_XDECREF(iter);
     Py_DECREF(state.output_buffer);
     return NULL;

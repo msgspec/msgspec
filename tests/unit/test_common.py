@@ -586,6 +586,60 @@ class TestEncodeType:
         with pytest.raises(msgspec.EncodeError, match="Invalid value 'C'"):
             enc.encode({"type": "C"})
 
+    def test_struct_union_int_tag_rejects_bool(self, proto):
+        class A(Struct, tag=1):
+            x: int
+
+        class B(Struct, tag=2):
+            y: int
+
+        enc = proto.Encoder(type=Union[A, B])
+        assert enc.encode({"type": 1, "x": 10}) == proto.encode(A(10))
+        with pytest.raises(msgspec.EncodeError, match="Invalid value True"):
+            enc.encode({"type": True, "x": 10})
+
+    def test_array_like_struct_excluded_from_mappings(self, proto):
+        class Arr(Struct, array_like=True):
+            x: int
+
+        @dataclass
+        class DC:
+            a: int
+
+        class TD(TypedDict):
+            a: int
+
+        # Without from_attributes, dicts do not match array_like structs
+        assert proto.Encoder(Arr).encode({"x": 1}) == proto.encode({"x": 1})
+        assert proto.Encoder(Union[DC, Arr]).encode(
+            {"a": 1, "extra": 2}
+        ) == proto.encode(DC(1))
+        assert proto.Encoder(Union[TD, Arr]).encode(
+            {"a": 1, "extra": 2}
+        ) == proto.encode({"a": 1})
+
+        # With from_attributes=True, non-mapping objects still match array_like structs
+        class Plain:
+            x = 1
+
+        assert proto.Encoder(Arr, from_attributes=True).encode(Plain()) == proto.encode(
+            Arr(1)
+        )
+        assert proto.Encoder(Union[DC, Arr], from_attributes=True).encode(
+            {"a": 1, "extra": 2}
+        ) == proto.encode(DC(1))
+
+    def test_non_ascii_field_names(self, proto):
+        name = "".join(["a", chr(0xE9)])
+        DC = dataclass(type("DC", (), {"__annotations__": {name: int}}))
+        assert proto.Encoder(DC).encode(DC(**{name: 1})) == proto.encode({name: 1})
+
+        td_name = "".join(["b", chr(0xE9)])
+        TD = TypedDict("TD", {td_name: int})
+        assert proto.Encoder(TD).encode(
+            {"".join(["b", chr(0xE9)]): 1, "extra": 2}
+        ) == proto.encode({td_name: 1})
+
     @pytest.mark.parametrize("msg", [None, 1, "hello", b"x"])
     def test_plain_values_pass_through(self, proto, msg):
         typ = Union[self.Item, None] if msg is None else self.Item
@@ -660,6 +714,26 @@ class TestEncodeType:
         enc = proto.Encoder(type=dict[str, self.Item])
         msg = frozendict({"a": self.priv(1)})  # noqa: F821
         assert enc.encode(msg) == proto.encode({"a": self.item(1)})
+
+        class TD(TypedDict):
+            a: int
+            b: int
+
+        fd = frozendict({"b": 2, "a": 1, "extra": 3})  # noqa: F821
+        assert proto.Encoder(TD).encode(fd) == proto.encode({"b": 2, "a": 1})
+
+        class Ex(Struct, rename="camel"):
+            first_name: str
+            items: int
+
+        fd2 = frozendict({"firstName": "alice", "items": 1, "extra": 2})  # noqa: F821
+        assert proto.Encoder(Ex).encode(fd2) == proto.encode(Ex("alice", 1))
+        with pytest.raises(
+            msgspec.EncodeError, match="missing required field `firstName`"
+        ):
+            proto.Encoder(Ex).encode(
+                frozendict({"first_name": "alice", "items": 1})  # noqa: F821
+            )
 
     def test_list_resized_while_reading_fields(self, proto):
         msg = []
@@ -748,6 +822,44 @@ class TestEncodeType:
         assert out == proto.encode([self.item(1), self.item(2)])
         assert enc.type is int
 
+    def test_reinit_while_encoding_preserves_callables(self, proto):
+        class Custom:
+            pass
+
+        class Box(Struct):
+            id: int
+            custom: Any
+            amount: Any
+
+        class Reinits(_AttrMapping):
+            @property
+            def id(self):
+                enc.__init__(type=int)
+                gc.collect()
+                return 1
+
+            custom = Custom()
+            amount = decimal.Decimal("1.5")
+
+        enc = proto.Encoder(
+            Box,
+            enc_hook=lambda x: "hooked",
+            decimal_format=lambda d: f"dec:{d}",
+        )
+        out = enc.encode(Reinits())
+        assert out == proto.encode(Box(1, "hooked", "dec:1.5"))
+        assert enc.enc_hook is None
+        assert enc.decimal_format == "string"
+
+        enc = proto.Encoder(
+            Box,
+            enc_hook=lambda x: "hooked",
+            decimal_format=lambda d: f"dec:{d}",
+        )
+        buf = bytearray()
+        enc.encode_into(Reinits(), buf)
+        assert buf == proto.encode(Box(1, "hooked", "dec:1.5"))
+
     def test_failed_reinit_leaves_type_unchanged(self, proto):
         enc = proto.Encoder(type=self.Item)
         with pytest.raises(TypeError, match="Type '1' is not supported"):
@@ -774,6 +886,40 @@ class TestEncodeTypeJSON:
         TD = TypedDict("TD", {'a"b': int})
         enc = msgspec.json.Encoder(type=TD)
         assert enc.encode({'a"b': 1, "c": 2}) == b'{"a\\"b":1}'
+
+    def test_encode_lines_list_resized_while_reading_fields(self):
+        msg = []
+
+        class Grows(_AttrMapping):
+            @property
+            def id(self):
+                msg.extend([object()] * 1000)
+                return 1
+
+            name = "n1"
+
+        msg.extend([Grows(), Grows()])
+        enc = msgspec.json.Encoder(TestEncodeType.Item)
+        expected = msgspec.json.Encoder().encode_lines(
+            [TestEncodeType.Item(1, "n1"), TestEncodeType.Item(1, "n1")]
+        )
+        assert enc.encode_lines(msg) == expected
+
+    def test_sorted_tag_field_is_escaped_and_non_ascii_safe(self):
+        class Quoted(Struct, tag="a", tag_field='t"f'):
+            x: int
+
+        assert (
+            msgspec.json.encode(Quoted(1), type=Quoted, order="sorted")
+            == b'{"t\\"f":"a","x":1}'
+        )
+
+        tf = "".join(["t", chr(0xE9)])
+        NonAscii = msgspec.defstruct("NonAscii", [("x", int)], tag="a", tag_field=tf)
+        assert (
+            msgspec.json.encode(NonAscii(1), type=NonAscii, order="sorted")
+            == f'{{"{tf}":"a","x":1}}'.encode()
+        )
 
 
 class TestEncoderReinit:
