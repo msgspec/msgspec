@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Accept `ReadOnly` (PEP 705) on `TypedDict` fields, alone or combined with
+  `Required`, `NotRequired` and `Annotated`, instead of raising `TypeError`
+  when building a decoder, converting, inspecting or generating a JSON Schema.
 - Constrain the format of integer dictionary keys in generated JSON Schema
   with a `propertyNames` pattern ({issue}`1340`).
 - Fix structs being left untracked by the garbage collector when `__post_init__`
