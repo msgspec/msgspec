@@ -8421,10 +8421,10 @@ Struct_replace(
         }
     }
 
-    if (Struct_post_init(struct_type, out) < 0) goto error;
-
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_post_init(struct_type, out) < 0) goto error;
+
     return out;
 
 error:
@@ -8692,6 +8692,14 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     if (PyObject_GenericSetAttr(obj, name, value) < 0) {
         return NULL;
     }
+    /* Same as `Struct_setattro_default`: a struct holding only scalars may be
+     * untracked, so start tracking it once it holds a container. */
+    if (
+        MS_OBJECT_IS_GC(obj) &&
+        !MS_IS_TRACKED(obj) &&
+        MS_MAYBE_TRACKED(value)
+    )
+        PyObject_GC_Track(obj);
     Py_RETURN_NONE;
 }
 
@@ -16514,10 +16522,10 @@ mpack_decode_struct_array_inner(
             }
         }
     }
-    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(res))
         PyObject_GC_UnTrack(res);
+    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return res;
 error:
     Py_LeaveRecursiveCall();
@@ -18861,10 +18869,10 @@ json_decode_struct_array_inner(
             should_untrack = !MS_MAYBE_TRACKED(item);
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -22111,10 +22119,10 @@ convert_seq_to_struct_array_inner(
             goto error;
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -22632,11 +22640,11 @@ convert_object_to_struct(
         }
     }
 
+    if (is_gc && should_untrack && MS_IS_TRACKED(out))
+        PyObject_GC_UnTrack(out);
     if (Struct_decode_post_init(struct_type, out, path) < 0) goto error;
 
     Py_LeaveRecursiveCall();
-    if (is_gc && should_untrack && MS_IS_TRACKED(out))
-        PyObject_GC_UnTrack(out);
     return out;
 
 error:
