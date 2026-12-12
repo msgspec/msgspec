@@ -845,6 +845,20 @@ class TestStrings:
         with pytest.raises(msgspec.DecodeError, match="truncated"):
             msgspec.json.decode(raw)
 
+    @pytest.mark.parametrize("length", [0, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33])
+    @pytest.mark.parametrize("with_escape", [False, True])
+    def test_skip_str_short_and_boundary_lengths(self, length, with_escape):
+        """Exercise the 16-byte scalar probe and SIMD handoff boundaries in json_skip_string."""
+
+        class SkipTarget(msgspec.Struct):
+            x: int
+
+        s = "a" * length
+        if with_escape and length > 0:
+            s = s[:-1] + "\n"
+        payload = msgspec.json.encode({"skip": s, "pad": "0123456789abcdef", "x": 42})
+        assert msgspec.json.decode(payload, type=SkipTarget) == SkipTarget(x=42)
+
 
 class TestBinary:
     @pytest.mark.parametrize(

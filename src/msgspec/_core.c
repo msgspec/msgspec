@@ -18049,19 +18049,20 @@ static int
 json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
 
+parse_unicode:
     if (self->input_end - self->input_pos >= 8) {
 #ifdef MS_HAS_SIMD_STR
-    parse_unicode:
-        if (ms_simd_scan_json_unicode(&self->input_pos, self->input_end)) goto parse_unicode_end;
-    parse_unicode_scalar:
-#else
-    parse_unicode:
+        int scalar_chunks = 0;
 #endif
         while (self->input_end - self->input_pos >= 8) {
             repeat8(parse_unicode_pre);
             self->input_pos += 8;
 #ifdef MS_HAS_SIMD_STR
-            if (self->input_end - self->input_pos >= 16) goto parse_unicode;
+            if (++scalar_chunks >= 2 && self->input_end - self->input_pos >= 16) {
+                if (ms_simd_scan_json_unicode(&self->input_pos, self->input_end)) {
+                    goto parse_unicode_end;
+                }
+            }
 #endif
             continue;
             repeat8(parse_unicode_post);
@@ -18127,11 +18128,7 @@ parse_unicode_end:
                 return -1;
             }
         }
-#ifdef MS_HAS_SIMD_STR
-        goto parse_unicode_scalar;
-#else
         goto parse_unicode;
-#endif
     }
     else {
         json_err_invalid(self, "invalid character");
