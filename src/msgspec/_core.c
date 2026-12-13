@@ -15197,7 +15197,7 @@ static int
 json_encode_object(EncoderState *self, PyObject *obj)
 {
     if (MS_UNLIKELY(self->order == ORDER_SORTED)) {
-        return json_encode_and_free_assoclist(self, AssocList_FromObject(obj), false);
+        return json_encode_and_free_assoclist(self, AssocList_FromObject(obj), true);
     }
 
     int status = -1;
@@ -15226,7 +15226,7 @@ json_encode_object(EncoderState *self, PyObject *obj)
                     break;
                 }
                 if (MS_UNLIKELY(*key_buf == '_')) continue;
-                if (MS_UNLIKELY(json_encode_cstr_noescape(self, key_buf, key_len) < 0)) {
+                if (MS_UNLIKELY(json_encode_cstr(self, key_buf, key_len) < 0)) {
                     err = 1;
                     break;
                 }

@@ -4309,6 +4309,21 @@ class TestAttrs:
         sol = proto.encode({"x": 1, "y": 2})
         assert res == sol
 
+    @pytest.mark.parametrize("char", ['"', "\\", "\n", "\x00", "\x1f"])
+    @pytest.mark.parametrize("order", [None, "sorted"])
+    def test_encode_attrs_extra_attribute_name_escaped(self, proto, char, order):
+        @attrs.define(slots=False)
+        class Test:
+            x: int
+
+        name = f"a{char}b"
+        obj = Test(1)
+        setattr(obj, name, 2)
+        res = proto.encode(obj, order=order)
+        sol = proto.encode({"x": 1, name: 2}, order=order)
+        assert res == sol
+        assert proto.decode(res) == {"x": 1, name: 2}
+
     @pytest.mark.parametrize("slots", [False, True])
     def test_decode_attrs(self, proto, slots):
         @attrs.define(slots=slots)
