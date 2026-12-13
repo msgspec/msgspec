@@ -340,7 +340,9 @@ class TestEncoderMisc:
         enc = msgspec.msgpack.Encoder(float_format="float32")
         values = [0.1, -0.1]
         decoded = msgspec.msgpack.decode(enc.encode(values))
-        expected = [struct.unpack(">f", struct.pack(">f", value))[0] for value in values]
+        expected = [
+            struct.unpack(">f", struct.pack(">f", value))[0] for value in values
+        ]
         assert decoded == expected
 
         for value in [1e300, -1e300]:
