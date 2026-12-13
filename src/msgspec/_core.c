@@ -10045,6 +10045,13 @@ Encoder_init(Encoder *self, PyObject *args, PyObject *kwds)
         self->float_format = FLOAT_FORMAT_FLOAT64;
     }
     else {
+        if (Py_TYPE(self) != &Encoder_Type) {
+            PyErr_SetString(
+                PyExc_TypeError,
+                "unexpected keyword argument 'float_format'"
+            );
+            return -1;
+        }
         bool ok = false;
         if (PyUnicode_CheckExact(float_format)) {
             if (PyUnicode_CompareWithASCIIString(float_format, "float64") == 0) {
@@ -10061,13 +10068,6 @@ Encoder_init(Encoder *self, PyObject *args, PyObject *kwds)
                 PyExc_ValueError,
                 "`float_format` must be 'float64' or 'float32', got %R",
                 float_format
-            );
-            return -1;
-        }
-        if (self->float_format == FLOAT_FORMAT_FLOAT32 && Py_TYPE(self) != &Encoder_Type) {
-            PyErr_SetString(
-                PyExc_ValueError,
-                "`float_format` is only supported by the MessagePack encoder"
             );
             return -1;
         }
@@ -10377,6 +10377,13 @@ static PyGetSetDef Encoder_getset[] = {
     {"decimal_format", (getter) Encoder_decimal_format, NULL, NULL, NULL},
     {"uuid_format", (getter) Encoder_uuid_format, NULL, NULL, NULL},
     {"float_format", (getter) Encoder_float_format, NULL, NULL, NULL},
+    {"order", (getter) Encoder_order, NULL, NULL, NULL},
+    {NULL},
+};
+
+static PyGetSetDef JSONEncoder_getset[] = {
+    {"decimal_format", (getter) Encoder_decimal_format, NULL, NULL, NULL},
+    {"uuid_format", (getter) Encoder_uuid_format, NULL, NULL, NULL},
     {"order", (getter) Encoder_order, NULL, NULL, NULL},
     {NULL},
 };
@@ -13069,8 +13076,8 @@ PyDoc_STRVAR(Encoder__doc__,
 "float_format : {'float64', 'float32'}, optional\n"
 "    The MessagePack format to use for encoding `float` values. 'float64'\n"
 "    encodes them as float64 values, 'float32' as float32 values. The\n"
-"    'float32' format is lossy and may overflow to infinity for large\n"
-"    values. Defaults to 'float64'.\n"
+"    'float32' format is lossy; a finite value too large for float32 raises\n"
+"    ``OverflowError``. Defaults to 'float64'.\n"
 "uuid_format : {'canonical', 'hex', 'bytes'}, optional\n"
 "    The format to use for encoding `uuid.UUID` objects. The 'canonical'\n"
 "    and 'hex' formats encode them as strings with and without hyphens\n"
@@ -13230,6 +13237,13 @@ mpack_encode_float(EncoderState *self, PyObject *obj)
     if (self->float_format == FLOAT_FORMAT_FLOAT32) {
         char buf[5];
         float xf = (float)x;
+        if (isinf(xf) && !isinf(x)) {
+            PyErr_SetString(
+                PyExc_OverflowError,
+                "float too large to encode with float_format='float32'"
+            );
+            return -1;
+        }
         uint32_t ux = 0;
         memcpy(&ux, &xf, sizeof(float));
         buf[0] = MP_FLOAT32;
@@ -15512,7 +15526,7 @@ static PyTypeObject JSONEncoder_Type = {
     .tp_init = (initproc)Encoder_init,
     .tp_methods = JSONEncoder_methods,
     .tp_members = Encoder_members,
-    .tp_getset = Encoder_getset,
+    .tp_getset = JSONEncoder_getset,
 };
 
 PyDoc_STRVAR(msgspec_json_encode__doc__,

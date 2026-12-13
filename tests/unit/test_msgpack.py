@@ -334,26 +334,25 @@ class TestEncoderMisc:
         with pytest.raises(ValueError, match="float_format"):
             msgspec.msgpack.Encoder(float_format="float16")
 
-        with pytest.raises(ValueError, match="MessagePack"):
-            msgspec.json.Encoder(float_format="float32")
-
     def test_encode_float_format_lossy(self):
-        # float32 is lossy and overflows to infinity, matching msgpack-python's
-        # use_single_float behavior
+        # float32 is lossy, and a finite value that rounds to infinity raises
+        # OverflowError
         enc = msgspec.msgpack.Encoder(float_format="float32")
-        values = [0.1, 1e300, -1e300]
+        values = [0.1, -0.1]
         decoded = msgspec.msgpack.decode(enc.encode(values))
-
-        expected = []
-        for value in values:
-            try:
-                expected.append(struct.unpack(">f", struct.pack(">f", value))[0])
-            except OverflowError:
-                expected.append(math.copysign(math.inf, value))
-
+        expected = [struct.unpack(">f", struct.pack(">f", value))[0] for value in values]
         assert decoded == expected
-        assert math.isinf(decoded[1])
-        assert math.isinf(decoded[2])
+
+        for value in [1e300, -1e300]:
+            with pytest.raises(OverflowError, match="float32"):
+                enc.encode(value)
+
+        # Explicit infinities and nan are still encodable
+        assert msgspec.msgpack.decode(enc.encode([math.inf, -math.inf])) == [
+            math.inf,
+            -math.inf,
+        ]
+        assert math.isnan(msgspec.msgpack.decode(enc.encode(math.nan)))
 
     @pytest.mark.parametrize("x", [-(2**63) - 1, 2**64])
     def test_encode_integer_limits(self, x):

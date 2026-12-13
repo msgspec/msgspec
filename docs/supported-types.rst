@@ -177,8 +177,9 @@ accurately roundtrip any IEEE754 64 bit floating point value.
 
 For ``msgspec.msgpack``, floats are encoded as float64 by default. Creating an
 encoder with ``float_format="float32"`` writes them as float32 instead, which
-halves the encoded size at the cost of precision; values too large for float32
-encode as infinity.
+shrinks each encoded float from 9 bytes to 5 (including the type marker) at the
+cost of precision. A finite value too large for float32 raises
+``OverflowError``; explicit infinities are still encodable.
 
 .. code-block:: python
 

@@ -197,6 +197,17 @@ class TestEncoderMisc:
         ):
             enc.encode(Foo())
 
+    def test_encode_float_format_msgpack_only(self):
+        # `float_format` is specific to the MessagePack encoder
+        enc = msgspec.json.Encoder()
+        assert not hasattr(enc, "float_format")
+
+        with pytest.raises(TypeError, match="float_format"):
+            msgspec.json.Encoder(float_format="float64")
+
+        with pytest.raises(TypeError, match="float_format"):
+            msgspec.json.Encoder(float_format="float32")
+
     def test_encode_enc_hook(self):
         unsupported = object()
 
