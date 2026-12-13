@@ -1091,9 +1091,8 @@ always include every field, so ``UNSET`` values appear in their output
 unchanged - see :ref:`to-builtins-vs-asdict`.
 
 A struct with ``array_like=True`` encodes as an array, and decoding assigns the
-array's items to fields by position. `msgspec.json.encode` and
-`msgspec.msgpack.encode` therefore omit only the ``UNSET`` fields at the end of
-such a struct. An ``UNSET`` field followed by a set field raises a
+array's items to fields by position, so only the ``UNSET`` fields at the end of
+such a struct are omitted. An ``UNSET`` field followed by a set field raises a
 ``TypeError``, because omitting it would shift the later values into the wrong
 fields.
 

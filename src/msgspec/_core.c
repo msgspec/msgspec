@@ -21049,6 +21049,7 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
 
     if (struct_type->array_like == OPT_TRUE) {
         Py_ssize_t tagged = (tag_value != NULL);
+        nfields = Struct_array_like_len(obj, nfields);
         Py_ssize_t size = nfields + tagged;
         if (is_key) {
             out = PyTuple_New(size);
@@ -21068,7 +21069,7 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
             }
         }
         for (Py_ssize_t i = 0; i < nfields; i++) {
-            PyObject *val = Struct_get_index(obj, i);
+            PyObject *val = Struct_array_like_get_index(obj, i);
             if (val == NULL) goto cleanup;
             PyObject *val2 = to_builtins(self, val, is_key);
             if (val2 == NULL) goto cleanup;
