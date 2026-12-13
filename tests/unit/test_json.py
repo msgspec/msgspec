@@ -3432,3 +3432,14 @@ class TestFormat:
     def test_format_malformed(self, msg, err):
         with pytest.raises(msgspec.DecodeError, match=err):
             msgspec.json.format(msg)
+
+    @pytest.mark.parametrize("msg", [b"[1]", b'{"a":1}', b"[[1]]"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, sys.maxsize - 1, sys.maxsize - 2])
+    def test_format_large_indent_overflow(self, msg, indent):
+        with pytest.raises((MemoryError, OverflowError)):
+            msgspec.json.format(msg, indent=indent)
+
+    @pytest.mark.parametrize("msg", [b"[]", b"{}"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, -sys.maxsize - 1])
+    def test_format_extreme_indent_empty_containers(self, msg, indent):
+        assert msgspec.json.format(msg, indent=indent) == msg
