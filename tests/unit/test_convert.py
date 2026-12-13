@@ -2964,6 +2964,28 @@ class TestUnset:
         assert convert(UNSET, int | UnsetType) is UNSET
         assert convert(UNSET, int | None | UnsetType) is UNSET
 
+    def test_convert_nested_containers(self):
+        assert convert([UNSET, 1], list[int | UnsetType]) == [UNSET, 1]
+        assert convert({"a": UNSET}, dict[str, int | UnsetType]) == {"a": UNSET}
+        assert convert((1, UNSET), tuple[int, int | UnsetType]) == (1, UNSET)
+        assert convert([{"a": UNSET}], list[dict[str, int | UnsetType]]) == [
+            {"a": UNSET}
+        ]
+
+    def test_convert_typeddict(self):
+        class Ex(TypedDict):
+            x: int
+            y: int | UnsetType
+
+        assert convert({"x": 1, "y": UNSET}, Ex) == {"x": 1, "y": UNSET}
+        assert convert({"x": 1, "y": 2}, Ex) == {"x": 1, "y": 2}
+
+    def test_convert_required_field(self):
+        class Ex(Struct):
+            y: str | UnsetType
+
+        assert convert({"y": UNSET}, Ex).y is UNSET
+
     def test_convert_not_allowed(self):
         class Ex(Struct):
             x: int
