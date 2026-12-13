@@ -13230,7 +13230,7 @@ mpack_encode_long(EncoderState *self, PyObject *obj)
     }
 }
 
-static MS_NOINLINE int
+static MS_INLINE int
 mpack_encode_float(EncoderState *self, PyObject *obj)
 {
     double x = PyFloat_AS_DOUBLE(obj);
