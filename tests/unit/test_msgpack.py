@@ -354,6 +354,26 @@ class TestEncoderMisc:
         ]
         assert math.isnan(msgspec.msgpack.decode(enc.encode(math.nan)))
 
+    def test_encode_float_format_overflow_boundary(self):
+        enc = msgspec.msgpack.Encoder(float_format="float32")
+        flt_max = 3.4028234663852886e38
+
+        # The largest finite float32 round-trips.
+        assert msgspec.msgpack.decode(enc.encode(flt_max)) == flt_max
+        assert msgspec.msgpack.decode(enc.encode(-flt_max)) == -flt_max
+
+        # A value slightly above float32 max still rounds down to float32 max.
+        near = 3.40282356e38
+        assert msgspec.msgpack.decode(enc.encode(near)) == flt_max
+        assert msgspec.msgpack.decode(enc.encode(-near)) == -flt_max
+
+        # At the round-to-nearest overflow threshold the result would be
+        # infinity, so encoding raises instead.
+        threshold = 2.0**128 - 2.0**103
+        for value in [threshold, -threshold, 3.4028236e38, -3.4028236e38]:
+            with pytest.raises(OverflowError, match="float32"):
+                enc.encode(value)
+
     @pytest.mark.parametrize("x", [-(2**63) - 1, 2**64])
     def test_encode_integer_limits(self, x):
         enc = msgspec.msgpack.Encoder()
