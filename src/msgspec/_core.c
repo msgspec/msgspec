@@ -8038,6 +8038,19 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
     return val;
 }
 
+/* Get the number of leading fields of obj that an array_like encoding includes,
+ * which is all nfields minus any UNSET fields at the end. A decoder fills the
+ * fields missing from the end of an array with their defaults, so only those
+ * can be left out. An UNSET field before a set field is counted, so encoding
+ * it raises an error. */
+static inline Py_ssize_t
+Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
+    while (nfields > 0 && Struct_get_index_noerror(obj, nfields - 1) == UNSET) {
+        nfields--;
+    }
+    return nfields;
+}
+
 static MS_INLINE int
 Struct_post_init(StructMetaObject *st_type, PyObject *obj) {
     if (st_type->post_init != NULL) {
@@ -13889,37 +13902,18 @@ mpack_encode_struct_array(
     PyObject *tag_value = struct_type->struct_tag_value;
     int tagged = tag_value != NULL;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
-    Py_ssize_t len = nfields + tagged, actual_len = len;
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
+    Py_ssize_t len = nfields + tagged;
 
     if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
 
-    Py_ssize_t header_offset = self->output_len;
     if (mpack_encode_array_header(self, len, "structs") < 0) goto cleanup;
     if (tagged) {
         if (mpack_encode(self, tag_value) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_get_index(obj, i);
-        if (val == UNSET) {
-            actual_len--;
-        } else if (val == NULL || mpack_encode(self, val) < 0) {
-            goto cleanup;
-        }
-    }
-    if (MS_UNLIKELY(actual_len != len)) {
-        /* Fixup the header length after we know how many fields were
-         * actually written */
-        char *header_loc = self->output_buffer_raw + header_offset;
-        if (len < 16) {
-            *header_loc = MP_FIXARRAY | actual_len;
-        } else if (len < (1 << 16)) {
-            *header_loc++ = MP_ARRAY16;
-            _msgspec_store16(header_loc, (uint16_t)actual_len);
-        } else {
-            *header_loc++ = MP_ARRAY32;
-            _msgspec_store32(header_loc, (uint32_t)actual_len);
-        }
+        if (val == NULL || mpack_encode(self, val) < 0) goto cleanup;
     }
     status = 0;
 cleanup:
@@ -15390,7 +15384,7 @@ json_encode_struct_array(
     int status = -1;
     PyObject *tag_value = struct_type->struct_tag_value;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
 
     if (nfields == 0 && tag_value == NULL) return ms_write(self, "[]", 2);
     if (ms_write(self, "[", 1) < 0) return -1;
@@ -15402,16 +15396,11 @@ json_encode_struct_array(
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (val == UNSET) continue;
         if (json_encode(self, val) < 0) goto cleanup;
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
-    if (*(self->output_buffer_raw + self->output_len - 1) == ',') {
-        *(self->output_buffer_raw + self->output_len - 1) = ']';
-    } else {
-        if (ms_write(self, "]", 1) < 0) goto cleanup;
-    }
+    *(self->output_buffer_raw + self->output_len - 1) = ']';
     status = 0;
 cleanup:
     Py_LeaveRecursiveCall();

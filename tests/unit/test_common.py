@@ -5614,14 +5614,37 @@ class TestUnset:
 
     def test_unset_encode_struct_array_like(self, proto):
         class Ex(Struct, array_like=True):
-            x: Union[int, UnsetType] = UNSET
-            y: Union[int, UnsetType] = UNSET
             z: int = 0
+            x: int | UnsetType = UNSET
+            y: int | UnsetType = UNSET
 
-        for x, y in [(Ex(), [0]), (Ex(x=1), [1, 0]), (Ex(y=2), [2, 0])]:
+        for x, y in [
+            (Ex(), [0]),
+            (Ex(z=3), [3]),
+            (Ex(x=1), [0, 1]),
+            (Ex(x=1, y=2), [0, 1, 2]),
+        ]:
             res = proto.encode(x)
             sol = proto.encode(y)
             assert res == sol
+            assert proto.decode(res, type=Ex) == x
+
+    def test_unset_encode_struct_array_like_all_unset(self, proto):
+        class Ex(Struct, array_like=True):
+            x: int | UnsetType = UNSET
+
+        res = proto.encode(Ex())
+        assert res == proto.encode([])
+        assert proto.decode(res, type=Ex) == Ex()
+
+    def test_unset_encode_struct_array_like_unset_before_set_errors(self, proto):
+        # Omitting x would shift y's value into x's position on decode.
+        class Ex(Struct, array_like=True):
+            x: int | UnsetType = UNSET
+            y: int = 0
+
+        with pytest.raises(TypeError):
+            proto.encode(Ex())
 
 
 class TestSet:
