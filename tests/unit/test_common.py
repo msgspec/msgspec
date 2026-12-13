@@ -5637,14 +5637,34 @@ class TestUnset:
         assert res == proto.encode([])
         assert proto.decode(res, type=Ex) == Ex()
 
-    def test_unset_encode_struct_array_like_unset_before_set_errors(self, proto):
-        # Omitting x would shift y's value into x's position on decode.
+    def test_unset_encode_struct_array_like_tagged(self, proto):
+        # The tag is not a field, so it stays when every field is omitted.
+        class Ex(Struct, array_like=True, tag=True):
+            x: int | UnsetType = UNSET
+            y: int | UnsetType = UNSET
+
+        for x, y in [
+            (Ex(), ["Ex"]),
+            (Ex(x=1), ["Ex", 1]),
+            (Ex(x=1, y=2), ["Ex", 1, 2]),
+        ]:
+            res = proto.encode(x)
+            sol = proto.encode(y)
+            assert res == sol
+            assert proto.decode(res, type=Ex) == x
+
+    @pytest.mark.parametrize("enc_hook", [None, str])
+    def test_unset_encode_struct_array_like_unset_before_set_errors(
+        self, enc_hook, proto
+    ):
+        # Omitting x would shift y's value into x's position on decode, and an
+        # enc_hook must not get to encode a value in x's place.
         class Ex(Struct, array_like=True):
             x: int | UnsetType = UNSET
             y: int = 0
 
-        with pytest.raises(TypeError):
-            proto.encode(Ex())
+        with pytest.raises(TypeError, match="Struct field 'x' is UNSET"):
+            proto.encode(Ex(), enc_hook=enc_hook)
 
 
 class TestSet:

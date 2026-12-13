@@ -8041,14 +8041,34 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
 /* Get the number of leading fields of obj that an array_like encoding includes,
  * which is all nfields minus any UNSET fields at the end. A decoder fills the
  * fields missing from the end of an array with their defaults, so only those
- * can be left out. An UNSET field before a set field is counted, so encoding
- * it raises an error. */
+ * can be left out. An UNSET field before a set field is counted, and
+ * Struct_array_like_get_index raises an error for it. */
 static inline Py_ssize_t
 Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
     while (nfields > 0 && Struct_get_index_noerror(obj, nfields - 1) == UNSET) {
         nfields--;
     }
     return nfields;
+}
+
+/* Get the value of field index of obj for an array_like encoding, for an index
+ * below Struct_array_like_len. An UNSET value there raises a TypeError, so it
+ * never reaches the encoder, where an enc_hook could encode a value in the
+ * field's place. */
+static PyObject *
+Struct_array_like_get_index(PyObject *obj, Py_ssize_t index) {
+    PyObject *val = Struct_get_index(obj, index);
+    if (MS_UNLIKELY(val == UNSET)) {
+        StructMetaObject *cls = (StructMetaObject *)Py_TYPE(obj);
+        PyErr_Format(
+            PyExc_TypeError,
+            "Struct field %R is UNSET, but array_like structs can omit only "
+            "trailing UNSET fields",
+            PyTuple_GET_ITEM(cls->struct_fields, index)
+        );
+        return NULL;
+    }
+    return val;
 }
 
 static MS_INLINE int
@@ -13912,7 +13932,7 @@ mpack_encode_struct_array(
         if (mpack_encode(self, tag_value) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_get_index(obj, i);
+        PyObject *val = Struct_array_like_get_index(obj, i);
         if (val == NULL || mpack_encode(self, val) < 0) goto cleanup;
     }
     status = 0;
@@ -15394,7 +15414,7 @@ json_encode_struct_array(
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_get_index(obj, i);
+        PyObject *val = Struct_array_like_get_index(obj, i);
         if (val == NULL) goto cleanup;
         if (json_encode(self, val) < 0) goto cleanup;
         if (ms_write(self, ",", 1) < 0) goto cleanup;
