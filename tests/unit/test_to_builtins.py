@@ -751,9 +751,11 @@ class TestToBuiltins:
         res = to_builtins(Ex(UNSET, UNSET))
         assert res == {}
 
-    def test_unset_errors_in_other_contexts(self):
+    @pytest.mark.parametrize("enc_hook", [None, str])
+    @pytest.mark.parametrize("obj", [UNSET, {"x": UNSET}, {UNSET: 1}])
+    def test_unset_errors_in_other_contexts(self, obj, enc_hook):
         with pytest.raises(TypeError):
-            to_builtins(UNSET)
+            to_builtins(obj, enc_hook=enc_hook)
 
     def test_custom(self):
         with pytest.raises(TypeError, match="Encoding objects of type Bad"):
