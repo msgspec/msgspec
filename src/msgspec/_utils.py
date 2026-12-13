@@ -333,12 +333,12 @@ def get_typeddict_info(obj):
     else:
         cls = obj.__origin__
 
-    raw_hints = get_class_annotations(obj)
+    hints = get_class_annotations(obj)
 
     if hasattr(cls, "__required_keys__"):
         required = set(cls.__required_keys__)
     elif cls.__total__:
-        required = set(raw_hints)
+        required = set(hints)
     else:
         required = set()
 
@@ -349,41 +349,29 @@ def get_typeddict_info(obj):
     # set of required keys as needed, while also stripping off any
     # `Required`/`NotRequired`/`ReadOnly` wrappers. These qualifiers may be
     # nested in each other (`ReadOnly[NotRequired[int]]`).
-    hints = {}
-    for k, annotation in raw_hints.items():
+    for k, annotation in hints.items():
         v = annotation
         metadata = ()
-        stripped = False
-        while True:
+        while isinstance(v, _GenericAlias):
+            qualifier = v
             if isinstance(v, _AnnotatedAlias):
-                # PEP 655 allows Annotated outside a qualifier. Preserve its
-                # metadata, including any Annotated nested inside the qualifier.
-                inner = v.__origin__
-                inner_origin = getattr(inner, "__origin__", False)
-                if not (
-                    inner_origin in _READONLY
-                    or inner_origin is Required
-                    or inner_origin is NotRequired
-                ):
+                qualifier = v.__origin__
+                if not isinstance(qualifier, _GenericAlias):
                     break
-                metadata = (*v.__metadata__, *metadata)
-                v = inner
-                continue
-            origin = getattr(v, "__origin__", False)
+            origin = qualifier.__origin__
             if origin is Required:
                 required.add(k)
             elif origin is NotRequired:
                 required.discard(k)
             elif origin not in _READONLY:
                 break
-            v = v.__args__[0]
-            stripped = True
-        if not stripped:
-            hints[k] = annotation
-            continue
-        if metadata:
-            v = typing.Annotated[(v, *metadata)]
-        hints[k] = v
+            if qualifier is not v:
+                # Inner Annotated metadata comes before outer metadata.
+                metadata = v.__metadata__ + metadata
+            v = qualifier.__args__[0]
+
+        if v is not annotation:
+            hints[k] = typing.Annotated[(v, *metadata)] if metadata else v
 
     # This can happen if there is a bug in the TypedDict implementation;
     # such a bug was present in Python 3.14.
