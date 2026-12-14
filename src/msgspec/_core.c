@@ -8045,7 +8045,7 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
  * Struct_array_like_get_index raises an error for it. */
 static inline Py_ssize_t
 Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
-    while (nfields > 0 && Struct_get_index_noerror(obj, nfields - 1) == UNSET) {
+    while (nfields > 0 && MS_UNLIKELY(Struct_get_index_noerror(obj, nfields - 1) == UNSET)) {
         nfields--;
     }
     return nfields;
@@ -13933,7 +13933,7 @@ mpack_encode_struct_array(
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_array_like_get_index(obj, i);
-        if (val == NULL || mpack_encode(self, val) < 0) goto cleanup;
+        if (val == NULL || mpack_encode_inline(self, val) < 0) goto cleanup;
     }
     status = 0;
 cleanup:
@@ -15416,7 +15416,7 @@ json_encode_struct_array(
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_array_like_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (json_encode(self, val) < 0) goto cleanup;
+        if (json_encode_inline(self, val) < 0) goto cleanup;
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
