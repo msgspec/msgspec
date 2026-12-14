@@ -782,16 +782,18 @@ class TestToBuiltins:
             assert res == y
             assert convert(res, type=Ex) == x
 
-    @pytest.mark.parametrize("enc_hook", [None, str])
-    def test_unset_struct_array_like_unset_before_set_errors(self, enc_hook):
-        # Omitting x would shift y's value into x's position on convert, and an
-        # enc_hook must not get to convert a value in x's place.
+    @pytest.mark.parametrize(
+        "kwargs", [{}, {"enc_hook": str}, {"builtin_types": (UnsetType,)}]
+    )
+    def test_unset_struct_array_like_unset_before_set_errors(self, kwargs):
+        # Omitting x would shift y's value into x's position on convert, and
+        # neither an enc_hook nor builtin_types may put a value in x's place.
         class Ex(Struct, array_like=True):
             x: int | UnsetType = UNSET
             y: int = 0
 
         with pytest.raises(TypeError, match="Struct field 'x' is UNSET"):
-            to_builtins(Ex(), enc_hook=enc_hook)
+            to_builtins(Ex(), **kwargs)
 
     def test_unset_errors_in_other_contexts(self):
         with pytest.raises(TypeError):
