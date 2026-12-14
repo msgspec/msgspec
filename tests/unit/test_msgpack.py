@@ -35,6 +35,11 @@ if sys.version_info >= (3, 15):
 UTC = datetime.timezone.utc
 
 
+def _to_float32(value):
+    """Round a Python float to the nearest float32 value."""
+    return struct.unpack(">f", struct.pack(">f", value))[0]
+
+
 @pytest.mark.parametrize("ext", [False, True])
 @pytest.mark.parametrize(
     "format, shape",
@@ -340,10 +345,7 @@ class TestEncoderMisc:
         enc = msgspec.msgpack.Encoder(float_format="float32")
         values = [0.1, -0.1]
         decoded = msgspec.msgpack.decode(enc.encode(values))
-        expected = [
-            struct.unpack(">f", struct.pack(">f", value))[0] for value in values
-        ]
-        assert decoded == expected
+        assert decoded == [_to_float32(value) for value in values]
 
         for value in [1e300, -1e300]:
             with pytest.raises(OverflowError, match="float32"):
@@ -358,6 +360,8 @@ class TestEncoderMisc:
 
     def test_encode_float_format_overflow_boundary(self):
         enc = msgspec.msgpack.Encoder(float_format="float32")
+        # Largest finite float32: (2 - 2**-23) * 2**127
+        # https://en.wikipedia.org/wiki/Single-precision_floating-point_format
         flt_max = 3.4028234663852886e38
 
         # The largest finite float32 round-trips.
@@ -370,7 +374,8 @@ class TestEncoderMisc:
         assert msgspec.msgpack.decode(enc.encode(-near)) == -flt_max
 
         # At the round-to-nearest overflow threshold the result would be
-        # infinity, so encoding raises instead.
+        # infinity, so encoding raises instead. The threshold is
+        # (2 - 2**-24) * 2**127 = 2**128 - 2**103.
         threshold = 2.0**128 - 2.0**103
         for value in [threshold, -threshold, 3.4028236e38, -3.4028236e38]:
             with pytest.raises(OverflowError, match="float32"):

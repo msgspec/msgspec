@@ -9890,7 +9890,7 @@ typedef struct EncoderState {
     PyObject *decimal_callable; /* `decimal_format` callable */
     enum decimal_format decimal_format;
     enum uuid_format uuid_format;
-    enum float_format float_format;
+    enum float_format float_format; /* only used for msgpack */
     enum order_mode order;
     char* (*resize_buffer)(PyObject**, Py_ssize_t);  /* callback for resizing buffer */
     bool in_decimal_callable;
@@ -9908,7 +9908,7 @@ typedef struct Encoder {
     MsgspecState *mod;
     enum decimal_format decimal_format;
     enum uuid_format uuid_format;
-    enum float_format float_format;
+    enum float_format float_format; /* only used for msgpack */
     enum order_mode order;
 } Encoder;
 
@@ -10052,18 +10052,23 @@ Encoder_init(Encoder *self, PyObject *args, PyObject *kwds)
             );
             return -1;
         }
-        bool ok = false;
         if (PyUnicode_CheckExact(float_format)) {
             if (PyUnicode_CompareWithASCIIString(float_format, "float64") == 0) {
                 self->float_format = FLOAT_FORMAT_FLOAT64;
-                ok = true;
             }
             else if (PyUnicode_CompareWithASCIIString(float_format, "float32") == 0) {
                 self->float_format = FLOAT_FORMAT_FLOAT32;
-                ok = true;
+            }
+            else {
+                PyErr_Format(
+                    PyExc_ValueError,
+                    "`float_format` must be 'float64' or 'float32', got %R",
+                    float_format
+                );
+                return -1;
             }
         }
-        if (!ok) {
+        else {
             PyErr_Format(
                 PyExc_ValueError,
                 "`float_format` must be 'float64' or 'float32', got %R",
@@ -10373,7 +10378,7 @@ Encoder_order(Encoder *self, void *closure) {
     }
 }
 
-static PyGetSetDef Encoder_getset[] = {
+static PyGetSetDef MsgpackEncoder_getset[] = {
     {"decimal_format", (getter) Encoder_decimal_format, NULL, NULL, NULL},
     {"uuid_format", (getter) Encoder_uuid_format, NULL, NULL, NULL},
     {"float_format", (getter) Encoder_float_format, NULL, NULL, NULL},
@@ -14285,7 +14290,7 @@ static PyTypeObject Encoder_Type = {
     .tp_init = (initproc)Encoder_init,
     .tp_methods = Encoder_methods,
     .tp_members = Encoder_members,
-    .tp_getset = Encoder_getset,
+    .tp_getset = MsgpackEncoder_getset,
 };
 
 PyDoc_STRVAR(msgspec_msgpack_encode__doc__,
