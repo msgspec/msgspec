@@ -2420,6 +2420,36 @@ class TestStruct:
         assert conv({1: 5}, Req) == Req(5)
         assert conv({"1": 5}, Req) == Req(5)
 
+    @pytest.mark.parametrize("key", ["x", "1"])
+    def test_struct_int_keys_dict_mutated_during_priority_check(self, key):
+        """Checking a dict for a higher priority spelling of a field may call
+        the `__eq__` of another key on a hash collision, which may mutate the
+        dict. The value being converted must stay alive (regression test)."""
+
+        class Ex(Struct, int_keys={"x": 1}):
+            x: Any = None
+
+        msg = {}
+
+        class Collides:
+            def __hash__(self):
+                return hash(1)
+
+            def __eq__(self, other):
+                # Drop the only reference to the value being converted
+                msg.clear()
+                gc.collect()
+                return False
+
+        def new_list():
+            return [str(i) * 50 for i in range(200)]
+
+        msg[key] = new_list()
+        msg[Collides()] = 0
+
+        assert convert(msg, Ex) == Ex(new_list())
+        assert msg == {}
+
     @pytest.mark.parametrize("key", [1, "1"])
     @pytest.mark.parametrize("mapcls", [dict, UserDict, GetItemObj])
     def test_struct_int_keys_nested_mapping_from_attributes(self, mapcls, key):

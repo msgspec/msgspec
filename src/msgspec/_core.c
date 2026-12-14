@@ -23317,12 +23317,28 @@ convert_dict_to_struct(
                  * integer key wins over its decimal string, which wins over
                  * the field name, whatever the order of the items (the same
                  * priority `convert_object_to_struct` uses for other
-                 * mappings). */
+                 * mappings).
+                 *
+                 * The membership checks may call the `__eq__` of another key
+                 * in `obj` on a hash collision, and that is free to mutate
+                 * `obj`. Own the value until it has been converted. */
+                Py_INCREF(val_obj);
                 int shadowed = convert_dict_int_key_field_shadowed(
                     struct_type, obj, field_index, is_decimal_str
                 );
+                PyObject *val = NULL;
+                if (shadowed == 0) {
+                    PathNode field_path = {path, field_index, (PyObject *)struct_type};
+                    val = convert(
+                        self, val_obj, info->types[field_index], &field_path
+                    );
+                }
+                Py_DECREF(val_obj);
                 if (shadowed < 0) goto error;
                 if (shadowed) continue;
+                if (val == NULL) goto error;
+                Struct_set_index(out, field_index, val);
+                continue;
             }
         }
         else {
