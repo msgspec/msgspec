@@ -10142,14 +10142,19 @@ ms_resize(EncoderState *self, Py_ssize_t size)
     return 0;
 }
 
+static MS_NOINLINE int
+ms_grow_buffer(EncoderState *self, Py_ssize_t size) {
+    if (MS_UNLIKELY(size < 0 || size > PY_SSIZE_T_MAX - self->output_len)) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    return ms_resize(self, self->output_len + size);
+}
+
 static MS_INLINE int
 ms_ensure_space(EncoderState *self, Py_ssize_t size) {
     if (MS_UNLIKELY((size_t)size > (size_t)(self->max_output_len - self->output_len))) {
-        if (MS_UNLIKELY(size < 0 || size > PY_SSIZE_T_MAX - self->output_len)) {
-            PyErr_NoMemory();
-            return -1;
-        }
-        return ms_resize(self, self->output_len + size);
+        return ms_grow_buffer(self, size);
     }
     return 0;
 }
@@ -10157,13 +10162,7 @@ ms_ensure_space(EncoderState *self, Py_ssize_t size) {
 static MS_INLINE int
 ms_write(EncoderState *self, const char *s, Py_ssize_t n)
 {
-    if (MS_UNLIKELY((size_t)n > (size_t)(self->max_output_len - self->output_len))) {
-        if (MS_UNLIKELY(n < 0 || n > PY_SSIZE_T_MAX - self->output_len)) {
-            PyErr_NoMemory();
-            return -1;
-        }
-        if (ms_resize(self, self->output_len + n) < 0) return -1;
-    }
+    if (ms_ensure_space(self, n) < 0) return -1;
     memcpy(self->output_buffer_raw + self->output_len, s, n);
     self->output_len += n;
     return 0;
