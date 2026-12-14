@@ -494,6 +494,7 @@ typedef struct {
     PyObject *str___weakref__;
     PyObject *str___dict__;
     PyObject *str___msgspec_cached_hash__;
+    PyObject *defstruct_context_key;
     PyObject *str__value2member_map_;
     PyObject *str___msgspec_cache__;
     PyObject *str__value_;
@@ -526,6 +527,8 @@ typedef struct {
     PyObject *UUIDType;
     PyObject *uuid_safeuuid_unknown;
     PyObject *DecimalType;
+    PyObject *decimal_getcontext;
+    PyObject *decimal_zero_copy_negate;
     PyObject *typing_union;
     PyObject *typing_any;
     PyObject *typing_literal;
@@ -5178,7 +5181,10 @@ is_namedtuple_class(TypeNodeCollectState *state, PyObject *t) {
         PyErr_Clear();
         return false;
     }
-    if (!PyTuple_CheckExact(fields)) return false;
+    if (!PyTuple_CheckExact(fields)) {
+        Py_DECREF(fields);
+        return false;
+    }
     Py_DECREF(fields);
 
     PyObject *defaults = PyObject_GetAttr(t, state->mod->str__field_defaults);
@@ -5918,6 +5924,7 @@ static PyObject*
 rename_mapping(PyObject *rename, PyObject *field) {
     PyObject *temp = PyObject_GetItem(rename, field);
     if (temp == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_KeyError)) return NULL;
         PyErr_Clear();
         Py_INCREF(field);
         return field;
@@ -5965,6 +5972,9 @@ typedef struct {
     Py_ssize_t n_trailing_defaults;
     /* Configuration values. All borrowed references. */
     PyObject *name;
+    PyObject *bases;
+    PyTypeObject *metatype;
+    PyObject *original_namespace;
     PyObject *temp_tag_field;
     PyObject *temp_tag;
     PyObject *rename;
@@ -6003,6 +6013,30 @@ structmeta_check_namespace(PyObject *namespace) {
  * resolved in, or NULL with an exception set. */
 static PyObject *
 structmeta_get_module_ns(MsgspecState *mod, StructMetaInfo *info) {
+    PyObject *state = PyThreadState_GetDict();
+    if (state != NULL && mod != NULL) {
+        PyObject *ctx = NULL;
+        if (PyDict_GetItemRef(state, mod->defstruct_context_key, &ctx) < 0) return NULL;
+        if (ctx == Py_None) Py_CLEAR(ctx);
+        if (ctx != NULL) {
+            PyObject *meta, *name, *bases, *ns, *module, *globals;
+            if (!PyArg_UnpackTuple(ctx, "defstruct", 6, 6, &meta, &name, &bases,
+                                   &ns, &module, &globals)) {
+                Py_DECREF(ctx);
+                return NULL;
+            }
+            /* A metaclass may copy both dictionaries. Match the forwarded
+             * class arguments and inferred module instead of the annotations. */
+            bool matches = ns == info->original_namespace ||
+                (meta == (PyObject *)info->metatype && name == info->name &&
+                 bases == info->bases &&
+                 module == PyDict_GetItemString(info->namespace, "__module__"));
+            if (matches) Py_INCREF(globals);
+            Py_DECREF(ctx);
+            if (matches) return globals;
+        }
+    }
+
     PyObject *name = PyDict_GetItemString(info->namespace, "__module__");
     if (name == NULL) {
         // `defstruct(..., module=None)` does not fill `module` just yet.
@@ -7016,6 +7050,9 @@ StructMeta_new_inner(
         .nkwonly = 0,
         .n_trailing_defaults = 0,
         .name = name,
+        .bases = bases,
+        .metatype = type,
+        .original_namespace = namespace,
         .temp_tag_field = NULL,
         .temp_tag = NULL,
         .rename = NULL,
@@ -7181,6 +7218,7 @@ StructMeta_new_inner(
     /* Cache access to __post_init__ (if defined). */
     cls->post_init = PyObject_GetAttr((PyObject *)cls, mod->str___post_init__);
     if (cls->post_init == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) goto cleanup;
         PyErr_Clear();
     }
 
@@ -7297,6 +7335,144 @@ StructMeta_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     );
 }
 
+/* Determine the most derived metaclass among `metatype` and the metaclasses
+ * of `bases`. This mirrors the metaclass calculation CPython performs when
+ * creating a class through `type`, so that classes created by `defstruct`
+ * resolve the same metaclass as equivalent class definitions. Returns NULL
+ * with an exception set if the metaclasses conflict. */
+static PyTypeObject *
+structmeta_calculate_metaclass(PyTypeObject *metatype, PyObject *bases) {
+    PyTypeObject *winner = metatype;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bases); i++) {
+        PyObject *base = PyTuple_GET_ITEM(bases, i);
+        if (!PyType_Check(base)) continue;
+        PyTypeObject *base_meta = Py_TYPE(base);
+        if (PyType_IsSubtype(winner, base_meta)) continue;
+        if (PyType_IsSubtype(base_meta, winner)) {
+            winner = base_meta;
+            continue;
+        }
+        PyErr_SetString(
+            PyExc_TypeError,
+            "metaclass conflict: the metaclass of a derived class must be a "
+            "(non-strict) subclass of the metaclasses of all its bases"
+        );
+        return NULL;
+    }
+    return winner;
+}
+
+/* Collect the Struct configuration options from `defstruct`'s keyword
+ * arguments, dropping the parameters that describe the class itself. These
+ * options have already been validated by `defstruct`'s own argument parsing;
+ * they're forwarded as given so the metaclass applies them exactly as it does
+ * for an equivalent class definition. Returns a new dict, or NULL with an
+ * exception set. */
+static PyObject *
+structmeta_config_kwargs(PyObject *kwargs) {
+    static const char *not_config[] = {
+        "name", "fields", "bases", "module", "namespace", NULL
+    };
+    PyObject *out = PyDict_New();
+    if (out == NULL || kwargs == NULL) return out;
+
+    if (PyDict_Update(out, kwargs) < 0) goto error;
+    for (const char **key = not_config; *key != NULL; key++) {
+        if (PyDict_GetItemString(out, *key) == NULL) continue;
+        if (PyDict_DelItemString(out, *key) < 0) goto error;
+    }
+    return out;
+
+error:
+    Py_DECREF(out);
+    return NULL;
+}
+
+
+/* Fill an omitted `__module__` from the calling frame's globals, if not
+ * already present. This mirrors the inference `type.__new__` performs, but
+ * must happen before calling the metaclass: if the metaclass defines
+ * `__new__` in Python, `type.__new__` would otherwise see that frame and
+ * infer the metaclass's module rather than the caller's.
+ *
+ * On successful inference, return new references to the module name and
+ * caller globals for resolving string annotations during the metaclass call. */
+static int
+structmeta_infer_module(
+    PyObject *namespace, PyObject **module, PyObject **caller_globals
+) {
+    PyObject *module_key = NULL, *name_key = NULL, *globals;
+    int contains, status = -1;
+
+    module_key = PyUnicode_InternFromString("__module__");
+    if (module_key == NULL) goto done;
+    contains = PyDict_Contains(namespace, module_key);
+    if (contains != 0) {
+        status = contains < 0 ? -1 : 0;
+        goto done;
+    }
+
+    /* Borrowed reference; NULL without an exception if there's no frame */
+    globals = PyEval_GetGlobals();
+    if (globals == NULL) {
+        status = 0;
+        goto done;
+    }
+    name_key = PyUnicode_InternFromString("__name__");
+    if (name_key == NULL) goto done;
+    status = PyDict_GetItemRef(globals, name_key, module);
+    if (status <= 0) goto done;
+    status = PyDict_SetItem(namespace, module_key, *module);
+    if (status == 0) *caller_globals = Py_NewRef(globals);
+
+done:
+    Py_XDECREF(module_key);
+    Py_XDECREF(name_key);
+    return status;
+}
+
+
+/* Keep the caller globals out of the user namespace. Nested calls must
+ * restore the enclosing context even when a metaclass raises. */
+static PyObject *
+defstruct_call_metaclass(
+    MsgspecState *mod, PyObject *meta, PyObject *args, PyObject *kwargs,
+    PyObject *module, PyObject *globals
+) {
+    PyObject *state = PyThreadState_GetDict();
+    if (state == NULL) {
+        if (globals == NULL) return PyObject_Call(meta, args, kwargs);
+        return PyErr_NoMemory();
+    }
+    PyObject *key = mod->defstruct_context_key;
+    PyObject *previous = NULL, *ctx, *out = NULL;
+    if (PyDict_GetItemRef(state, key, &previous) < 0) return NULL;
+    if (globals == NULL) {
+        /* Mask the outer context without removing its dictionary entry. */
+        if (previous == NULL) return PyObject_Call(meta, args, kwargs);
+        ctx = Py_NewRef(Py_None);
+    }
+    else {
+        ctx = PyTuple_Pack(
+            6, meta, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1),
+            PyTuple_GET_ITEM(args, 2), module, globals
+        );
+    }
+    if (ctx == NULL || PyDict_SetItem(state, key, ctx) < 0) goto done;
+
+    PyObject *exc_type = NULL, *exc = NULL, *tb = NULL;
+    out = PyObject_Call(meta, args, kwargs);
+    if (out == NULL) PyErr_Fetch(&exc_type, &exc, &tb);
+    int status = previous == NULL ? PyDict_DelItem(state, key)
+                                  : PyDict_SetItem(state, key, previous);
+    if (exc_type != NULL) PyErr_Restore(exc_type, exc, tb);
+    else if (status < 0) Py_CLEAR(out);
+
+done:
+    Py_XDECREF(previous);
+    Py_XDECREF(ctx);
+    return out;
+}
 
 PyDoc_STRVAR(msgspec_defstruct__doc__,
 "defstruct(name, fields, *, bases=None, module=None, namespace=None, "
@@ -7351,13 +7527,10 @@ static PyObject *
 msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
 {
     PyObject *name = NULL, *fields = NULL, *bases = NULL, *module = NULL, *namespace = NULL;
-    PyObject *arg_tag_field = NULL, *arg_tag = NULL, *arg_rename = NULL;
-    PyObject *arg_int_keys = NULL;
     PyObject *new_bases = NULL, *annotations = NULL, *fields_fast = NULL, *out = NULL;
-    int arg_omit_defaults = -1, arg_forbid_unknown_fields = -1;
-    int arg_frozen = -1, arg_eq = -1, arg_order = -1, arg_kw_only = 0;
-    int arg_repr_omit_defaults = -1, arg_array_like = -1;
-    int arg_gc = -1, arg_weakref = -1, arg_dict = -1, arg_cache_hash = -1;
+    PyObject *create_args = NULL, *create_kwargs = NULL;
+    PyObject *inferred_module = NULL, *caller_globals = NULL;
+    PyObject *config_kwargs[16] = {NULL};
 
     char *kwlist[] = {
         "name", "fields", "bases", "module", "namespace",
@@ -7371,13 +7544,14 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
 
     /* Parse arguments: (name, bases, dict) */
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "UO|$OOOOOOOpppppppppppp:defstruct", kwlist,
+            args, kwargs, "UO|$OOOOOOOOOOOOOOOOOOO:defstruct", kwlist,
             &name, &fields, &bases, &module, &namespace,
-            &arg_tag_field, &arg_tag, &arg_rename, &arg_int_keys,
-            &arg_omit_defaults, &arg_forbid_unknown_fields,
-            &arg_frozen, &arg_eq, &arg_order, &arg_kw_only,
-            &arg_repr_omit_defaults, &arg_array_like,
-            &arg_gc, &arg_weakref, &arg_dict, &arg_cache_hash)
+            &config_kwargs[0], &config_kwargs[1], &config_kwargs[2],
+            &config_kwargs[3], &config_kwargs[4], &config_kwargs[5],
+            &config_kwargs[6], &config_kwargs[7], &config_kwargs[8],
+            &config_kwargs[9], &config_kwargs[10], &config_kwargs[11],
+            &config_kwargs[12], &config_kwargs[13], &config_kwargs[14],
+            &config_kwargs[15])
     )
         return NULL;
 
@@ -7415,6 +7589,15 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     }
     else if (!PyTuple_CheckExact(bases)) {
         PyErr_SetString(PyExc_TypeError, "bases must be a tuple or None");
+        goto cleanup;
+    }
+
+    PyTypeObject *metatype = structmeta_calculate_metaclass(&StructMetaType, bases);
+    if (metatype == NULL) goto cleanup;
+
+    /* Infer the module before entering a Python metaclass hook. */
+    if (metatype != &StructMetaType && (module == NULL || module == Py_None) &&
+        structmeta_infer_module(namespace, &inferred_module, &caller_globals) < 0) {
         goto cleanup;
     }
 
@@ -7459,20 +7642,42 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     }
     if (PyDict_SetItemString(namespace, "__annotations__", annotations) < 0) goto cleanup;
 
-    out = StructMeta_new_inner(
-        &StructMetaType, name, bases, namespace,
-        arg_tag_field, arg_tag, arg_rename, arg_int_keys,
-        arg_omit_defaults, arg_forbid_unknown_fields,
-        arg_frozen, arg_eq, arg_order, arg_kw_only,
-        arg_repr_omit_defaults, arg_array_like,
-        arg_gc, arg_weakref, arg_dict, arg_cache_hash
+    if (metatype == &StructMetaType) {
+        int flags[12];
+        for (int i = 0; i < 12; i++) {
+            PyObject *value = config_kwargs[i + 4];
+            flags[i] = value == NULL ? OPT_UNSET : PyObject_IsTrue(value);
+            if (value != NULL && flags[i] < 0) goto cleanup;
+        }
+        /* kw_only defaults to false even on a keyword-only base. */
+        out = StructMeta_new_inner(
+            metatype, name, bases, namespace,
+            config_kwargs[0], config_kwargs[1], config_kwargs[2], config_kwargs[3],
+            flags[0], flags[1], flags[2], flags[3], flags[4], flags[5] == OPT_TRUE,
+            flags[6], flags[7], flags[8], flags[9], flags[10], flags[11]
+        );
+        goto cleanup;
+    }
+
+    /* Forward the original options to the custom __new__ and __init__. */
+    create_args = Py_BuildValue("(OOO)", name, bases, namespace);
+    if (create_args == NULL) goto cleanup;
+    create_kwargs = structmeta_config_kwargs(kwargs);
+    if (create_kwargs == NULL) goto cleanup;
+
+    out = defstruct_call_metaclass(
+        mod, (PyObject *)metatype, create_args, create_kwargs, inferred_module, caller_globals
     );
 
 cleanup:
+    Py_XDECREF(inferred_module);
+    Py_XDECREF(caller_globals);
     Py_XDECREF(namespace);
     Py_XDECREF(new_bases);
     Py_XDECREF(annotations);
     Py_XDECREF(fields_fast);
+    Py_XDECREF(create_args);
+    Py_XDECREF(create_kwargs);
     return out;
 }
 
@@ -8622,10 +8827,10 @@ Struct_replace(
         }
     }
 
-    if (Struct_post_init(struct_type, out) < 0) goto error;
-
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_post_init(struct_type, out) < 0) goto error;
+
     return out;
 
 error:
@@ -8893,6 +9098,14 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     if (PyObject_GenericSetAttr(obj, name, value) < 0) {
         return NULL;
     }
+    /* Same as `Struct_setattro_default`: a struct holding only scalars may be
+     * untracked, so start tracking it once it holds a container. */
+    if (
+        MS_OBJECT_IS_GC(obj) &&
+        !MS_IS_TRACKED(obj) &&
+        MS_MAYBE_TRACKED(value)
+    )
+        PyObject_GC_Track(obj);
     Py_RETURN_NONE;
 }
 
@@ -12485,6 +12698,87 @@ ms_decode_decimal(
     return out;
 }
 
+/* Set up the fast path only for the native Decimal already imported by decimal. */
+static int
+ms_init_decimal_neg_zero(MsgspecState *st) {
+    PyObject *name = PyUnicode_FromString("_decimal");
+    if (name == NULL) return -1;
+    PyObject *backend = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (backend == NULL) return PyErr_Occurred() ? -1 : 0;
+
+    int status = 0;
+    PyObject *decimal = NULL, *getcontext = NULL, *context_type = NULL;
+    if (!PyModule_Check(backend) || PyModule_GetDef(backend) == NULL) goto done;
+    decimal = PyObject_GetAttrString(backend, "Decimal");
+    if (decimal == NULL) goto missing;
+    if (
+        decimal != st->DecimalType || !PyType_Check(decimal) ||
+        !PyType_HasFeature((PyTypeObject *)decimal, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)decimal)->tp_name, "decimal.Decimal") != 0
+    ) goto done;
+
+    getcontext = PyObject_GetAttrString(backend, "getcontext");
+    if (getcontext == NULL) goto missing;
+    if (
+        !PyCFunction_Check(getcontext) || PyCFunction_GetSelf(getcontext) != backend ||
+        PyCFunction_GetFlags(getcontext) != METH_NOARGS
+    ) goto done;
+
+    context_type = PyObject_GetAttrString(backend, "Context");
+    if (context_type == NULL) goto missing;
+    if (
+        !PyType_Check(context_type) ||
+        !PyType_HasFeature((PyTypeObject *)context_type, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)context_type)->tp_name, "decimal.Context") != 0
+    ) goto done;
+
+    /* Use a temporary context so importing msgspec leaves the current one alone. */
+    PyObject *context = PyObject_CallNoArgs(context_type);
+    if (context == NULL) goto error;
+    PyObject *zero = PyObject_CallFunction(decimal, "iO", 0, context);
+    Py_DECREF(context);
+    if (zero == NULL) goto error;
+    st->decimal_zero_copy_negate = PyObject_GetAttrString(zero, "copy_negate");
+    Py_DECREF(zero);
+    if (st->decimal_zero_copy_negate == NULL) goto error;
+    st->decimal_getcontext = Py_NewRef(getcontext);
+    goto done;
+
+missing:
+    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+        goto done;
+    }
+error:
+    status = -1;
+done:
+    Py_XDECREF(context_type);
+    Py_XDECREF(getcontext);
+    Py_XDECREF(decimal);
+    Py_DECREF(backend);
+    return status;
+}
+
+static MS_NOINLINE PyObject *
+ms_decode_decimal_neg_zero(PathNode *path) {
+    MsgspecState *mod = msgspec_get_global_state();
+    if (mod->decimal_zero_copy_negate == NULL) {
+        return ms_decode_decimal("-0", 2, true, path, mod);
+    }
+
+    /* Match the native Decimal constructor's context lookup. */
+    PyObject *out = PyObject_CallNoArgs(mod->decimal_getcontext);
+    if (out != NULL) {
+        Py_DECREF(out);
+        out = PyObject_CallNoArgs(mod->decimal_zero_copy_negate);
+    }
+    if (out == NULL) {
+        ms_error_with_path("Invalid decimal string%U", path);
+    }
+    return out;
+}
+
 static PyObject *
 ms_decode_decimal_from_int64(int64_t x, PathNode *path) {
     PyObject *temp = PyLong_FromLongLong(x);
@@ -13033,6 +13327,20 @@ end_parsing:
             }
         }
         else {
+            if (
+                MS_UNLIKELY(
+                    is_negative && mantissa == 0 &&
+                    !(type->types & (MS_TYPE_ANY | MS_TYPE_INT | MS_TYPE_INTENUM | MS_TYPE_INTLITERAL)) &&
+                    (type->types & (MS_TYPE_FLOAT | MS_TYPE_DECIMAL))
+                )
+            ) {
+                /* An integer token "-0" decoded as float/Decimal must keep
+                 * its sign, like "-0.0" does (int64 negation loses it). */
+                if (type->types & MS_TYPE_FLOAT) {
+                    return ms_decode_float(-0.0, type, path);
+                }
+                return ms_decode_decimal_neg_zero(path);
+            }
             if (is_negative) {
                 return ms_post_decode_int64(
                     -1 * (int64_t)(mantissa), type, path, strict, from_str
@@ -16493,6 +16801,30 @@ mpack_decode_str(DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *
     return ms_validation_error("str", type, path);
 }
 
+static inline PyObject *
+mpack_decode_memoryview(DecoderState *self, char *data, Py_ssize_t size) {
+    PyObject *view = PyMemoryView_GetContiguous(self->buffer_obj, PyBUF_READ, 'C');
+    if (view == NULL) return NULL;
+    Py_buffer *buffer = PyMemoryView_GET_BUFFER(view);
+    if (MS_UNLIKELY(
+        !PyBytes_CheckExact(self->buffer_obj) && (
+            buffer->ndim != 1 || buffer->itemsize != 1 ||
+            buffer->format[0] != 'B' || buffer->format[1] != '\0'
+        )
+    )) {
+        /* Casting also updates the memoryview's cached contiguity flags. */
+        PyObject *cast = PyObject_CallMethod(view, "cast", "s", "B");
+        Py_DECREF(view);
+        if (cast == NULL) return NULL;
+        view = cast;
+        buffer = PyMemoryView_GET_BUFFER(view);
+    }
+    buffer->buf = data;
+    buffer->len = size;
+    buffer->shape = &(buffer->len);
+    return view;
+}
+
 static PyObject *
 mpack_decode_bin(
     DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *path
@@ -16514,15 +16846,7 @@ mpack_decode_bin(
         return ms_decode_uuid_from_bytes(s, size, path);
     }
     else if (type->types & MS_TYPE_MEMORYVIEW) {
-        PyObject *view = PyMemoryView_GetContiguous(
-            self->buffer_obj, PyBUF_READ, 'C'
-        );
-        if (view == NULL) return NULL;
-        Py_buffer *buffer = PyMemoryView_GET_BUFFER(view);
-        buffer->buf = s;
-        buffer->len = size;
-        buffer->shape = &(buffer->len);
-        return view;
+        return mpack_decode_memoryview(self, s, size);
     }
 
     return ms_validation_error("bytes", type, path);
@@ -16919,10 +17243,10 @@ mpack_decode_struct_array_inner(
             }
         }
     }
-    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(res))
         PyObject_GC_UnTrack(res);
+    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return res;
 error:
     Py_LeaveRecursiveCall();
@@ -17446,7 +17770,6 @@ static PyObject *
 mpack_decode_ext(
     DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *path
 ) {
-    Py_buffer *buffer;
     char c_code = 0, *data_buf = NULL;
     long code;
     PyObject *data, *pycode = NULL, *view = NULL, *out = NULL;
@@ -17491,12 +17814,8 @@ mpack_decode_ext(
         pycode = PyLong_FromLong(code);
         if (pycode == NULL) goto done;
     }
-    view = PyMemoryView_GetContiguous(self->buffer_obj, PyBUF_READ, 'C');
+    view = mpack_decode_memoryview(self, data_buf, size);
     if (view == NULL) goto done;
-    buffer = PyMemoryView_GET_BUFFER(view);
-    buffer->buf = data_buf;
-    buffer->len = size;
-    buffer->shape = &(buffer->len);
 
     out = PyObject_CallFunctionObjArgs(self->ext_hook, pycode, view, NULL);
 done:
@@ -19310,10 +19629,10 @@ json_decode_struct_array_inner(
             should_untrack = !MS_MAYBE_TRACKED(item);
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -22694,10 +23013,10 @@ convert_seq_to_struct_array_inner(
             goto error;
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -23142,11 +23461,21 @@ convert_dict(
     return res;
 }
 
+/* Clear missing-field errors, leaving other lookup failures set. */
+static bool
+convert_field_missing(void) {
+    if (PyErr_ExceptionMatches(PyExc_AttributeError) ||
+        PyErr_ExceptionMatches(PyExc_KeyError)) {
+        PyErr_Clear();
+        return true;
+    }
+    return false;
+}
+
 static PyObject *
 getattr_then_getitem(PyObject *obj, PyObject *key) {
     PyObject *out = PyObject_GetAttr(obj, key);
-    if (out == NULL) {
-        PyErr_Clear();
+    if (out == NULL && convert_field_missing()) {
         out = PyObject_GetItem(obj, key);
     }
     return out;
@@ -23172,10 +23501,7 @@ convert_object_to_struct(
             Py_DECREF(attr);
             if (!ok) return NULL;
         }
-        else {
-            /* Tag not present, ignore and continue */
-            PyErr_Clear();
-        }
+        else if (!convert_field_missing()) return NULL;
     }
 
     /* int_keys: when `obj` is a `collections.abc.Mapping`, a field's integer
@@ -23220,12 +23546,16 @@ convert_object_to_struct(
             /* The keys aren't attribute names, use item access directly */
             attr = PyObject_GetItem(obj, PyTuple_GET_ITEM(int_keys, i));
             if (attr != NULL) goto got_attr;
-            PyErr_Clear();
+            /* A mapping that only takes `str` keys (e.g. `os.environ`) may
+             * reject an integer with a `TypeError`. That means the integer
+             * key is absent, not that the lookup failed. */
+            if (PyErr_ExceptionMatches(PyExc_TypeError)) PyErr_Clear();
+            else if (!convert_field_missing()) goto error;
             attr = PyObject_GetItem(
                 obj, PyTuple_GET_ITEM(struct_type->struct_encode_int_key_strs, i)
             );
             if (attr != NULL) goto got_attr;
-            PyErr_Clear();
+            if (!convert_field_missing()) goto error;
         }
 
         if (MS_LIKELY(fields != NULL)) {
@@ -23247,7 +23577,7 @@ convert_object_to_struct(
                 }
                 else {
                     /* No match. Try using the renamed name */
-                    PyErr_Clear();
+                    if (!convert_field_missing()) goto error;
                     attr = getter(obj, encode_field);
                     if (attr != NULL) {
                         /* Got a match, lock-in using renamed names */
@@ -23265,7 +23595,7 @@ got_attr:
             Py_DECREF(attr);
         }
         else {
-            PyErr_Clear();
+            if (!convert_field_missing()) goto error;
             PyObject *default_val = NULL;
             if (MS_LIKELY(i >= (nfields - ndefaults))) {
                 default_val = PyTuple_GET_ITEM(
@@ -23288,11 +23618,11 @@ got_attr:
         }
     }
 
+    if (is_gc && should_untrack && MS_IS_TRACKED(out))
+        PyObject_GC_UnTrack(out);
     if (Struct_decode_post_init(struct_type, out, path) < 0) goto error;
 
     Py_LeaveRecursiveCall();
-    if (is_gc && should_untrack && MS_IS_TRACKED(out))
-        PyObject_GC_UnTrack(out);
     return out;
 
 error:
@@ -23318,7 +23648,7 @@ convert_object_to_struct_union(
         if (info == NULL) return NULL;
         return convert_object_to_struct(self, obj, info, path, getter, true);
     }
-    ms_missing_required_field(tag_field, path);
+    if (convert_field_missing()) ms_missing_required_field(tag_field, path);
     return NULL;
 }
 
@@ -23348,7 +23678,7 @@ convert_object_to_dataclass(
         PyObject *attr = getter(obj, field);
         PyObject *val;
         if (attr == NULL) {
-            PyErr_Clear();
+            if (!convert_field_missing()) goto error;
             if (MS_LIKELY(i >= (nfields - ndefaults))) {
                 PyObject *default_val = PyTuple_GET_ITEM(
                     info->defaults, i - (nfields - ndefaults)
@@ -23891,6 +24221,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str___weakref__);
     Py_CLEAR(st->str___dict__);
     Py_CLEAR(st->str___msgspec_cached_hash__);
+    Py_CLEAR(st->defstruct_context_key);
     Py_CLEAR(st->str__value2member_map_);
     Py_CLEAR(st->str___msgspec_cache__);
     Py_CLEAR(st->str__value_);
@@ -23923,6 +24254,8 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->UUIDType);
     Py_CLEAR(st->uuid_safeuuid_unknown);
     Py_CLEAR(st->DecimalType);
+    Py_CLEAR(st->decimal_getcontext);
+    Py_CLEAR(st->decimal_zero_copy_negate);
     Py_CLEAR(st->typing_union);
     Py_CLEAR(st->typing_any);
     Py_CLEAR(st->typing_literal);
@@ -24024,6 +24357,8 @@ msgspec_traverse(PyObject *m, visitproc visit, void *arg)
     Py_VISIT(st->UUIDType);
     Py_VISIT(st->uuid_safeuuid_unknown);
     Py_VISIT(st->DecimalType);
+    Py_VISIT(st->decimal_getcontext);
+    Py_VISIT(st->decimal_zero_copy_negate);
     Py_VISIT(st->astimezone);
     Py_VISIT(st->re_compile);
     return 0;
@@ -24256,10 +24591,14 @@ PyInit__core(void)
     /* decimal module imports */
     IMPORT_TEMP_MODULE("decimal");
     SET_REF(DecimalType, "Decimal");
+    if (ms_init_decimal_neg_zero(st) < 0) goto error;
 
     /* Get the re.compile function */
     IMPORT_TEMP_MODULE("re");
     SET_REF(re_compile, "compile");
+
+    st->defstruct_context_key = PyObject_CallNoArgs((PyObject *)&PyBaseObject_Type);
+    if (st->defstruct_context_key == NULL) goto error;
 
     /* Initialize cached constant strings */
 #define CACHED_STRING(attr, str) \

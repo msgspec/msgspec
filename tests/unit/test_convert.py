@@ -1965,6 +1965,34 @@ class TestDataclass:
 
 @pytest.mark.skipif(attrs is None, reason="attrs is not installed")
 class TestAttrs:
+    @pytest.mark.parametrize("kind", ["field", "type", "make_class"])
+    def test_attrs_without_annotations(self, kind):
+        if kind == "field":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field()
+
+        elif kind == "type":
+
+            @attrs.define(auto_attribs=False)
+            class Example:
+                a = attrs.field(type=int)
+
+        else:
+            Example = attrs.make_class("Example", ["a"])
+
+        assert convert({"a": 1}, Example) == Example(1)
+
+        if kind == "type":
+            with pytest.raises(
+                ValidationError, match=r"Expected `int`, got `str` - at `\$.a`"
+            ):
+                convert({"a": "bad"}, Example)
+        else:
+            # No annotation means `Any`
+            assert convert({"a": "bad"}, Example) == Example("bad")
+
     @pytest.mark.parametrize("slots", [False, True])
     @mapcls_and_from_attributes
     def test_attrs(self, slots, mapcls, from_attributes):
@@ -2424,11 +2452,13 @@ class TestStruct:
         # `Row` isn't a `collections.abc.Mapping`, so it's read by field name
         assert convert(Row(x=7), Ex, from_attributes=True) == Ex(7)
         assert convert(Row(x=7), Req, from_attributes=True) == Req(7)
-        # Without such an attribute the field is absent: `Row` isn't a
-        # `collections.abc.Mapping`, so the integer key isn't read as a position
-        assert convert(Row(), Ex, from_attributes=True) == Ex(0)
-        with pytest.raises(ValidationError, match="missing required field `x`"):
-            convert(Row(), Req, from_attributes=True)
+        # Without such an attribute the field is looked up by name alone:
+        # `Row` isn't a `collections.abc.Mapping`, so the integer key isn't
+        # read as a position. The error raised by `Row()["x"]` propagates, as
+        # it does for a struct without `int_keys`.
+        for type in (Ex, Req):
+            with pytest.raises(TypeError, match="list indices must be integers"):
+                convert(Row(), type, from_attributes=True)
 
     @pytest.mark.parametrize("from_attributes", [False, True])
     @pytest.mark.parametrize("key", [1, "1"])
@@ -2495,15 +2525,54 @@ class TestStruct:
         # Column `x` is used, not `row[1]` (column `y`)
         assert conv(row) == Ex(22)
         assert conv(row, Req) == Req(22)
-        # Without an `x` column the field is absent, `row[1]` isn't used
-        assert conv(other) == Ex(0)
-        with pytest.raises(ValidationError, match="missing required field `x`"):
-            conv(other, Req)
-
+        # Without an `x` column `row[1]` isn't used. The error raised by the
+        # lookup by name propagates, as it does for a struct without `int_keys`.
         arr = array.array("i", [10, 20])
-        assert conv(arr) == Ex(0)
-        with pytest.raises(ValidationError, match="missing required field `x`"):
-            conv(arr, Req)
+        for type in (Ex, Req):
+            with pytest.raises(IndexError):
+                conv(other, type)
+            with pytest.raises(TypeError, match="array indices must be integers"):
+                conv(arr, type)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    @pytest.mark.parametrize("bad_key", [1, "1"])
+    def test_struct_int_keys_mapping_lookup_error_propagates(
+        self, from_attributes, bad_key
+    ):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class Source(UserDict):
+            def __getitem__(self, key):
+                if key == bad_key and type(key) is type(bad_key):
+                    raise RuntimeError("could not read value")
+                return super().__getitem__(key)
+
+        # Only a missing key falls through to the next spelling, any other
+        # error raised by the lookup is propagated
+        with pytest.raises(RuntimeError, match="could not read value"):
+            convert(Source({"x": 5}), Ex, from_attributes=from_attributes)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    def test_struct_int_keys_str_only_mapping(self, from_attributes):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class StrOnly(UserDict):
+            """Rejects non-`str` keys with a `TypeError`, like `os.environ`"""
+
+            def __getitem__(self, key):
+                if not isinstance(key, str):
+                    raise TypeError(f"str expected, not {type(key).__name__}")
+                return super().__getitem__(key)
+
+        def conv(msg):
+            return convert(StrOnly(msg), Ex, from_attributes=from_attributes)
+
+        # The integer key is absent, the decimal string and name still work
+        assert conv({"x": 5}) == Ex(5)
+        assert conv({"1": 5}) == Ex(5)
+        assert conv({}) == Ex(0)
 
     @pytest.mark.parametrize("from_attributes", [False, True])
     def test_struct_int_keys_unregistered_mapping_uses_names(self, from_attributes):
@@ -3095,6 +3164,74 @@ class TestStructPostInit:
 
         if expected is ValidationError:
             assert "- at `$[0]`" in str(rec.value)
+
+
+class TestObjectFieldAccess:
+    class AsStruct(Struct):
+        value: int = 0
+
+    @dataclass
+    class AsDataclass:
+        value: int = 0
+
+    @pytest.mark.parametrize("target", [AsStruct, AsDataclass])
+    @pytest.mark.parametrize("mapping", [False, True])
+    def test_property_error_propagates(self, target, mapping):
+        error = RuntimeError("could not read value")
+
+        class Source:
+            @property
+            def value(self):
+                raise error
+
+        class MappingSource(Source):
+            def __getitem__(self, key):
+                return {"value": 1}[key]
+
+        source = MappingSource() if mapping else Source()
+        with pytest.raises(RuntimeError) as exc:
+            convert(source, target, from_attributes=True)
+        assert exc.value is error
+
+    @pytest.mark.parametrize("target", [AsStruct, AsDataclass])
+    def test_item_error_propagates(self, target):
+        class Source:
+            def __getitem__(self, key):
+                raise ValueError("could not read value")
+
+        with pytest.raises(ValueError, match="could not read value"):
+            convert(Source(), target)
+
+    def test_renamed_field_error_propagates(self):
+        class Target(Struct):
+            value: int = msgspec.field(name="encoded")
+
+        class Source:
+            encoded = 1
+
+            @property
+            def value(self):
+                raise RuntimeError("could not read value")
+
+        with pytest.raises(RuntimeError, match="could not read value"):
+            convert(Source(), Target, from_attributes=True)
+
+    @pytest.mark.parametrize("union", [False, True])
+    def test_tag_error_propagates(self, union):
+        class First(Struct, tag=True):
+            pass
+
+        class Second(Struct, tag=True):
+            pass
+
+        class Source:
+            @property
+            def type(self):
+                raise RuntimeError("could not read tag")
+
+        target = First | Second if union else First
+        with pytest.raises(RuntimeError, match="could not read tag"):
+            convert(Source(), target, from_attributes=True)
 
 
 class TestLax:
