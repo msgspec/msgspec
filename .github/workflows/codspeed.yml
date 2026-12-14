@@ -50,7 +50,7 @@ jobs:
         python-version-file: pyproject.toml
 
     - name: Install uv
-      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
       with:
         enable-cache: false
 
@@ -58,7 +58,7 @@ jobs:
       run: uv sync --group test-prof
 
     - name: Run benchmarks
-      uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
+      uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524  # v5.8.1
       with:
         mode: simulation
         run: uv run --no-sync pytest tests/prof/perf --codspeed --randomly-seed="$RANDOMLY_SEED" -k arm
@@ -82,7 +82,7 @@ jobs:
         python-version-file: pyproject.toml
 
     - name: Install uv
-      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
       with:
         enable-cache: false
 
@@ -90,7 +90,7 @@ jobs:
       run: uv sync --group test-prof
 
     - name: Run benchmarks
-      uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
+      uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524  # v5.8.1
       with:
         mode: memory
         run: uv run --no-sync pytest tests/prof/perf --randomly-seed="$RANDOMLY_SEED" --codspeed -k amd -m memory

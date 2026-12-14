@@ -9,6 +9,7 @@ import textwrap
 import weakref
 from contextlib import contextmanager
 from inspect import Parameter, Signature
+from types import SimpleNamespace
 from typing import Any, Generic, TypeVar
 
 import pytest
@@ -1804,6 +1805,72 @@ class TestSetAttr:
         with pytest.raises(TypeError):
             msgspec.structs.force_setattr(1, "oops", 3)
 
+    @pytest.mark.parametrize("has_gc", [False, True])
+    def test_force_setattr_gc_tracking(self, has_gc):
+        Ex = defstruct("Ex", [("x", Any)], frozen=True, gc=has_gc)
+
+        obj = Ex(1)
+        msgspec.structs.force_setattr(obj, "x", 2)
+        assert not gc.is_tracked(obj)
+        msgspec.structs.force_setattr(obj, "x", [])
+        assert gc.is_tracked(obj) == has_gc
+
+    @pytest.mark.parametrize("frozen", [True, False])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "init",
+            "json",
+            "json_array_like",
+            "msgpack_array_like",
+            "convert_array_like",
+            "convert_from_attributes",
+            "replace",
+        ],
+    )
+    def test_post_init_stored_cycle_collected(self, path, frozen):
+        array_like = path.endswith("array_like")
+
+        if frozen:
+
+            def __post_init__(self):
+                msgspec.structs.force_setattr(self, "x", [self])
+
+        else:
+
+            def __post_init__(self):
+                self.x = [self]
+
+        Ex = defstruct(
+            "Ex",
+            [("x", Any, None)],
+            frozen=frozen,
+            weakref=True,
+            array_like=array_like,
+            namespace={"__post_init__": __post_init__},
+        )
+
+        if path == "init":
+            obj = Ex(1)
+        elif path == "json":
+            obj = msgspec.json.decode(b'{"x": 1}', type=Ex)
+        elif path == "json_array_like":
+            obj = msgspec.json.decode(b"[1]", type=Ex)
+        elif path == "msgpack_array_like":
+            obj = msgspec.msgpack.decode(msgspec.msgpack.encode([1]), type=Ex)
+        elif path == "convert_array_like":
+            obj = msgspec.convert([1], Ex)
+        elif path == "convert_from_attributes":
+            obj = msgspec.convert(SimpleNamespace(x=1), Ex, from_attributes=True)
+        else:
+            obj = msgspec.structs.replace(Ex(1), x=2)
+
+        assert gc.is_tracked(obj)
+        ref = weakref.ref(obj)
+        del obj
+        gc.collect()
+        assert ref() is None
+
 
 class TestOrderAndEq:
     @staticmethod
@@ -2204,6 +2271,24 @@ class TestRename:
 
         assert Test.__struct_encode_fields__ == ("from", "to")
 
+    def test_rename_mapping_getitem_error_propagates(self):
+        class Rename:
+            def __getitem__(self, key):
+                if key == "a":
+                    raise ZeroDivisionError("oops")
+                raise KeyError(key)
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+
+            class Test(Struct, rename=Rename()):
+                b: int
+                a: int
+
+        class Test2(Struct, rename=Rename()):
+            b: int
+
+        assert Test2.__struct_encode_fields__ == ("b",)
+
     def test_rename_bad_value(self):
         with pytest.raises(ValueError, match="rename='invalid' is unsupported"):
 
@@ -2297,8 +2382,19 @@ class TestRename:
 
 
 class TestDefStruct:
+    class PlainMeta(msgspec.StructMeta):
+        pass
+
+    class CustomMeta(msgspec.StructMeta):
+        def __new__(mcls, name, bases, namespace, **kwargs):
+            return super().__new__(mcls, name, bases, namespace, **kwargs)
+
+    class CustomBase(Struct, metaclass=CustomMeta):
+        pass
+
     def test_defstruct_simple(self):
         Point = defstruct("Point", ["x", "y"])
+        assert type(Point) is msgspec.StructMeta
         assert issubclass(Point, Struct)
         assert as_tuple(Point(1, 2)) == (1, 2)
         assert Point.__module__ == "tests.unit.test_struct"
@@ -2364,15 +2460,70 @@ class TestDefStruct:
         with pytest.raises(TypeError, match="must be a dict or None"):
             defstruct("Test", [], namespace=1)
 
-    def test_defstruct_bases(self):
-        class Base(Struct):
+    @pytest.mark.parametrize("meta", [msgspec.StructMeta, PlainMeta])
+    def test_defstruct_bases(self, meta):
+        class Base(Struct, metaclass=meta):
             z: int
 
         Point = defstruct("Point", ["x", "y"], bases=(Base,))
+        assert type(Point) is meta
         assert issubclass(Point, Base)
-        assert issubclass(Point, Struct)
-        assert as_tuple(Point(1, 2, 0)) == (1, 2, 0)
+        assert Point.__struct_fields__ == ("z", "x", "y")
         assert as_tuple(Point(1, 2, 3)) == (1, 2, 3)
+
+    def test_defstruct_custom_metaclass_hooks(self):
+        calls = []
+
+        class HookMeta(msgspec.StructMeta):
+            def __new__(mcls, name, bases, namespace, **kwargs):
+                calls.append(("new", name))
+                kwargs.setdefault("kw_only", True)
+                kwargs.setdefault("frozen", True)
+                return super().__new__(mcls, name, bases, namespace, **kwargs)
+
+            def __init__(cls, name, bases, namespace, **kwargs):
+                calls.append(("init", name))
+                super().__init__(name, bases, namespace, **kwargs)
+
+        class Base(Struct, metaclass=HookMeta, frozen=False):
+            z: int
+
+        calls.clear()
+        Dynamic = defstruct("Dynamic", [("x", int)], bases=(Base,))
+        assert calls == [("new", "Dynamic"), ("init", "Dynamic")]
+
+        assert Dynamic.__struct_config__.frozen is True
+        assert as_tuple(Dynamic(z=1, x=2)) == (1, 2)
+        with pytest.raises(TypeError, match="Extra positional arguments"):
+            Dynamic(2, z=1)
+
+        Explicit = defstruct(
+            "Explicit", ["x"], bases=(Base,), kw_only=False, frozen=False
+        )
+        assert Explicit.__struct_config__.frozen is False
+        assert Explicit(2, z=1).x == 2
+
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_config_flag_bool_called_once(self, base):
+        class Flag:
+            calls = 0
+
+            def __bool__(self):
+                self.calls += 1
+                return self.calls == 1
+
+        flag = Flag()
+        Dynamic = defstruct("Dynamic", [], bases=(base,), frozen=flag)
+        assert flag.calls == 1
+        assert Dynamic.__struct_config__.frozen is True
+
+    def test_defstruct_config_flag_bool_error(self):
+        class Flag:
+            def __bool__(self):
+                raise ValueError("invalid flag")
+
+        with pytest.raises(ValueError, match="invalid flag"):
+            defstruct("Dynamic", [], kw_only=Flag())
 
     def test_defstruct_bases_none(self):
         Point = defstruct("Point", ["x", "y"], bases=None)
@@ -2386,6 +2537,171 @@ class TestDefStruct:
     def test_defstruct_module_none(self):
         Test = defstruct("Test", [], module=None)
         assert Test.__module__ == "tests.unit.test_struct"
+
+    def test_defstruct_module_with_python_metaclass_new(self):
+        # The class belongs to the caller's module, even with a Python __new__.
+        with temp_module(
+            "from typing import ClassVar\nfrom msgspec import defstruct"
+        ) as mod:
+            mod.Base = self.CustomBase
+            mod.fields = ["x", "y", ("cv", "ClassVar[int]", 1)]
+            exec("Point = defstruct('Point', fields, bases=(Base,))", mod.__dict__)
+            assert mod.Point.__module__ == mod.__name__
+            assert mod.Point.__struct_fields__ == ("x", "y")
+            assert mod.Point.cv == 1
+            point = mod.Point(1, 2)
+            assert pickle.loads(pickle.dumps(point)) == point
+
+    @pytest.mark.parametrize("base, value", [(Struct, None), (CustomBase, 123)])
+    def test_defstruct_module_namespace_precedence(self, base, value):
+        namespace = {"__module__": value}
+        Test = defstruct("Test", [], bases=(base,), module=None, namespace=namespace)
+        assert Test.__module__ == value
+
+        Test = defstruct(
+            "Test", [], bases=(base,), module="testmod", namespace=namespace
+        )
+        assert Test.__module__ == "testmod"
+        assert namespace == {"__module__": value}
+
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_module_missing_globals_name(self, base):
+        scope = {"Base": base, "defstruct": defstruct}
+        exec(
+            "Expected = type(Base)('Expected', (Base,), {})\n"
+            "Actual = defstruct('Actual', [], bases=(Base,))\n",
+            scope,
+        )
+        assert "__name__" not in scope
+        missing = object()
+        assert getattr(scope["Actual"], "__module__", missing) == getattr(
+            scope["Expected"], "__module__", missing
+        )
+
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_module_namespace_lookup_error(self, base):
+        error = RuntimeError("module namespace lookup failed")
+
+        class RaisingKey:
+            def __hash__(self):
+                return hash("__module__")
+
+            def __eq__(self, other):
+                raise error
+
+        with pytest.raises(RuntimeError) as raised:
+            defstruct("Test", [], bases=(base,), namespace={RaisingKey(): "value"})
+        assert raised.value is error
+
+    def test_defstruct_metaclass_new_returns_non_struct(self):
+        # On `main` this crashed the interpreter; class syntax returns the
+        # value as-is, so `defstruct` must too.
+        class CustomMeta(msgspec.StructMeta):
+            def __new__(mcls, name, bases, namespace, **kwargs):
+                if name == "Base":
+                    return super().__new__(mcls, name, bases, namespace, **kwargs)
+                return 42
+
+        class Base(Struct, metaclass=CustomMeta):
+            pass
+
+        class Static(Base):
+            x: int
+
+        Dynamic = defstruct("Dynamic", ["x"], bases=(Base,))
+        assert Dynamic == Static == 42
+
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    @pytest.mark.parametrize("registered", [False, True])
+    def test_defstruct_classvar_caller_globals(self, base, registered):
+        # The caller may have no module or different globals from sys.modules.
+        with temp_module("") as mod:
+            name = mod.__name__ if registered else "_defstruct_generated"
+            assert (name in sys.modules) is registered
+            fields = [
+                ("x", int),
+                ("a", "ClassVar[int]", 1),
+                ("b", "typing.ClassVar[int]", 2),
+            ]
+            scope = dict(__name__=name, Base=base, defstruct=defstruct, fields=fields)
+            exec(
+                "import typing\n"
+                "from typing import ClassVar\n"
+                "T = defstruct('T', fields, bases=(Base,), module=None)",
+                scope,
+            )
+            T = scope["T"]
+            assert T.__module__ == name
+            assert T.__struct_fields__ == ("x",)
+            assert (T.a, T.b) == (1, 2)
+            assert "__msgspec_defstruct_globals__" not in T.__dict__
+
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_caller_globals_name_collision(self, base):
+        key = "__msgspec_defstruct_globals__"
+        Dynamic = defstruct("Dynamic", [key], bases=(base,))
+        assert getattr(Dynamic(1), key) == 1
+
+        class Static(base):
+            __msgspec_defstruct_globals__ = 2
+
+        assert Static.__msgspec_defstruct_globals__ == 2
+
+    @pytest.mark.parametrize("copy_annotations", [False, True])
+    def test_defstruct_nested_metaclass_copies_namespace(self, copy_annotations):
+        class Meta(msgspec.StructMeta):
+            def __new__(mcls, name, bases, namespace):
+                if name == "Outer":
+                    assert set(namespace) == {"__module__", "__annotations__", "cv"}
+                    inner = defstruct("Inner", [("cv", "ClassVar[int]", 2)])
+                    assert inner.__struct_fields__ == ("cv",)
+                    with pytest.raises(ValueError, match="nested failure"):
+                        defstruct("Rejected", [], bases=bases)
+                elif name == "Rejected":
+                    raise ValueError("nested failure")
+                namespace = namespace.copy()
+                if copy_annotations and name == "Outer":
+                    namespace["__annotations__"] = namespace["__annotations__"].copy()
+                return super().__new__(mcls, name, bases, namespace)
+
+        class Base(Struct, metaclass=Meta):
+            pass
+
+        scope = {"__name__": "_defstruct_outer", "Base": Base, "defstruct": defstruct}
+        exec(
+            "from typing import ClassVar\n"
+            "Outer = defstruct('Outer', [('cv', 'ClassVar[int]', 1)], bases=(Base,))",
+            scope,
+        )
+        assert scope["Outer"].__struct_fields__ == ()
+        assert scope["Outer"].cv == 1
+
+    def test_defstruct_nested_explicit_module(self):
+        class Meta(msgspec.StructMeta):
+            def __new__(mcls, name, bases, namespace):
+                if namespace.get("cv") == 1:
+                    inner = defstruct(
+                        name,
+                        [("cv", "ClassVar[int]", 2)],
+                        bases=bases,
+                        module=namespace["__module__"],
+                    )
+                    assert inner.__struct_fields__ == ("cv",)
+                    namespace = namespace.copy()
+                    namespace["__annotations__"] = namespace["__annotations__"].copy()
+                return super().__new__(mcls, name, bases, namespace)
+
+        class Base(Struct, metaclass=Meta):
+            pass
+
+        with temp_module("") as mod:
+            scope = {"__name__": mod.__name__, "Base": Base, "defstruct": defstruct}
+            exec(
+                "from typing import ClassVar\n"
+                "T = defstruct('T', [('cv', 'ClassVar[int]', 1)], bases=(Base,))",
+                scope,
+            )
+            assert scope["T"].__struct_fields__ == ()
 
     def test_defstruct_namespace(self):
         Test = defstruct(
@@ -2961,6 +3277,28 @@ class TestPostInit:
 
         with pytest.raises(TypeError):
             Bad2()
+
+    def test_post_init_lookup_error_propagates(self):
+        class Raises:
+            def __get__(self, obj, typ=None):
+                raise ZeroDivisionError("oops")
+
+        class Missing:
+            def __get__(self, obj, typ=None):
+                raise AttributeError("missing")
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+
+            class Ex(Struct):
+                x: int
+                __post_init__ = Raises()
+
+        # AttributeError still means "no __post_init__ defined"
+        class Ex2(Struct):
+            x: int
+            __post_init__ = Missing()
+
+        assert Ex2(1).x == 1
 
     def test_post_init_inheritance(self):
         called = False
