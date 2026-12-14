@@ -10329,7 +10329,12 @@ encoder_encode_into_common(
 
         if (offset > buf_size) {
             Py_ssize_t old_size = buf_size;
-            buf_size = Py_MAX(8, 1.5 * offset);
+            if (MS_UNLIKELY(offset > PY_SSIZE_T_MAX - (offset >> 1))) {
+                buf_size = PY_SSIZE_T_MAX;
+            }
+            else {
+                buf_size = Py_MAX(8, offset + (offset >> 1));
+            }
             if (PyByteArray_Resize(buf, buf_size) < 0) return NULL;
             /* Zero the gap between the old end of the buffer and `offset` */
             memset(PyByteArray_AS_STRING(buf) + old_size, 0, offset - old_size);
