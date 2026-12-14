@@ -3,6 +3,7 @@ import datetime
 import decimal
 import enum
 import gc
+import itertools
 import math
 import sys
 import uuid
@@ -2384,7 +2385,7 @@ class TestStruct:
             conv({"y": 2})
 
     @pytest.mark.parametrize("from_attributes", [False, True])
-    @pytest.mark.parametrize("mapcls", [UserDict, GetItemObj])
+    @pytest.mark.parametrize("mapcls", [dict, SubDict, UserDict, GetItemObj])
     def test_struct_int_keys_mapping_decimal_string_precedence(
         self, mapcls, from_attributes
     ):
@@ -2403,6 +2404,11 @@ class TestStruct:
         assert conv({"1": 5, "x": 6}) == Ex(5)
         # The integer key wins over the decimal string
         assert conv({1: 4, "1": 5, "x": 6}) == Ex(4)
+        # The order of the items doesn't matter
+        for items in itertools.permutations([(1, 4), ("1", 5), ("x", 6)]):
+            assert conv(dict(items)) == Ex(4)
+            assert conv(dict(i for i in items if i[0] != 1)) == Ex(5)
+            assert conv(dict(i for i in items if i[0] != "1")) == Ex(4)
         # Non-canonical spellings are not int keys
         assert conv({"01": 5}) == Ex(0)
 

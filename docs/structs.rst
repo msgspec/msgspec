@@ -974,7 +974,9 @@ A few things to note:
   :mod:`msgspec.yaml` and :mod:`msgspec.toml`) get the compact keys as well.
   ``to_builtins`` keys int-keyed fields by their integer key, or by its decimal
   string when ``str_keys=True``. ``convert`` accepts the integer key, its
-  canonical decimal string, or the field name, tried in that order. This holds
+  canonical decimal string, or the field name. If a message spells the same
+  field more than one way, the integer key wins over the decimal string, which
+  wins over the field name, whatever their order in the message. This holds
   for any `collections.abc.Mapping` instance, whether or not
   ``from_attributes=True`` is set. Every other object is read by field name
   alone, including ones with a positional ``__getitem__`` such as `sqlite3.Row`

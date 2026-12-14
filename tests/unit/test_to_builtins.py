@@ -1003,6 +1003,45 @@ class TestOrder:
             res, msgspec.json.decode(msgspec.json.encode(msg, order="sorted"))
         )
 
+    @pytest.mark.parametrize("proto", ["to_builtins", "msgpack", "json"])
+    def test_order_struct_int_keys_enc_hook_replaces_field(self, proto):
+        """An `enc_hook` may replace fields that haven't been emitted yet. The
+        values collected for sorting must stay alive (regression test)."""
+
+        class Custom:
+            pass
+
+        class Ex(Struct, int_keys={"a": 1, "b": 2}):
+            a: Any
+            b: Any
+            c: Any
+
+        def new_list():
+            return [str(i) * 50 for i in range(200)]
+
+        msg = Ex(Custom(), new_list(), new_list())
+
+        def enc_hook(obj):
+            # Drop the only references to the remaining values
+            msg.b = None
+            msg.c = None
+            gc.collect()
+            return "custom"
+
+        if proto == "to_builtins":
+            res = to_builtins(msg, order="sorted", enc_hook=enc_hook)
+        elif proto == "msgpack":
+            buf = msgspec.msgpack.encode(msg, order="sorted", enc_hook=enc_hook)
+            res = msgspec.msgpack.decode(buf)
+        else:
+            buf = msgspec.json.encode(msg, order="sorted", enc_hook=enc_hook)
+            res = {
+                (k if k == "c" else int(k)): v
+                for k, v in msgspec.json.decode(buf).items()
+            }
+
+        assert res == {1: "custom", 2: new_list(), "c": new_list()}
+
     def test_order_struct_int_keys_omit_defaults(self):
         class Ex(Struct, omit_defaults=True, int_keys={"a": 2, "b": 1}):
             a: int = 0

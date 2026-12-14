@@ -14216,9 +14216,23 @@ _mp_struct_sortitem_lt(const MpStructSortItem *a, const MpStructSortItem *b) {
  * array sorted per `_mp_struct_sortitem_lt` (integer keys ascending, then string
  * keys bytewise). Honors `omit_defaults`, skips UNSET fields, and includes the
  * tag (as a string key) for tagged structs. Shared by the msgpack, JSON and
- * `to_builtins` `order='sorted'` paths; only the emission differs. On success
- * `*items_out` (possibly NULL for a fieldless struct) must be freed with
- * PyMem_Free. Returns 0 on success, -1 (with an exception set) on error. */
+ * `to_builtins` `order='sorted'` paths; only the emission differs.
+ *
+ * Each item holds a strong reference to its value: emitting a value may call
+ * back into user code (`enc_hook`), which is free to replace the fields of
+ * `obj` that haven't been emitted yet. On success `*items_out` (possibly NULL
+ * for a fieldless struct) must be released with
+ * `struct_sorted_intkey_items_free`. Returns 0 on success, -1 (with an
+ * exception set) on error. */
+static void
+struct_sorted_intkey_items_free(MpStructSortItem *items, Py_ssize_t n) {
+    if (items == NULL) return;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        Py_DECREF(items[i].val);
+    }
+    PyMem_Free(items);
+}
+
 static int
 struct_sorted_intkey_items(
     StructMetaObject *struct_type, PyObject *obj,
@@ -14248,12 +14262,12 @@ struct_sorted_intkey_items(
         it->is_int = 0;
         it->skey = unicode_str_and_size_nocheck(tag_field, &it->skey_size);
         it->keyobj = tag_field;
-        it->val = tag_value;
+        it->val = Py_NewRef(tag_value);
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_get_index(obj, i);
         if (MS_UNLIKELY(val == NULL)) {
-            PyMem_Free(items);
+            struct_sorted_intkey_items_free(items, n);
             return -1;
         }
         if (MS_UNLIKELY(val == UNSET)) continue;
@@ -14273,7 +14287,7 @@ struct_sorted_intkey_items(
             it->skey = unicode_str_and_size_nocheck(PyTuple_GET_ITEM(fields, i), &it->skey_size);
             it->keyobj = PyTuple_GET_ITEM(fields, i);
         }
-        it->val = val;
+        it->val = Py_NewRef(val);
     }
 
     /* insertion sort -- struct field counts are small */
@@ -14316,7 +14330,7 @@ mpack_encode_struct_object_sorted_intkeys(
     }
     status = 0;
 cleanup:
-    if (items != NULL) PyMem_Free(items);
+    struct_sorted_intkey_items_free(items, n);
     Py_LeaveRecursiveCall();
     return status;
 }
@@ -15767,7 +15781,7 @@ json_encode_struct_object_sorted_intkeys(
     *(self->output_buffer_raw + self->output_len - 1) = '}';
     status = 0;
 cleanup:
-    if (items != NULL) PyMem_Free(items);
+    struct_sorted_intkey_items_free(items, n);
     Py_LeaveRecursiveCall();
     return status;
 }
@@ -21642,7 +21656,7 @@ to_builtins_struct_sorted_intkeys(
     ok = true;
 
 cleanup:
-    if (items != NULL) PyMem_Free(items);
+    struct_sorted_intkey_items_free(items, n);
     if (!ok) {
         Py_CLEAR(out);
     }
@@ -23215,6 +23229,28 @@ convert_is_str_key(PyObject *key, PathNode *path) {
 }
 
 
+/* Check if the item just read from the dict `obj` for field `field_index` is
+ * shadowed by a higher priority spelling of the same field: the field's
+ * integer key, or (when the item is keyed by the field name rather than the
+ * decimal string) the integer key's decimal string. Returns 1 if shadowed, 0
+ * if not, -1 on error. */
+static int
+convert_dict_int_key_field_shadowed(
+    StructMetaObject *struct_type, PyObject *obj,
+    Py_ssize_t field_index, bool is_decimal_str
+) {
+    PyObject *int_key = PyTuple_GET_ITEM(
+        struct_type->struct_encode_int_keys, field_index
+    );
+    if (int_key == Py_None) return 0;
+
+    int status = PyDict_Contains(obj, int_key);
+    if (status != 0 || is_decimal_str) return status;
+    return PyDict_Contains(
+        obj, PyTuple_GET_ITEM(struct_type->struct_encode_int_key_strs, field_index)
+    );
+}
+
 static PyObject *
 convert_dict_to_struct(
     ConvertState *self, PyObject *obj, StructInfo *info, PathNode *path,
@@ -23270,8 +23306,26 @@ convert_dict_to_struct(
          * matching the JSON decoder; anything else is matched as a field name. */
         if (MS_UNLIKELY(has_int_keys)) {
             field_index = struct_int_key_index_from_str(struct_type, key, key_size);
+            bool is_decimal_str = field_index >= 0;
+            if (!is_decimal_str) {
+                field_index = StructMeta_get_field_index(
+                    struct_type, key, key_size, &pos
+                );
+            }
+            if (field_index >= 0) {
+                /* A dict may spell the same field more than one way. The
+                 * integer key wins over its decimal string, which wins over
+                 * the field name, whatever the order of the items (the same
+                 * priority `convert_object_to_struct` uses for other
+                 * mappings). */
+                int shadowed = convert_dict_int_key_field_shadowed(
+                    struct_type, obj, field_index, is_decimal_str
+                );
+                if (shadowed < 0) goto error;
+                if (shadowed) continue;
+            }
         }
-        if (field_index < 0) {
+        else {
             field_index = StructMeta_get_field_index(struct_type, key, key_size, &pos);
         }
         if (field_index < 0) {
