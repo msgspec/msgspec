@@ -1272,6 +1272,48 @@ class TestDict:
         ):
             convert(dictcls({"x": 1}), dict[int, str])
 
+    @pytest.mark.parametrize(
+        "annot, msg, err_msg",
+        [
+            (
+                dict[str, Annotated[int, Meta(ge=0)]],
+                {"x": -1},
+                r"Expected `int` >= 0 - at `\$\[\.\.\.\]`",
+            ),
+            (
+                dict[str, int],
+                {"x": True},
+                r"Expected `int`, got `bool` - at `\$\[\.\.\.\]`",
+            ),
+            (
+                dict[Annotated[int, Meta(ge=0)], int],
+                {-1: 0},
+                r"Expected `int` >= 0 - at `key` in `\$`",
+            ),
+            (
+                dict[float, int],
+                {SubFloat(1): 0},
+                r"Expected `float`, got `SubFloat` - at `key` in `\$`",
+            ),
+            (
+                TypedDict("Ex", {"x": int}),
+                {"x": True},
+                r"Expected `int`, got `bool` - at `\$\.x`",
+            ),
+        ],
+    )
+    def test_dict_item_validated(self, annot, msg, err_msg):
+        with pytest.raises(ValidationError, match=err_msg):
+            convert(msg, annot)
+
+    def test_dict_int_subclass_items(self):
+        class MyInt(int):
+            pass
+
+        ((key, val),) = convert({MyInt(1): MyInt(2)}, dict[int, int]).items()
+        assert type(key) is int
+        assert type(val) is int
+
     def test_unhashable_key(self, dictcls):
         """A key that converts to an unhashable value can't be added to the
         output dict, this should raise a `ValidationError` rather than a bare
@@ -3291,27 +3333,12 @@ class TestCustom:
         else:
             assert str(rec.value) == "Oops!"
 
-    def test_custom_dict_keys_hook_clears_input(self):
-        class Custom:
-            pass
-
-        msg = {"x": Custom()}
-        ref = weakref.ref(msg["x"])
-
-        def dec_hook(typ, x):
-            msg.clear()
-            assert ref() is not None
-            return Custom()
-
-        res = convert(msg, dict[Custom, Any], dec_hook=dec_hook)
-        assert list(res.values()) == [ref()]
-
     def test_custom_tuple_dict_keys_hook_clears_input(self):
-        class Custom:
+        class Item:
             pass
 
-        key = (Custom(), Custom())
-        value = Custom()
+        key = (Item(), Item())
+        value = Item()
         refs = [weakref.ref(x) for x in [*key, value]]
         msg = {key: value}
         del key, value
@@ -3319,25 +3346,22 @@ class TestCustom:
         def dec_hook(typ, x):
             msg.clear()
             assert all(ref() is not None for ref in refs)
-            return Custom()
+            return complex()
 
-        res = convert(msg, dict[tuple[Custom, Custom], Any], dec_hook=dec_hook)
+        res = convert(msg, dict[tuple[complex, complex], Any], dec_hook=dec_hook)
         assert list(res.values()) == [refs[-1]()]
 
     @pytest.mark.parametrize(
-        "make_type",
+        "typ",
         [
-            lambda c: dict[str, list[c]],
-            lambda c: msgspec.defstruct("Ex", [("x", list[c])]),
-            lambda c: TypedDict("Ex", {"x": list[c]}),
-            lambda c: make_dataclass("Ex", [("x", list[c])]),
+            dict[str, list[complex]],
+            msgspec.defstruct("Ex", [("x", list[complex])]),
+            TypedDict("Ex", {"x": list[complex]}),
+            make_dataclass("Ex", [("x", list[complex])]),
         ],
         ids=["dict", "struct", "typeddict", "dataclass"],
     )
-    def test_custom_hook_clears_input_dict(self, make_type):
-        class Custom:
-            pass
-
+    def test_custom_hook_clears_input_dict(self, typ):
         class Item:
             pass
 
@@ -3347,11 +3371,12 @@ class TestCustom:
         def dec_hook(typ, x):
             msg.clear()
             assert all(item() is not None for item in items)
-            return Custom()
+            return complex()
 
-        res = convert(msg, make_type(Custom), dec_hook=dec_hook)
+        res = convert(msg, typ, dec_hook=dec_hook)
         x = res["x"] if isinstance(res, dict) else res.x
-        assert [type(i) for i in x] == [Custom, Custom]
+        assert x == [0j, 0j]
+        assert all(item() is None for item in items)
 
     class Ex(NamedTuple):
         a: complex
