@@ -242,11 +242,19 @@ def test_custom():
     assert mi.type_info(complex) == mi.CustomType(complex)
 
 
-def test_custom_with_args():
+def test_custom_generic_with_args():
     class MyGeneric(Generic[T]):
         value: T
 
-    assert mi.type_info(MyGeneric[int]) == mi.CustomType(MyGeneric[int])
+    assert mi.type_info(MyGeneric[int]) == mi.CustomType(MyGeneric, (int,))
+    assert mi.type_info(MyGeneric[set]) == mi.CustomType(MyGeneric, (set,))
+
+
+def test_custom_typing_args():
+    # Make sure the type args are preserved and not flattened.
+    assert mi.type_info(typing.Callable[[int, str], bool]) == mi.CustomType(
+        collections.abc.Callable, ([int, str], bool)
+    )
 
 
 @pytest.mark.parametrize(

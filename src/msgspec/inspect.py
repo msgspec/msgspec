@@ -7,7 +7,7 @@ import sys
 import uuid
 from collections.abc import Iterable
 from types import UnionType as _types_UnionType
-from typing import Any, Final, Literal, TypeVar, Union
+from typing import Any, Final, Literal, TypeVar, Union, get_args
 
 try:
     from typing import TypeAliasType as _TypeAliasType  # type: ignore
@@ -323,9 +323,13 @@ class CustomType(Type):
     ----------
     cls: type
         The corresponding custom type.
+    type_args: tuple
+        A tuple of typing args for this custom type. For instance, `SomeGeneric[int]`
+        would have `cls=SomeGeneric` and `type_args=(int,)`. Defaults to `None`.
     """
 
     cls: type
+    type_args: tuple[Any, ...] | None = None
 
 
 class UnionType(Type):
@@ -678,7 +682,11 @@ def _origin_args_metadata(t):
             elif type(origin) is _TypeAliasType:
                 t = origin.__value__[t.__args__]
             else:
-                args = getattr(t, "__args__", None)
+                # Use get_args instead of __args__ since the latter flattens nested
+                # tuples:
+                #   Callable[[int], str].__args__ == (int, str)
+                #   get_args(Callable[[int], str]) == ([int], str)
+                args = get_args(t)
                 origin = _CONCRETE_TYPES.get(origin, origin)
                 break
         else:
@@ -1042,4 +1050,4 @@ class _Translator:
             )
             return out
         else:
-            return CustomType(t[args] if args else t)
+            return CustomType(cls=t, type_args=args)
