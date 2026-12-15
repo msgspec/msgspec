@@ -10,7 +10,7 @@ from base64 import b64encode
 from collections import UserDict
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from threading import Event
 from typing import (
     Annotated,
@@ -1271,6 +1271,48 @@ class TestDict:
             ValidationError, match=r"Expected `int`, got `str` - at `key` in `\$`"
         ):
             convert(dictcls({"x": 1}), dict[int, str])
+
+    @pytest.mark.parametrize(
+        "annot, msg, err_msg",
+        [
+            (
+                dict[str, Annotated[int, Meta(ge=0)]],
+                {"x": -1},
+                r"Expected `int` >= 0 - at `\$\[\.\.\.\]`",
+            ),
+            (
+                dict[str, int],
+                {"x": True},
+                r"Expected `int`, got `bool` - at `\$\[\.\.\.\]`",
+            ),
+            (
+                dict[Annotated[int, Meta(ge=0)], int],
+                {-1: 0},
+                r"Expected `int` >= 0 - at `key` in `\$`",
+            ),
+            (
+                dict[float, int],
+                {SubFloat(1): 0},
+                r"Expected `float`, got `SubFloat` - at `key` in `\$`",
+            ),
+            (
+                TypedDict("Ex", {"x": int}),
+                {"x": True},
+                r"Expected `int`, got `bool` - at `\$\.x`",
+            ),
+        ],
+    )
+    def test_dict_item_validated(self, annot, msg, err_msg):
+        with pytest.raises(ValidationError, match=err_msg):
+            convert(msg, annot)
+
+    def test_dict_int_subclass_items(self):
+        class MyInt(int):
+            pass
+
+        ((key, val),) = convert({MyInt(1): MyInt(2)}, dict[int, int]).items()
+        assert type(key) is int
+        assert type(val) is int
 
     def test_unhashable_key(self, dictcls):
         """A key that converts to an unhashable value can't be added to the
@@ -3290,6 +3332,51 @@ class TestCustom:
             assert type(rec.value.__cause__) is err_cls
         else:
             assert str(rec.value) == "Oops!"
+
+    def test_custom_tuple_dict_keys_hook_clears_input(self):
+        class Item:
+            pass
+
+        key = (Item(), Item())
+        value = Item()
+        refs = [weakref.ref(x) for x in [*key, value]]
+        msg = {key: value}
+        del key, value
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert all(ref() is not None for ref in refs)
+            return complex()
+
+        res = convert(msg, dict[tuple[complex, complex], Any], dec_hook=dec_hook)
+        assert list(res.values()) == [refs[-1]()]
+
+    @pytest.mark.parametrize(
+        "typ",
+        [
+            dict[str, list[complex]],
+            msgspec.defstruct("Ex", [("x", list[complex])]),
+            TypedDict("Ex", {"x": list[complex]}),
+            make_dataclass("Ex", [("x", list[complex])]),
+        ],
+        ids=["dict", "struct", "typeddict", "dataclass"],
+    )
+    def test_custom_hook_clears_input_dict(self, typ):
+        class Item:
+            pass
+
+        msg = {"x": [Item(), Item()]}
+        items = [weakref.ref(x) for x in msg["x"]]
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert all(item() is not None for item in items)
+            return complex()
+
+        res = convert(msg, typ, dec_hook=dec_hook)
+        x = res["x"] if isinstance(res, dict) else res.x
+        assert x == [0j, 0j]
+        assert all(item() is None for item in items)
 
     class Ex(NamedTuple):
         a: complex

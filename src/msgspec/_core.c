@@ -22036,13 +22036,12 @@ convert_raw(
 }
 
 /* True if `convert` returns `item` unchanged without running Python code.
- * Such items are returned directly to keep lists and tuples of `int`, `float`
- * and `str` fast. No Python code runs for them, so a list item of this kind
- * needs no reference to keep it alive either. */
+ * Such items are returned directly to keep containers of `int`, `float` and
+ * `str` fast. No Python code runs for them, so an item of this kind needs no
+ * reference to keep it alive either. */
 static bool
-convert_returns_item(PyObject *item, TypeNode *type) {
+convert_returns_item(PyObject *item, uint64_t types) {
     PyTypeObject *item_type = Py_TYPE(item);
-    uint64_t types = type->types;
     return (
         types == MS_TYPE_ANY
         || (types == MS_TYPE_STR && item_type == &PyUnicode_Type)
@@ -22063,7 +22062,7 @@ convert_seq_item(
     if (PyTuple_Check(seq)) {
         /* Tuples cannot be modified, their items live as long as the tuple */
         item = PyTuple_GET_ITEM(seq, i);
-        if (convert_returns_item(item, type)) return Py_NewRef(item);
+        if (convert_returns_item(item, type->types)) return Py_NewRef(item);
         return convert(self, item, type, path);
     }
     if (MS_UNLIKELY(i >= PyList_GET_SIZE(seq))) {
@@ -22073,7 +22072,7 @@ convert_seq_item(
         return NULL;
     }
     item = PyList_GET_ITEM(seq, i);
-    if (convert_returns_item(item, type)) return Py_NewRef(item);
+    if (convert_returns_item(item, type->types)) return Py_NewRef(item);
     Py_INCREF(item);
     PyObject *out = convert(self, item, type, path);
     Py_DECREF(item);
@@ -22552,15 +22551,31 @@ convert_dict_to_dict(
     PyObject *key_obj = NULL, *val_obj = NULL;
     Py_ssize_t pos = 0;
     while (PyDict_Next(obj, &pos, &key_obj, &val_obj)) {
+        /* Converting may run Python code that removes the item from `obj`.
+         * If `val_obj` needs no conversion, this reference is returned. */
+        Py_INCREF(val_obj);
         PyObject *key;
         if (PyUnicode_CheckExact(key_obj)) {
+            /* `convert_str` holds `key_obj` itself while the decode hook runs */
             key = convert_str(self, key_obj, true, key_type, &key_path);
         }
-        else {
-            key = convert(self, key_obj, key_type, &key_path);
+        else if (convert_returns_item(key_obj, key_type->types)) {
+            key = Py_NewRef(key_obj);
         }
-        if (MS_UNLIKELY(key == NULL)) goto error;
-        PyObject *val = convert(self, val_obj, val_type, &val_path);
+        else {
+            Py_INCREF(key_obj);
+            key = convert(self, key_obj, key_type, &key_path);
+            Py_DECREF(key_obj);
+        }
+        if (MS_UNLIKELY(key == NULL)) {
+            Py_DECREF(val_obj);
+            goto error;
+        }
+        PyObject *val = val_obj;
+        if (!convert_returns_item(val_obj, val_type->types)) {
+            val = convert(self, val_obj, val_type, &val_path);
+            Py_DECREF(val_obj);
+        }
         if (MS_UNLIKELY(val == NULL)) {
             Py_DECREF(key);
             goto error;
@@ -22602,6 +22617,22 @@ convert_mapping_to_dict(
         out = convert_dict_to_dict(self, temp, type, path);
     }
     Py_DECREF(temp);
+    return out;
+}
+
+/* Convert `val`, a value of a dict being converted. Python code run during
+ * conversion may remove it from the dict, so it is held while converted. */
+static PyObject *
+convert_dict_value(
+    ConvertState *self, PyObject *val, TypeNode *type, PathNode *path
+) {
+    /* Ignore TypedDict/dataclass field metadata */
+    if (convert_returns_item(val, type->types & ~MS_EXTRA_FLAG)) {
+        return Py_NewRef(val);
+    }
+    Py_INCREF(val);
+    PyObject *out = convert(self, val, type, path);
+    Py_DECREF(val);
     return out;
 }
 
@@ -22658,7 +22689,7 @@ convert_dict_to_struct(
         }
         else {
             PathNode field_path = {path, field_index, (PyObject *)struct_type};
-            PyObject *val = convert(
+            PyObject *val = convert_dict_value(
                 self, val_obj, info->types[field_index], &field_path
             );
             if (val == NULL) goto error;
@@ -22723,7 +22754,9 @@ convert_dict_to_typeddict(
         if (field != NULL) {
             if (field_type->types & MS_EXTRA_FLAG) nrequired++;
             PathNode field_path = {path, PATH_STR, field};
-            PyObject *val = convert(self, val_obj, field_type, &field_path);
+            PyObject *val = convert_dict_value(
+                self, val_obj, field_type, &field_path
+            );
             if (val == NULL) goto error;
             int status = PyDict_SetItem(out, field, val);
             Py_DECREF(val);
@@ -22774,7 +22807,9 @@ convert_dict_to_dataclass(
         );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
-            PyObject *val = convert(self, val_obj, field_type, &field_path);
+            PyObject *val = convert_dict_value(
+                self, val_obj, field_type, &field_path
+            );
             if (val == NULL) goto error;
             int status = PyObject_GenericSetAttr(out, field, val);
             Py_DECREF(val);
