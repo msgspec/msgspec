@@ -5,6 +5,7 @@ import gc
 import math
 import sys
 import uuid
+import weakref
 from base64 import b64encode
 from collections import UserDict
 from collections.abc import MutableMapping
@@ -121,6 +122,10 @@ class SubSet(set):
 
 
 class SubFrozenSet(frozenset):
+    pass
+
+
+class SubFloat(float):
     pass
 
 
@@ -1003,6 +1008,28 @@ class TestSequences:
             ValidationError, match=r"Expected `int`, got `str` - at `\$\[0\]`"
         ):
             assert convert(in_type(["bad"]), out_annot)
+
+    @pytest.mark.parametrize(
+        "item_annot, msg, err_msg",
+        [
+            (Annotated[int, Meta(ge=0)], [-1], r"Expected `int` >= 0 - at `\$\[0\]`"),
+            (
+                Annotated[float, Meta(ge=0)],
+                [-1.5],
+                r"Expected `float` >= 0.0 - at `\$\[0\]`",
+            ),
+            (
+                Annotated[str, Meta(max_length=1)],
+                ["ab"],
+                r"Expected `str` of length <= 1 - at `\$\[0\]`",
+            ),
+            (int, [True], r"Expected `int`, got `bool` - at `\$\[0\]`"),
+            (float, [SubFloat(1)], r"Expected `float`, got `SubFloat` - at `\$\[0\]`"),
+        ],
+    )
+    def test_sequence_item_validated(self, item_annot, msg, err_msg):
+        with pytest.raises(ValidationError, match=err_msg):
+            convert(msg, list[item_annot])
 
     @pytest.mark.parametrize("out_type", [list, tuple, set, frozenset])
     def test_sequence_wrong_type(self, out_type):
@@ -3263,6 +3290,51 @@ class TestCustom:
             assert type(rec.value.__cause__) is err_cls
         else:
             assert str(rec.value) == "Oops!"
+
+    class Ex(NamedTuple):
+        a: complex
+        b: complex
+
+    class Point(Struct, array_like=True):
+        a: complex
+        b: complex
+
+    @pytest.mark.parametrize(
+        "target, expected",
+        [
+            (list[complex], [1 + 0j, 3 + 0j]),
+            (tuple[complex, ...], (1 + 0j, 3 + 0j)),
+            (tuple[complex, complex], (1 + 0j, 3 + 0j)),
+            (set[complex], {1 + 0j, 3 + 0j}),
+            (Ex, Ex(1 + 0j, 3 + 0j)),
+            (Point, Point(1 + 0j, 3 + 0j)),
+        ],
+        ids=["list", "vartuple", "fixtuple", "set", "namedtuple", "array_like"],
+    )
+    def test_custom_hook_grows_input_list(self, target, expected):
+        msg = [1, 2]
+
+        def dec_hook(typ, x):
+            msg.extend([0] * 1000)
+            msg[1] = 3
+            return complex(x)
+
+        assert convert(msg, target, dec_hook=dec_hook) == expected
+
+    def test_custom_hook_clears_input_list(self):
+        class MyList(list):  # weakref support
+            pass
+
+        msg = [MyList([1]), MyList([2])]
+        first = weakref.ref(msg[0])
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert first() is not None
+            return complex(x)
+
+        with pytest.raises(RuntimeError, match="list changed size during conversion"):
+            convert(msg, list[tuple[complex, ...]], dec_hook=dec_hook)
 
     def test_custom(self):
         def dec_hook(typ, x):
