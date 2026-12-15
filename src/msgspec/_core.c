@@ -14553,7 +14553,7 @@ mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -15312,7 +15312,7 @@ json_encode_dict_key_noinline(EncoderState *self, PyObject *obj) {
     else if (PyType_IsSubtype(type, (PyTypeObject *)(self->mod->UUIDType))) {
         return json_encode_uuid(self, obj);
     }
-    else if (self->enc_hook != NULL) {
+    else if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -15741,7 +15741,7 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -21597,7 +21597,7 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         PyObject *out = NULL;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);

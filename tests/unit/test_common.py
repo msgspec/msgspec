@@ -5562,9 +5562,11 @@ class TestUnset:
         msg = proto.encode({"x": 1})
         assert dec.decode(msg) == Ex(1)
 
-    def test_encode_unset_errors_other_contexts(self, proto):
+    @pytest.mark.parametrize("enc_hook", [None, str])
+    @pytest.mark.parametrize("obj", [UNSET, {"x": UNSET}, {UNSET: 1}])
+    def test_encode_unset_errors_other_contexts(self, proto, obj, enc_hook):
         with pytest.raises(TypeError):
-            proto.encode(UNSET)
+            proto.encode(obj, enc_hook=enc_hook)
 
     @pytest.mark.parametrize("kind", ["struct", "dataclass", "attrs"])
     def test_unset_encode(self, kind, proto):
