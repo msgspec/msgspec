@@ -336,6 +336,17 @@ class TestEncoderMisc:
         assert buf.startswith(prefix + bytes(20 - len(prefix)))
         assert b"Z" not in buf
 
+    @pytest.mark.parametrize(
+        "offset",
+        [sys.maxsize, (sys.maxsize // 3) * 2 + 10, (sys.maxsize // 3) * 2 + 1],
+    )
+    def test_encode_into_large_offset_overflow(self, offset):
+        enc = msgspec.json.Encoder()
+        buf = bytearray(b"abc")
+        with pytest.raises(MemoryError):
+            enc.encode_into(1, buf, offset)
+        assert buf == b"abc"
+
     @pytest.mark.parametrize("n", range(3))
     @pytest.mark.parametrize("iterable", [False, True])
     def test_encode_lines(self, n, iterable):
