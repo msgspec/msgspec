@@ -8034,6 +8034,39 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
     return val;
 }
 
+/* Get the number of leading fields of obj that an array_like encoding includes,
+ * which is all nfields minus any UNSET fields at the end. A decoder fills the
+ * fields missing from the end of an array with their defaults, so only those
+ * can be left out. An UNSET field before a set field is counted, and
+ * Struct_array_like_get_index raises an error for it. */
+static inline Py_ssize_t
+Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
+    while (nfields > 0 && MS_UNLIKELY(Struct_get_index_noerror(obj, nfields - 1) == UNSET)) {
+        nfields--;
+    }
+    return nfields;
+}
+
+/* Get the value of field index of obj for an array_like encoding, for an index
+ * below Struct_array_like_len. An UNSET value there raises a TypeError, so it
+ * never reaches the encoder, where an enc_hook could encode a value in the
+ * field's place. */
+static PyObject *
+Struct_array_like_get_index(PyObject *obj, Py_ssize_t index) {
+    PyObject *val = Struct_get_index(obj, index);
+    if (MS_UNLIKELY(val == UNSET)) {
+        StructMetaObject *cls = (StructMetaObject *)Py_TYPE(obj);
+        PyErr_Format(
+            PyExc_TypeError,
+            "Struct field %R is UNSET, but array_like structs can omit only "
+            "trailing UNSET fields",
+            PyTuple_GET_ITEM(cls->struct_fields, index)
+        );
+        return NULL;
+    }
+    return val;
+}
+
 static MS_INLINE int
 Struct_post_init(StructMetaObject *st_type, PyObject *obj) {
     if (st_type->post_init != NULL) {
@@ -13890,7 +13923,7 @@ mpack_encode_struct_array(
     PyObject *tag_value = struct_type->struct_tag_value;
     int tagged = tag_value != NULL;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
     Py_ssize_t len = nfields + tagged;
 
     if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
@@ -13900,8 +13933,8 @@ mpack_encode_struct_array(
         if (mpack_encode(self, tag_value) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_get_index(obj, i);
-        if (val == NULL || mpack_encode(self, val) < 0) goto cleanup;
+        PyObject *val = Struct_array_like_get_index(obj, i);
+        if (val == NULL || mpack_encode_inline(self, val) < 0) goto cleanup;
     }
     status = 0;
 cleanup:
@@ -15372,7 +15405,7 @@ json_encode_struct_array(
     int status = -1;
     PyObject *tag_value = struct_type->struct_tag_value;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
 
     if (nfields == 0 && tag_value == NULL) return ms_write(self, "[]", 2);
     if (ms_write(self, "[", 1) < 0) return -1;
@@ -15382,9 +15415,9 @@ json_encode_struct_array(
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_get_index(obj, i);
+        PyObject *val = Struct_array_like_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (json_encode(self, val) < 0) goto cleanup;
+        if (json_encode_inline(self, val) < 0) goto cleanup;
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
@@ -21017,6 +21050,7 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
 
     if (struct_type->array_like == OPT_TRUE) {
         Py_ssize_t tagged = (tag_value != NULL);
+        nfields = Struct_array_like_len(obj, nfields);
         Py_ssize_t size = nfields + tagged;
         if (is_key) {
             out = PyTuple_New(size);
@@ -21036,7 +21070,7 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
             }
         }
         for (Py_ssize_t i = 0; i < nfields; i++) {
-            PyObject *val = Struct_get_index(obj, i);
+            PyObject *val = Struct_array_like_get_index(obj, i);
             if (val == NULL) goto cleanup;
             PyObject *val2 = to_builtins(self, val, is_key);
             if (val2 == NULL) goto cleanup;
