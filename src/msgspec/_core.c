@@ -174,10 +174,6 @@ _PyFrozenDict_NewSteal(PyObject *dict) {
 /* Capacity of a list */
 #define LIST_CAPACITY(x) (((PyListObject *)x)->allocated)
 
-/* Get the raw items pointer for a list and tuple */
-#define LIST_ITEMS(x) (((PyListObject *)(x))->ob_item)
-#define TUPLE_ITEMS(x) (((PyTupleObject *)(x))->ob_item)
-
 /* Fast shrink of bytes & bytearray objects. This doesn't do any memory
  * allocations, it just shrinks the size of the view presented to Python. Since
  * outputs of `encode` should be short lived (immediately written to a
@@ -8296,6 +8292,39 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
     return val;
 }
 
+/* Get the number of leading fields of obj that an array_like encoding includes,
+ * which is all nfields minus any UNSET fields at the end. A decoder fills the
+ * fields missing from the end of an array with their defaults, so only those
+ * can be left out. An UNSET field before a set field is counted, and
+ * Struct_array_like_get_index raises an error for it. */
+static inline Py_ssize_t
+Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
+    while (nfields > 0 && MS_UNLIKELY(Struct_get_index_noerror(obj, nfields - 1) == UNSET)) {
+        nfields--;
+    }
+    return nfields;
+}
+
+/* Get the value of field index of obj for an array_like encoding, for an index
+ * below Struct_array_like_len. An UNSET value there raises a TypeError, so it
+ * never reaches the encoder, where an enc_hook could encode a value in the
+ * field's place. */
+static PyObject *
+Struct_array_like_get_index(PyObject *obj, Py_ssize_t index) {
+    PyObject *val = Struct_get_index(obj, index);
+    if (MS_UNLIKELY(val == UNSET)) {
+        StructMetaObject *cls = (StructMetaObject *)Py_TYPE(obj);
+        PyErr_Format(
+            PyExc_TypeError,
+            "Struct field %R is UNSET, but array_like structs can omit only "
+            "trailing UNSET fields",
+            PyTuple_GET_ITEM(cls->struct_fields, index)
+        );
+        return NULL;
+    }
+    return val;
+}
+
 static MS_INLINE int
 Struct_post_init(StructMetaObject *st_type, PyObject *obj) {
     if (st_type->post_init != NULL) {
@@ -10597,7 +10626,12 @@ encoder_encode_into_common(
 
         if (offset > buf_size) {
             Py_ssize_t old_size = buf_size;
-            buf_size = Py_MAX(8, 1.5 * offset);
+            if (MS_UNLIKELY(offset > PY_SSIZE_T_MAX - (offset >> 1))) {
+                buf_size = PY_SSIZE_T_MAX;
+            }
+            else {
+                buf_size = Py_MAX(8, offset + (offset >> 1));
+            }
             if (PyByteArray_Resize(buf, buf_size) < 0) return NULL;
             /* Zero the gap between the old end of the buffer and `offset` */
             memset(PyByteArray_AS_STRING(buf) + old_size, 0, offset - old_size);
@@ -14157,7 +14191,7 @@ mpack_encode_struct_array(
     PyObject *tag_value = struct_type->struct_tag_value;
     int tagged = tag_value != NULL;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
     Py_ssize_t len = nfields + tagged;
 
     if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
@@ -14167,8 +14201,8 @@ mpack_encode_struct_array(
         if (mpack_encode(self, tag_value) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_get_index(obj, i);
-        if (val == NULL || mpack_encode(self, val) < 0) goto cleanup;
+        PyObject *val = Struct_array_like_get_index(obj, i);
+        if (val == NULL || mpack_encode_inline(self, val) < 0) goto cleanup;
     }
     status = 0;
 cleanup:
@@ -14712,7 +14746,7 @@ mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -15471,7 +15505,7 @@ json_encode_dict_key_noinline(EncoderState *self, PyObject *obj) {
     else if (PyType_IsSubtype(type, (PyTypeObject *)(self->mod->UUIDType))) {
         return json_encode_uuid(self, obj);
     }
-    else if (self->enc_hook != NULL) {
+    else if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -15863,7 +15897,7 @@ json_encode_struct_array(
     int status = -1;
     PyObject *tag_value = struct_type->struct_tag_value;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
 
     if (nfields == 0 && tag_value == NULL) return ms_write(self, "[]", 2);
     if (ms_write(self, "[", 1) < 0) return -1;
@@ -15873,9 +15907,9 @@ json_encode_struct_array(
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_get_index(obj, i);
+        PyObject *val = Struct_array_like_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (json_encode(self, val) < 0) goto cleanup;
+        if (json_encode_inline(self, val) < 0) goto cleanup;
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
@@ -15962,7 +15996,7 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -21680,6 +21714,7 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
 
     if (struct_type->array_like == OPT_TRUE) {
         Py_ssize_t tagged = (tag_value != NULL);
+        nfields = Struct_array_like_len(obj, nfields);
         Py_ssize_t size = nfields + tagged;
         if (is_key) {
             out = PyTuple_New(size);
@@ -21699,7 +21734,7 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
             }
         }
         for (Py_ssize_t i = 0; i < nfields; i++) {
-            PyObject *val = Struct_get_index(obj, i);
+            PyObject *val = Struct_array_like_get_index(obj, i);
             if (val == NULL) goto cleanup;
             PyObject *val2 = to_builtins(self, val, is_key);
             if (val2 == NULL) goto cleanup;
@@ -22020,7 +22055,7 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         PyObject *out = NULL;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -22697,9 +22732,53 @@ convert_raw(
     return ms_validation_error("raw", type, path);
 }
 
+/* True if `convert` returns `item` unchanged without running Python code.
+ * Such items are returned directly to keep containers of `int`, `float` and
+ * `str` fast. No Python code runs for them, so an item of this kind needs no
+ * reference to keep it alive either. */
+static bool
+convert_returns_item(PyObject *item, uint64_t types) {
+    PyTypeObject *item_type = Py_TYPE(item);
+    return (
+        types == MS_TYPE_ANY
+        || (types == MS_TYPE_STR && item_type == &PyUnicode_Type)
+        || (types == MS_TYPE_FLOAT && item_type == &PyFloat_Type)
+        || (types == MS_TYPE_INT && item_type == &PyLong_Type)
+    );
+}
+
+/* Convert item `i` of `seq`, a list or tuple. Python code run during
+ * conversion may modify a list, so its items are bounds-checked and held
+ * while being converted. */
+static PyObject *
+convert_seq_item(
+    ConvertState *self, PyObject *seq, Py_ssize_t i,
+    TypeNode *type, PathNode *path
+) {
+    PyObject *item;
+    if (PyTuple_Check(seq)) {
+        /* Tuples cannot be modified, their items live as long as the tuple */
+        item = PyTuple_GET_ITEM(seq, i);
+        if (convert_returns_item(item, type->types)) return Py_NewRef(item);
+        return convert(self, item, type, path);
+    }
+    if (MS_UNLIKELY(i >= PyList_GET_SIZE(seq))) {
+        PyErr_SetString(
+            PyExc_RuntimeError, "list changed size during conversion"
+        );
+        return NULL;
+    }
+    item = PyList_GET_ITEM(seq, i);
+    if (convert_returns_item(item, type->types)) return Py_NewRef(item);
+    Py_INCREF(item);
+    PyObject *out = convert(self, item, type, path);
+    Py_DECREF(item);
+    return out;
+}
+
 static PyObject *
 convert_seq_to_list(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *item_type, PathNode *path
 ) {
     PyObject *out = PyList_New(size);
@@ -22712,7 +22791,7 @@ convert_seq_to_list(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(self, items[i], item_type, &item_path);
+        PyObject *val = convert_seq_item(self, seq, i, item_type, &item_path);
         if (val == NULL) {
             Py_CLEAR(out);
             break;
@@ -22725,7 +22804,7 @@ convert_seq_to_list(
 
 static PyObject *
 convert_seq_to_set(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     bool mutable, TypeNode *item_type, PathNode *path
 ) {
     PyObject *out = mutable ? PySet_New(NULL) : PyFrozenSet_New(NULL);
@@ -22738,7 +22817,7 @@ convert_seq_to_set(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(self, items[i], item_type, &item_path);
+        PyObject *val = convert_seq_item(self, seq, i, item_type, &item_path);
         if (MS_UNLIKELY(val == NULL)) {
             Py_CLEAR(out);
             break;
@@ -22759,7 +22838,7 @@ convert_seq_to_set(
 
 static PyObject *
 convert_seq_to_vartuple(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *item_type, PathNode *path
 ) {
     PyObject *out = PyTuple_New(size);
@@ -22772,7 +22851,7 @@ convert_seq_to_vartuple(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(self, items[i], item_type, &item_path);
+        PyObject *val = convert_seq_item(self, seq, i, item_type, &item_path);
         if (val == NULL) {
             Py_CLEAR(out);
             break;
@@ -22785,7 +22864,7 @@ convert_seq_to_vartuple(
 
 static PyObject *
 convert_seq_to_fixtuple(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     Py_ssize_t fixtuple_size, offset;
@@ -22813,8 +22892,8 @@ convert_seq_to_fixtuple(
 
     for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(
-            self, items[i], type->details[offset + i].pointer, &item_path
+        PyObject *val = convert_seq_item(
+            self, seq, i, type->details[offset + i].pointer, &item_path
         );
         if (MS_UNLIKELY(val == NULL)) {
             Py_CLEAR(out);
@@ -22828,7 +22907,7 @@ convert_seq_to_fixtuple(
 
 static PyObject *
 convert_seq_to_namedtuple(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     NamedTupleInfo *info = TypeNode_get_namedtuple_info(type);
@@ -22868,7 +22947,7 @@ convert_seq_to_namedtuple(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *item = convert(self, items[i], info->types[i], &item_path);
+        PyObject *item = convert_seq_item(self, seq, i, info->types[i], &item_path);
         if (MS_UNLIKELY(item == NULL)) goto error;
         PyTuple_SET_ITEM(out, i, item);
     }
@@ -22952,7 +23031,7 @@ wrong_type:
 
 static PyObject *
 convert_seq_to_struct_array_inner(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     bool tag_already_read, StructInfo *info, PathNode *path
 ) {
     StructMetaObject *st_type = info->class;
@@ -22977,7 +23056,8 @@ convert_seq_to_struct_array_inner(
         if (!tag_already_read) {
             if (
                 !convert_tag_matches(
-                    self, items[item_path.index], st_type->struct_tag_value, &item_path
+                    self, PySequence_Fast_GET_ITEM(seq, 0), st_type->struct_tag_value,
+                    &item_path
                 )
             ) {
                 return NULL;
@@ -22998,8 +23078,8 @@ convert_seq_to_struct_array_inner(
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val;
         if (size > 0) {
-            val = convert(
-                self, items[item_path.index], info->types[i], &item_path
+            val = convert_seq_item(
+                self, seq, item_path.index, info->types[i], &item_path
             );
             if (MS_UNLIKELY(val == NULL)) goto error;
             size--;
@@ -23040,17 +23120,17 @@ error:
 
 static PyObject *
 convert_seq_to_struct_array(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     return convert_seq_to_struct_array_inner(
-        self, items, size, false, TypeNode_get_struct_info(type), path
+        self, seq, size, false, TypeNode_get_struct_info(type), path
     );
 }
 
 static PyObject *
 convert_seq_to_struct_array_union(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     Lookup *lookup = TypeNode_get_struct_union(type);
@@ -23061,45 +23141,47 @@ convert_seq_to_struct_array_union(
     }
 
     PathNode tag_path = {path, 0};
-    StructInfo *info = convert_lookup_tag(self, lookup, items[0], &tag_path);
+    StructInfo *info = convert_lookup_tag(
+        self, lookup, PySequence_Fast_GET_ITEM(seq, 0), &tag_path
+    );
     if (info == NULL) return NULL;
-    return convert_seq_to_struct_array_inner(self, items, size, true, info, path);
+    return convert_seq_to_struct_array_inner(self, seq, size, true, info, path);
 }
 
 static PyObject *
 convert_seq(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     if (!ms_passes_array_constraints(size, type, path)) return NULL;
 
     if (type->types & MS_TYPE_LIST) {
         return convert_seq_to_list(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else if (type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) {
         return convert_seq_to_set(
-            self, items, size,
+            self, seq, size,
             (type->types & MS_TYPE_SET), TypeNode_get_array(type), path
         );
     }
     else if (type->types & MS_TYPE_VARTUPLE) {
         return convert_seq_to_vartuple(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else if (type->types & MS_TYPE_FIXTUPLE) {
-        return convert_seq_to_fixtuple(self, items, size, type, path);
+        return convert_seq_to_fixtuple(self, seq, size, type, path);
     }
     else if (type->types & MS_TYPE_NAMEDTUPLE) {
-        return convert_seq_to_namedtuple(self, items, size, type, path);
+        return convert_seq_to_namedtuple(self, seq, size, type, path);
     }
     else if (type->types & MS_TYPE_STRUCT_ARRAY) {
-        return convert_seq_to_struct_array(self, items, size, type, path);
+        return convert_seq_to_struct_array(self, seq, size, type, path);
     }
     else if (type->types & MS_TYPE_STRUCT_ARRAY_UNION) {
-        return convert_seq_to_struct_array_union(self, items, size, type, path);
+        return convert_seq_to_struct_array_union(self, seq, size, type, path);
     }
     return ms_validation_error("array", type, path);
 }
@@ -23111,7 +23193,6 @@ convert_any_set(
     PyObject *seq = PySequence_Tuple(obj);
     if (seq == NULL) return NULL;
 
-    PyObject **items = PySequence_Fast_ITEMS(seq);
     Py_ssize_t size = PySequence_Fast_GET_SIZE(seq);
 
     PyObject *out = NULL;
@@ -23120,19 +23201,19 @@ convert_any_set(
 
     if (type->types & MS_TYPE_LIST) {
         out = convert_seq_to_list(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else if (type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) {
         out = convert_seq_to_set(
-            self, items, size,
+            self, seq, size,
             (type->types & MS_TYPE_SET),
             TypeNode_get_array(type), path
         );
     }
     else if (type->types & MS_TYPE_VARTUPLE) {
         out = convert_seq_to_vartuple(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else {
@@ -23167,15 +23248,31 @@ convert_dict_to_dict(
     PyObject *key_obj = NULL, *val_obj = NULL;
     Py_ssize_t pos = 0;
     while (PyDict_Next(obj, &pos, &key_obj, &val_obj)) {
+        /* Converting may run Python code that removes the item from `obj`.
+         * If `val_obj` needs no conversion, this reference is returned. */
+        Py_INCREF(val_obj);
         PyObject *key;
         if (PyUnicode_CheckExact(key_obj)) {
+            /* `convert_str` holds `key_obj` itself while the decode hook runs */
             key = convert_str(self, key_obj, true, key_type, &key_path);
         }
-        else {
-            key = convert(self, key_obj, key_type, &key_path);
+        else if (convert_returns_item(key_obj, key_type->types)) {
+            key = Py_NewRef(key_obj);
         }
-        if (MS_UNLIKELY(key == NULL)) goto error;
-        PyObject *val = convert(self, val_obj, val_type, &val_path);
+        else {
+            Py_INCREF(key_obj);
+            key = convert(self, key_obj, key_type, &key_path);
+            Py_DECREF(key_obj);
+        }
+        if (MS_UNLIKELY(key == NULL)) {
+            Py_DECREF(val_obj);
+            goto error;
+        }
+        PyObject *val = val_obj;
+        if (!convert_returns_item(val_obj, val_type->types)) {
+            val = convert(self, val_obj, val_type, &val_path);
+            Py_DECREF(val_obj);
+        }
         if (MS_UNLIKELY(val == NULL)) {
             Py_DECREF(key);
             goto error;
@@ -23217,6 +23314,22 @@ convert_mapping_to_dict(
         out = convert_dict_to_dict(self, temp, type, path);
     }
     Py_DECREF(temp);
+    return out;
+}
+
+/* Convert `val`, a value of a dict being converted. Python code run during
+ * conversion may remove it from the dict, so it is held while converted. */
+static PyObject *
+convert_dict_value(
+    ConvertState *self, PyObject *val, TypeNode *type, PathNode *path
+) {
+    /* Ignore TypedDict/dataclass field metadata */
+    if (convert_returns_item(val, type->types & ~MS_EXTRA_FLAG)) {
+        return Py_NewRef(val);
+    }
+    Py_INCREF(val);
+    PyObject *out = convert(self, val, type, path);
+    Py_DECREF(val);
     return out;
 }
 
@@ -23288,7 +23401,7 @@ convert_dict_to_struct(
             }
             field_index = PyLong_AsSsize_t(index_obj);
             PathNode field_path = {path, field_index, (PyObject *)struct_type};
-            PyObject *val = convert(
+            PyObject *val = convert_dict_value(
                 self, val_obj, info->types[field_index], &field_path
             );
             if (val == NULL) goto error;
@@ -23366,7 +23479,7 @@ convert_dict_to_struct(
         }
         else {
             PathNode field_path = {path, field_index, (PyObject *)struct_type};
-            PyObject *val = convert(
+            PyObject *val = convert_dict_value(
                 self, val_obj, info->types[field_index], &field_path
             );
             if (val == NULL) goto error;
@@ -23431,7 +23544,9 @@ convert_dict_to_typeddict(
         if (field != NULL) {
             if (field_type->types & MS_EXTRA_FLAG) nrequired++;
             PathNode field_path = {path, PATH_STR, field};
-            PyObject *val = convert(self, val_obj, field_type, &field_path);
+            PyObject *val = convert_dict_value(
+                self, val_obj, field_type, &field_path
+            );
             if (val == NULL) goto error;
             int status = PyDict_SetItem(out, field, val);
             Py_DECREF(val);
@@ -23482,7 +23597,9 @@ convert_dict_to_dataclass(
         );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
-            PyObject *val = convert(self, val_obj, field_type, &field_path);
+            PyObject *val = convert_dict_value(
+                self, val_obj, field_type, &field_path
+            );
             if (val == NULL) goto error;
             int status = PyObject_GenericSetAttr(out, field, val);
             Py_DECREF(val);
@@ -23938,7 +24055,7 @@ convert_other(
     /* No luck. Next check if it's a tuple subclass (standard tuples are
      * handled earlier), and if so try converting it as a sequence */
     if (PyTuple_Check(obj)) {
-        return convert_seq(self, TUPLE_ITEMS(obj), PyTuple_GET_SIZE(obj), type, path);
+        return convert_seq(self, obj, PyTuple_GET_SIZE(obj), type, path);
     }
 
     /* Next try converting from a mapping or by attribute */
@@ -24021,11 +24138,11 @@ convert(
         return convert_float(self, obj, type, path);
     }
     else if (PyList_Check(obj)) {
-        return convert_seq(self, LIST_ITEMS(obj), PyList_GET_SIZE(obj), type, path);
+        return convert_seq(self, obj, PyList_GET_SIZE(obj), type, path);
     }
     else if (pytype == &PyTuple_Type) {
         /* Tuple subclasses are handled later on */
-        return convert_seq(self, TUPLE_ITEMS(obj), PyTuple_GET_SIZE(obj), type, path);
+        return convert_seq(self, obj, PyTuple_GET_SIZE(obj), type, path);
     }
     else if (PyDict_Check(obj)) {
         return convert_dict(self, obj, type, path);
