@@ -10153,7 +10153,8 @@ ms_grow_buffer(EncoderState *self, Py_ssize_t size) {
 
 static MS_INLINE int
 ms_ensure_space(EncoderState *self, Py_ssize_t size) {
-    if (MS_UNLIKELY((size_t)size > (size_t)(self->max_output_len - self->output_len))) {
+    size_t required = (size_t)self->output_len + (size_t)size;
+    if (MS_UNLIKELY(size < 0 || required > (size_t)self->max_output_len)) {
         return ms_grow_buffer(self, size);
     }
     return 0;
@@ -10163,8 +10164,9 @@ static MS_INLINE int
 ms_write(EncoderState *self, const char *s, Py_ssize_t n)
 {
     if (ms_ensure_space(self, n) < 0) return -1;
-    memcpy(self->output_buffer_raw + self->output_len, s, n);
-    self->output_len += n;
+    Py_ssize_t offset = self->output_len;
+    memcpy(self->output_buffer_raw + offset, s, n);
+    self->output_len = offset + n;
     return 0;
 }
 
@@ -20297,7 +20299,9 @@ json_format_object(
 
         if (c == '"') {
             if (json_write_indent(enc, indent, el_indent) < 0) break;
-            if (json_format(dec, enc, indent, el_indent) < 0) break;
+            unsigned char *start = dec->input_pos;
+            if (json_skip_string(dec) < 0) break;
+            if (ms_write(enc, (char *)start, dec->input_pos - start) < 0) break;
         }
         else if (c == '}') {
             json_err_invalid(dec, "trailing comma in object");

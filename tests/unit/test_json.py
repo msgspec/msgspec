@@ -3386,6 +3386,10 @@ class TestFormat:
 
         assert res == sol
 
+    def test_format_escaped_key(self):
+        msg = rb'{ "a\u0062\"" : 1 }'
+        assert msgspec.json.format(msg, indent=-1) == rb'{"a\u0062\"":1}'
+
     def test_format_str(self):
         assert msgspec.json.format("[1,     2]", indent=0) == "[1, 2]"
 
