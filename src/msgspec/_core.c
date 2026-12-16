@@ -10153,18 +10153,38 @@ ms_resize_bytearray(PyObject** output_buffer, Py_ssize_t size)
 static MS_NOINLINE int
 ms_resize(EncoderState *self, Py_ssize_t size)
 {
-    self->max_output_len = Py_MAX(8, 1.5 * size);
-    char *new_buf = self->resize_buffer(&self->output_buffer, self->max_output_len);
+    Py_ssize_t new_len;
+    if (MS_UNLIKELY(size < 0)) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (MS_UNLIKELY(size > PY_SSIZE_T_MAX - (size >> 1))) {
+        new_len = PY_SSIZE_T_MAX;
+    }
+    else {
+        new_len = Py_MAX(8, size + (size >> 1));
+    }
+    char *new_buf = self->resize_buffer(&self->output_buffer, new_len);
     if (new_buf == NULL) return -1;
+    self->max_output_len = new_len;
     self->output_buffer_raw = new_buf;
     return 0;
 }
 
+static MS_NOINLINE int
+ms_grow_buffer(EncoderState *self, Py_ssize_t size) {
+    if (MS_UNLIKELY(size < 0 || size > PY_SSIZE_T_MAX - self->output_len)) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    return ms_resize(self, self->output_len + size);
+}
+
 static MS_INLINE int
 ms_ensure_space(EncoderState *self, Py_ssize_t size) {
-    Py_ssize_t required = self->output_len + size;
-    if (MS_UNLIKELY(required > self->max_output_len)) {
-        return ms_resize(self, required);
+    size_t required = (size_t)self->output_len + (size_t)size;
+    if (MS_UNLIKELY(size < 0 || required > (size_t)self->max_output_len)) {
+        return ms_grow_buffer(self, size);
     }
     return 0;
 }
@@ -10172,12 +10192,10 @@ ms_ensure_space(EncoderState *self, Py_ssize_t size) {
 static MS_INLINE int
 ms_write(EncoderState *self, const char *s, Py_ssize_t n)
 {
-    Py_ssize_t required = self->output_len + n;
-    if (MS_UNLIKELY(required > self->max_output_len)) {
-        if (ms_resize(self, required) < 0) return -1;
-    }
-    memcpy(self->output_buffer_raw + self->output_len, s, n);
-    self->output_len += n;
+    if (ms_ensure_space(self, n) < 0) return -1;
+    Py_ssize_t offset = self->output_len;
+    memcpy(self->output_buffer_raw + offset, s, n);
+    self->output_len = offset + n;
     return 0;
 }
 
@@ -20192,6 +20210,10 @@ json_format(
 static int
 json_write_indent(EncoderState *self, Py_ssize_t indent, Py_ssize_t cur_indent) {
     if (indent <= 0) return 0;
+    if (MS_UNLIKELY(cur_indent < 0 || cur_indent > PY_SSIZE_T_MAX - 1)) {
+        PyErr_NoMemory();
+        return -1;
+    }
     if (ms_ensure_space(self, cur_indent + 1) < 0) return -1;
     char *p = self->output_buffer_raw + self->output_len;
     *p++ = '\n';
@@ -20210,7 +20232,14 @@ json_format_array(
     unsigned char c;
     bool first = true;
     int out = -1;
-    Py_ssize_t el_indent = cur_indent + indent;
+    Py_ssize_t el_indent = 0;
+    if (indent > 0) {
+        if (MS_UNLIKELY(cur_indent > PY_SSIZE_T_MAX - indent)) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        el_indent = cur_indent + indent;
+    }
 
     dec->input_pos++; /* Skip '[' */
     if (ms_write(enc, "[", 1) < 0) return -1;
@@ -20262,7 +20291,14 @@ json_format_object(
     unsigned char c;
     bool first = true;
     int out = -1;
-    Py_ssize_t el_indent = cur_indent + indent;
+    Py_ssize_t el_indent = 0;
+    if (indent > 0) {
+        if (MS_UNLIKELY(cur_indent > PY_SSIZE_T_MAX - indent)) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        el_indent = cur_indent + indent;
+    }
 
     dec->input_pos++; /* Skip '{' */
     if (ms_write(enc, "{", 1) < 0) return -1;
@@ -20297,7 +20333,9 @@ json_format_object(
 
         if (c == '"') {
             if (json_write_indent(enc, indent, el_indent) < 0) break;
-            if (json_format(dec, enc, indent, el_indent) < 0) break;
+            unsigned char *start = dec->input_pos;
+            if (json_skip_string(dec) < 0) break;
+            if (ms_write(enc, (char *)start, dec->input_pos - start) < 0) break;
         }
         else if (c == '}') {
             json_err_invalid(dec, "trailing comma in object");
