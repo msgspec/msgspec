@@ -238,7 +238,7 @@ Bytes-like objects map to base64-encoded strings in JSON, YAML, and TOML. The
     >>> msg = msgspec.json.encode(b"\xf0\x9d\x84\x9e")
 
     >>> msg
-    b'"85+Eng=="'
+    b'"8J2Eng=="'
 
     >>> msgspec.json.decode(msg, type=bytes)
     b'\xf0\x9d\x84\x9e'
@@ -336,7 +336,7 @@ more information.
     msgspec.ValidationError: Expected `datetime`, got `float`
 
     >>> msgspec.json.decode(b"1617405490.000123", type=datetime.datetime, strict=False)
-    datetime.datetime(2021, 4, 2, 18, 18, 10, 123, tzinfo=datetime.timezone.utc)
+    datetime.datetime(2021, 4, 2, 23, 18, 10, 123, tzinfo=datetime.timezone.utc)
 
 ``date``
 --------
@@ -603,6 +603,13 @@ numbers by creating a ``Encoder`` and specifying ``decimal_format='number'``.
 
     >>> encoder.encode(x)
     b'1.2345'
+
+.. note::
+
+    It is impossible to represent ``NaN``, ``sNaN``, ``Inf``,
+    and other non-finite decimal values as numbers.
+    `ValueError` will be raised in this case.
+    Prefer string format if these values are needed.
 
 For JSON and MessagePack you may also pass a callable to ``decimal_format`` to
 customize how decimals are encoded. The callable will be called with the
@@ -979,7 +986,7 @@ match or if any required fields are missing.
     ... """
 
     >>> msgspec.json.decode(msg, type=User)
-    User(name='bob', groups=[], email="bob@company.com")
+    User(name='bob', groups=set(), email="bob@company.com")
 
     >>> wrong_type = b"""
     ... {
@@ -1014,12 +1021,12 @@ Type checking also still applies.
     b'["alice",["admin","engineering"],null]'
 
     >>> msgspec.json.decode(b'["bob"]', type=User)
-    User(name="bob", groups=[], email=None)
+    User(name="bob", groups=set(), email=None)
 
     >>> msgspec.json.decode(b'["carol", ["admin"], null, ["extra", "field"]]', type=User)
-    User(name="carol", groups=["admin"], email=None)
+    User(name="carol", groups={"admin"}, email=None)
 
-    >>> msgspec.json.decode(b'["david", ["finance", 123]]')
+    >>> msgspec.json.decode(b'["david", ["finance", 123]]', type=User)
     Traceback (most recent call last):
       File "<stdin>", line 1, in <module>
     msgspec.ValidationError: Expected `str`, got `int` - at `$[1][1]`
@@ -1082,6 +1089,12 @@ Omission of ``UNSET`` fields applies to `msgspec.json.encode`,
 `msgspec.to_builtins`. `msgspec.structs.asdict` and `msgspec.structs.astuple`
 always include every field, so ``UNSET`` values appear in their output
 unchanged - see :ref:`to-builtins-vs-asdict`.
+
+A struct with ``array_like=True`` encodes as an array, and decoding assigns the
+array's items to fields by position, so only the ``UNSET`` fields at the end of
+such a struct are omitted. An ``UNSET`` field followed by a set field raises a
+``TypeError``, because omitting it would shift the later values into the wrong
+fields.
 
 ``Enum`` / ``IntEnum`` / ``StrEnum``
 ------------------------------------
