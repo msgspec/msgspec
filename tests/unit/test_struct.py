@@ -861,6 +861,20 @@ def test_struct_deepcopy_dict_attrs():
     assert x.extra == {"nested": [1, 2]}
 
 
+@pytest.mark.parametrize("operation", ["pickle", "deepcopy"])
+def test_struct_custom_slot_state(operation):
+    x = PointWithSlotState(1)
+    x._state = {"nested": [1, 2]}
+
+    if operation == "pickle":
+        y = pickle.loads(pickle.dumps(x))
+    else:
+        y = copy.deepcopy(x)
+    assert y.x == 1
+    assert y._state == x._state
+    assert y._state is not x._state
+
+
 class FrozenPoint(Struct, frozen=True):
     x: int
     y: int
@@ -928,6 +942,17 @@ class PointDictKWOnly(Struct, kw_only=True, dict=True):
 
 class PointDictWeakRef(Struct, dict=True, weakref=True):
     x: int
+
+
+class SlotStateMixin:
+    __slots__ = ("_state",)
+
+
+class PointWithSlotState(Struct, SlotStateMixin):
+    x: int
+
+    def __reduce__(self):
+        return (type(self), (self.x,), (None, {"_state": self._state}))
 
 
 @pytest.mark.parametrize("default", [[], {}, set(), bytearray()])

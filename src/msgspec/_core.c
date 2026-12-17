@@ -8507,37 +8507,66 @@ Struct_richcompare(PyObject *self, PyObject *other, int op) {
     return PyObject_RichCompare(left, right, op);
 }
 
+static bool Struct_dict_has_tracked_value(PyObject *dict);
+
 static PyObject *
 Struct_setstate(PyObject *self, PyObject *state)
 {
-    if (!PyDict_Check(state)) {
-        PyErr_SetString(PyExc_TypeError, "Struct state must be a dict");
+    PyObject *dict_state = NULL, *slot_state = NULL;
+    if (PyDict_Check(state)) {
+        dict_state = state;
+    }
+    else if (PyTuple_Check(state) && PyTuple_GET_SIZE(state) == 2) {
+        dict_state = PyTuple_GET_ITEM(state, 0);
+        slot_state = PyTuple_GET_ITEM(state, 1);
+        if (dict_state != Py_None && !PyDict_Check(dict_state)) {
+            PyErr_SetString(PyExc_TypeError, "Struct dict state must be a dict");
+            return NULL;
+        }
+        if (slot_state != Py_None && !PyDict_Check(slot_state)) {
+            PyErr_SetString(PyExc_TypeError, "Struct slot state must be a dict");
+            return NULL;
+        }
+    }
+    else {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "Struct state must be a dict or a (dict, dict) tuple"
+        );
         return NULL;
     }
 
-    PyObject *dict = PyObject_GenericGetDict(self, NULL);
-    if (dict == NULL) return NULL;
-    if (PyDict_Update(dict, state) < 0) {
+    if (dict_state != NULL && dict_state != Py_None) {
+        PyObject *dict = PyObject_GenericGetDict(self, NULL);
+        if (dict == NULL) return NULL;
+        if (PyDict_Update(dict, dict_state) < 0) {
+            Py_DECREF(dict);
+            return NULL;
+        }
         Py_DECREF(dict);
-        return NULL;
+        if (
+            MS_OBJECT_IS_GC(self) &&
+            !MS_IS_TRACKED(self) &&
+            Struct_dict_has_tracked_value(dict_state)
+        )
+            PyObject_GC_Track(self);
     }
 
-    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self)) {
-        Py_ssize_t pos = 0;
-        PyObject *key, *value;
-        bool should_track = false;
-        Py_BEGIN_CRITICAL_SECTION(state);
-        while (PyDict_Next(state, &pos, &key, &value)) {
-            if (MS_MAYBE_TRACKED(value)) {
-                should_track = true;
-                break;
+    if (slot_state != NULL && slot_state != Py_None) {
+        PyObject *items = PyDict_Items(slot_state);
+        if (items == NULL) return NULL;
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(items); i++) {
+            PyObject *pair = PyList_GET_ITEM(items, i);
+            PyObject *key = PyTuple_GET_ITEM(pair, 0);
+            PyObject *value = PyTuple_GET_ITEM(pair, 1);
+            if (PyObject_SetAttr(self, key, value) < 0) {
+                Py_DECREF(items);
+                return NULL;
             }
         }
-        Py_END_CRITICAL_SECTION();
-        if (should_track) PyObject_GC_Track(self);
+        Py_DECREF(items);
     }
 
-    Py_DECREF(dict);
     Py_RETURN_NONE;
 }
 
