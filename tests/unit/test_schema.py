@@ -1876,6 +1876,14 @@ def test_extra_json_schema_overrides_nested_constraints():
     }
 
 
+def test_extra_json_schema_replaces_nested_enum():
+    typ = Annotated[
+        list[Literal["a", "b"]],
+        Meta(extra_json_schema={"items": {"enum": ["a"]}}),
+    ]
+    assert msgspec.json.schema(typ) == {"type": "array", "items": {"enum": ["a"]}}
+
+
 def test_generic_metadata():
     typ = Annotated[
         int,

@@ -569,8 +569,9 @@ class _SchemaGenerator:
                     "\n"
                     f"type {t.cls!r} is not supported"
                 )
+            return mi._merge_json(schema, extra)
         else:
             # This should be unreachable
             raise TypeError(f"json-schema doesn't support type {t!r}")
 
-        return mi._merge_json(schema, extra)
+        return mi._merge_json(schema, extra, merge_lists=False)
