@@ -926,6 +926,10 @@ class PointDictKWOnly(Struct, kw_only=True, dict=True):
     y: int
 
 
+class PointDictWeakRef(Struct, dict=True, weakref=True):
+    x: int
+
+
 @pytest.mark.parametrize("default", [[], {}, set(), bytearray()])
 def test_struct_empty_mutable_defaults_work(default):
     class Test(Struct):
@@ -1510,10 +1514,7 @@ def test_struct_pickle_dict_attrs(kw_only, protocol):
 
 @pytest.mark.parametrize("operation", ["pickle", "copy", "deepcopy"])
 def test_struct_dict_attrs_cycles_are_collected(operation):
-    class Test(Struct, dict=True, weakref=True):
-        x: int
-
-    x = Test(1)
+    x = PointDictWeakRef(1)
     x.extra = []
     if operation == "pickle":
         y = pickle.loads(pickle.dumps(x))
@@ -1524,7 +1525,7 @@ def test_struct_dict_attrs_cycles_are_collected(operation):
 
     ref = weakref.ref(y)
     y.extra.append(y)
-    del y
+    del x, y
     gc.collect()
     assert ref() is None
 
