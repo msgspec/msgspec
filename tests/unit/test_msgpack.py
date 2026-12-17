@@ -1062,14 +1062,12 @@ class TestTypedDecoder:
         with pytest.raises(msgspec.DecodeError, match="truncated"):
             dec.decode(a[:-2])
 
-        with pytest.raises(
-            msgspec.ValidationError, match="Invalid enum value 'MISSING'"
-        ):
+        with pytest.raises(msgspec.ValidationError, match="Invalid value 'MISSING'"):
             dec.decode(enc.encode("MISSING"))
 
         with pytest.raises(
             msgspec.ValidationError,
-            match=r"Invalid enum value 'MISSING' - at `\$\[0\]`",
+            match=r"Invalid value 'MISSING' - at `\$\[0\]`",
         ):
             msgspec.msgpack.decode(enc.encode(["MISSING"]), type=list[FruitStr])
 
@@ -1087,11 +1085,11 @@ class TestTypedDecoder:
         with pytest.raises(msgspec.DecodeError, match="truncated"):
             dec.decode(a[:-2])
 
-        with pytest.raises(msgspec.ValidationError, match="Invalid enum value 1000"):
+        with pytest.raises(msgspec.ValidationError, match="Invalid value 1000"):
             dec.decode(enc.encode(1000))
 
         with pytest.raises(
-            msgspec.ValidationError, match=r"Invalid enum value 1000 - at `\$\[0\]`"
+            msgspec.ValidationError, match=r"Invalid value 1000 - at `\$\[0\]`"
         ):
             msgspec.msgpack.decode(enc.encode([1000]), type=list[FruitInt])
 
@@ -1105,14 +1103,12 @@ class TestTypedDecoder:
 
         assert dec.decode(enc.encode("one")) == "one"
 
-        with pytest.raises(
-            msgspec.ValidationError, match="Invalid enum value 'MISSING'"
-        ):
+        with pytest.raises(msgspec.ValidationError, match="Invalid value 'MISSING'"):
             dec.decode(enc.encode("MISSING"))
 
         with pytest.raises(
             msgspec.ValidationError,
-            match=r"Invalid enum value 'MISSING' - at `\$\[0\]`",
+            match=r"Invalid value 'MISSING' - at `\$\[0\]`",
         ):
             msgspec.msgpack.decode(enc.encode(["MISSING"]), type=list[literal])
 
@@ -1123,11 +1119,11 @@ class TestTypedDecoder:
 
         assert dec.decode(enc.encode(1)) == 1
 
-        with pytest.raises(msgspec.ValidationError, match="Invalid enum value 1000"):
+        with pytest.raises(msgspec.ValidationError, match="Invalid value 1000"):
             dec.decode(enc.encode(1000))
 
         with pytest.raises(
-            msgspec.ValidationError, match=r"Invalid enum value 1000 - at `\$\[0\]`"
+            msgspec.ValidationError, match=r"Invalid value 1000 - at `\$\[0\]`"
         ):
             msgspec.msgpack.decode(enc.encode([1000]), type=list[literal])
 
