@@ -37,6 +37,65 @@ def _import_pyyaml(name):
         return yaml
 
 
+_MAX_HASHABLE_KEY_ITEMS = 10_000
+
+
+def _make_hashable(obj, _budget=None):
+    # PyYAML loads sequences as lists and ``!!set`` values as sets, so a tuple
+    # or frozenset used as a mapping key comes back unhashable. Convert them to
+    # their hashable equivalents so keys msgspec encodes can be decoded again.
+    # Bound total expanded items so aliased sequence keys cannot cause
+    # exponential blowup during conversion or tuple hashing.
+    if _budget is None:
+        _budget = [_MAX_HASHABLE_KEY_ITEMS]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise TypeError("mapping key exceeds maximum hashable size")
+    if isinstance(obj, list):
+        return tuple(_make_hashable(item, _budget) for item in obj)
+    if isinstance(obj, set):
+        return frozenset(_make_hashable(item, _budget) for item in obj)
+    return obj
+
+
+def _loader_with_hashable_keys(yaml):
+    base = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+    class Loader(base):
+        def construct_mapping(self, node, deep=False):
+            if not isinstance(node, yaml.MappingNode):
+                return super().construct_mapping(node, deep=deep)
+            self.flatten_mapping(node)
+            mapping = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    hash(key)
+                except TypeError:
+                    try:
+                        key = _make_hashable(key)
+                    except TypeError:
+                        raise yaml.constructor.ConstructorError(
+                            "while constructing a mapping",
+                            node.start_mark,
+                            "found unhashable key",
+                            key_node.start_mark,
+                        ) from None
+                value = self.construct_object(value_node, deep=deep)
+                try:
+                    mapping[key] = value
+                except TypeError:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found unhashable key",
+                        key_node.start_mark,
+                    ) from None
+            return mapping
+
+    return Loader
+
+
 def encode(
     obj: Any,
     *,
@@ -169,7 +228,7 @@ def decode(
     """
     yaml = _import_pyyaml("decode")
     # Use the C extension if available
-    Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    Loader = _loader_with_hashable_keys(yaml)
     if not isinstance(buf, (str, bytes)):
         # call `memoryview` first, since `bytes(1)` is actually valid
         buf = bytes(memoryview(buf))
