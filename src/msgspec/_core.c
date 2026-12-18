@@ -3735,10 +3735,52 @@ err_invalid_constraint(const char *name, const char *kind, PyObject *obj) {
     return -1;
 }
 
+/* Convert a float bound on an integer type to an integer before applying any
+ * strict-bound offset in int64 arithmetic (so large floats like 2**53 don't
+ * lose +-1 to double rounding).
+ *
+ * `kind` says which constraint the bound belongs to:
+ *   'e' ge, 'g' gt, 'l' le, 't' lt, 'm' multiple_of
+ * Returns a new reference, or NULL on error. */
+static PyObject *
+_constr_float_to_int(PyObject *obj, char kind) {
+    double d = PyFloat_AS_DOUBLE(obj);
+    double bound;
+    switch (kind) {
+        case 'e':
+        case 't':
+            bound = ceil(d);
+            break;
+        case 'g':
+        case 'l':
+            bound = floor(d);
+            break;
+        default:
+            if (d != floor(d)) {
+                PyErr_Format(
+                    PyExc_TypeError,
+                    "`multiple_of` must be an integer for int types, got %R",
+                    obj
+                );
+                return NULL;
+            }
+            bound = d;
+            break;
+    }
+    return PyLong_FromDouble(bound);
+}
+
 static bool
-_constr_as_i64(PyObject *obj, int64_t *target, int offset) {
+_constr_as_i64(PyObject *obj, int64_t *target, int offset, char kind) {
     int overflow;
+    PyObject *converted = NULL;
+    if (PyFloat_Check(obj)) {
+        converted = _constr_float_to_int(obj, kind);
+        if (converted == NULL) return false;
+        obj = converted;
+    }
     int64_t x = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    Py_XDECREF(converted);
     if (overflow != 0) {
         PyErr_SetString(
             PyExc_ValueError,
@@ -3830,23 +3872,23 @@ typenode_collect_constraints(
     if (kind == CK_INT) {
         if (constraints->gt != NULL) {
             state->types |= MS_CONSTR_INT_MIN;
-            if (!_constr_as_i64(constraints->gt, &(state->c_int_min), 1)) return -1;
+            if (!_constr_as_i64(constraints->gt, &(state->c_int_min), 1, 'g')) return -1;
         }
         else if (constraints->ge != NULL) {
             state->types |= MS_CONSTR_INT_MIN;
-            if (!_constr_as_i64(constraints->ge, &(state->c_int_min), 0)) return -1;
+            if (!_constr_as_i64(constraints->ge, &(state->c_int_min), 0, 'e')) return -1;
         }
         if (constraints->lt != NULL) {
             state->types |= MS_CONSTR_INT_MAX;
-            if (!_constr_as_i64(constraints->lt, &(state->c_int_max), -1)) return -1;
+            if (!_constr_as_i64(constraints->lt, &(state->c_int_max), -1, 't')) return -1;
         }
         else if (constraints->le != NULL) {
             state->types |= MS_CONSTR_INT_MAX;
-            if (!_constr_as_i64(constraints->le, &(state->c_int_max), 0)) return -1;
+            if (!_constr_as_i64(constraints->le, &(state->c_int_max), 0, 'l')) return -1;
         }
         if (constraints->multiple_of != NULL) {
             state->types |= MS_CONSTR_INT_MULTIPLE_OF;
-            if (!_constr_as_i64(constraints->multiple_of, &(state->c_int_multiple_of), 0)) return -1;
+            if (!_constr_as_i64(constraints->multiple_of, &(state->c_int_multiple_of), 0, 'm')) return -1;
         }
     }
     else if (kind == CK_FLOAT) {
