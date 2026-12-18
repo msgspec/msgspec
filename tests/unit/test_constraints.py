@@ -381,6 +381,49 @@ class TestIntConstraints:
             with pytest.raises(msgspec.ValidationError):
                 dec.decode(proto.encode(Ex(x)))
 
+    @pytest.mark.parametrize(
+        "kwargs, good, bad",
+        [
+            ({"gt": 0.5}, [1, 2], [0, -1]),
+            ({"gt": 1.0}, [2], [1]),
+            ({"gt": -0.5}, [0, 1], [-1]),
+            ({"ge": 0.5}, [1, 2], [0]),
+            ({"ge": 1.0}, [1, 2], [0]),
+            ({"ge": -0.5}, [0, 1], [-1]),
+            ({"lt": 0.5}, [0, -1], [1]),
+            ({"lt": 1.0}, [0], [1]),
+            ({"lt": -0.5}, [-1, -2], [0]),
+            ({"le": 0.5}, [0, -1], [1]),
+            ({"le": 1.0}, [1, 0], [2]),
+            ({"le": -0.5}, [-1, -2], [0]),
+            ({"multiple_of": 2.0}, [0, 2, -4], [1, 3]),
+        ],
+    )
+    def test_float_bounds_on_int(self, proto, kwargs, good, bad):
+        typ = Annotated[int, Meta(**kwargs)]
+        dec = proto.Decoder(typ)
+        for x in good:
+            assert dec.decode(proto.encode(x)) == x
+            assert msgspec.convert(x, typ) == x
+        for x in bad:
+            with pytest.raises(msgspec.ValidationError):
+                dec.decode(proto.encode(x))
+            with pytest.raises(msgspec.ValidationError):
+                msgspec.convert(x, typ)
+
+    def test_float_bounds_on_int_inspect_and_schema(self):
+        typ = Annotated[int, Meta(gt=0.5)]
+        assert msgspec.inspect.type_info(typ).gt == 0.5
+        assert msgspec.json.schema(typ) == {
+            "type": "integer",
+            "exclusiveMinimum": 0.5,
+        }
+
+    def test_non_integral_multiple_of_on_int(self, proto):
+        typ = Annotated[int, Meta(multiple_of=2.5)]
+        with pytest.raises(TypeError, match="must be an integer for int types"):
+            proto.Decoder(typ)
+
 
 class TestFloatConstraints:
     @pytest.mark.parametrize("name", ["ge", "gt", "le", "lt"])
