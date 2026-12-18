@@ -37,6 +37,47 @@ def _import_pyyaml(name):
         return yaml
 
 
+def _make_hashable(obj):
+    # PyYAML loads sequences as lists and ``!!set`` values as sets, so a tuple
+    # or frozenset used as a mapping key comes back unhashable. Convert them to
+    # their hashable equivalents so keys msgspec encodes can be decoded again.
+    if isinstance(obj, list):
+        return tuple(_make_hashable(item) for item in obj)
+    if isinstance(obj, set):
+        return frozenset(_make_hashable(item) for item in obj)
+    return obj
+
+
+def _loader_with_hashable_keys(yaml):
+    base = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+    class Loader(base):
+        def construct_mapping(self, node, deep=False):
+            if not isinstance(node, yaml.MappingNode):
+                return super().construct_mapping(node, deep=deep)
+            self.flatten_mapping(node)
+            mapping = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    hash(key)
+                except TypeError:
+                    key = _make_hashable(key)
+                value = self.construct_object(value_node, deep=True)
+                try:
+                    mapping[key] = value
+                except TypeError:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found unhashable key",
+                        key_node.start_mark,
+                    ) from None
+            return mapping
+
+    return Loader
+
+
 def encode(
     obj: Any,
     *,
@@ -169,7 +210,7 @@ def decode(
     """
     yaml = _import_pyyaml("decode")
     # Use the C extension if available
-    Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    Loader = _loader_with_hashable_keys(yaml)
     if not isinstance(buf, (str, bytes)):
         # call `memoryview` first, since `bytes(1)` is actually valid
         buf = bytes(memoryview(buf))

@@ -200,3 +200,51 @@ def test_decode_dec_hook():
 
     res = msgspec.yaml.decode("'1.5'", type=Decimal, dec_hook=dec_hook)
     assert res == Decimal("1.5")
+
+
+@pytest.mark.parametrize(
+    "val",
+    [
+        {(1, 2): "a"},
+        {((1, 2), (3,)): "a"},
+        {(1, "two", None): "a"},
+        {(): "a"},
+        {"outer": {(1, 2): ["nested"]}},
+        [{(1, 2): "a"}, {(3, 4): "b"}],
+    ],
+)
+def test_roundtrip_tuple_keys(val):
+    msg = msgspec.yaml.encode(val)
+    assert msgspec.yaml.decode(msg) == val
+
+
+def test_decode_tuple_key_typed():
+    msg = msgspec.yaml.encode({(1, 2): "a"})
+    assert msgspec.yaml.decode(msg, type=dict[tuple[int, int], str]) == {(1, 2): "a"}
+
+
+def test_decode_frozenset_key_typed():
+    msg = msgspec.yaml.encode({frozenset({1, 2}): "a"})
+    res = msgspec.yaml.decode(msg, type=dict[frozenset[int], str])
+    assert res == {frozenset({1, 2}): "a"}
+
+
+def test_decode_set_key():
+    # An explicitly tagged set used as a key is loaded as a frozenset
+    assert msgspec.yaml.decode("? !!set {1: null, 2: null}\n: a\n") == {
+        frozenset({1, 2}): "a"
+    }
+
+
+def test_decode_array_like_struct_key_typed():
+    class Point(msgspec.Struct, frozen=True, array_like=True):
+        x: int
+        y: int
+
+    msg = msgspec.yaml.encode({Point(1, 2): "a"})
+    assert msgspec.yaml.decode(msg, type=dict[Point, str]) == {Point(1, 2): "a"}
+
+
+def test_decode_mapping_key_still_errors():
+    with pytest.raises(msgspec.DecodeError, match="unhashable key"):
+        msgspec.yaml.decode("? {a: 1}\n: v\n")
