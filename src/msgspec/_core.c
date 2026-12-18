@@ -7382,6 +7382,16 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
             );
             goto cleanup;
         }
+        int contains = PyDict_Contains(annotations, name);
+        if (contains < 0) goto cleanup;
+        if (contains) {
+            PyErr_Format(
+                PyExc_TypeError,
+                "duplicate field name %R in `fields`",
+                name
+            );
+            goto cleanup;
+        }
         if (PyDict_SetItem(annotations, name, type) < 0) goto cleanup;
         if (default_val != NULL) {
             if (PyDict_SetItem(namespace, name, default_val) < 0) goto cleanup;
