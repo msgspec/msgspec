@@ -98,6 +98,25 @@ def test_custom_schema_hook():
         msgspec.json.schema(slice, schema_hook=schema_hook)
 
 
+def test_custom_schema_hook_empty_schema():
+    assert msgspec.json.schema(list[complex], schema_hook=lambda cls: {}) == {
+        "type": "array",
+        "items": {},
+    }
+
+
+def test_custom_schema_hook_empty_cache():
+    class SchemaCache(dict):
+        def __call__(self, cls):
+            return self.setdefault(cls, {"type": "string", "format": cls.__name__})
+
+    cache = SchemaCache()
+    assert msgspec.json.schema(complex, schema_hook=cache) == {
+        "type": "string",
+        "format": "complex",
+    }
+
+
 @pytest.mark.parametrize("kind", ["struct", "dataclass", "namedtuple"])
 def test_custom_schema_hook_shared_defaults(kind):
     class CustomUUID(uuid.UUID):
