@@ -248,3 +248,19 @@ def test_decode_array_like_struct_key_typed():
 def test_decode_mapping_key_still_errors():
     with pytest.raises(msgspec.DecodeError, match="unhashable key"):
         msgspec.yaml.decode("? {a: 1}\n: v\n")
+
+
+def test_decode_recursive_value():
+    res = msgspec.yaml.decode("a: &x [*x]\n")
+    assert isinstance(res["a"], list)
+    assert res["a"][0] is res["a"]
+
+
+def test_decode_aliased_sequence_key_bomb_errors():
+    lines = ["? - &a0 [1, 2]"]
+    for i in range(1, 25):
+        lines.append(f"  - &a{i} [*a{i - 1}, *a{i - 1}]")
+    lines.append(": boom")
+    payload = "\n".join(lines) + "\n"
+    with pytest.raises(msgspec.DecodeError, match="unhashable key"):
+        msgspec.yaml.decode(payload)
