@@ -64,6 +64,7 @@ class Encoder:
     enc_hook: Final[_EncHookSig]
     decimal_format: Final[_DecimalFormatSig]
     uuid_format: Final[Literal["canonical", "hex", "bytes"]]
+    float_format: Final[Literal["float64", "float32"]]
     order: Final[Literal["deterministic", "sorted"] | None]
     def __init__(
         self,
@@ -71,6 +72,7 @@ class Encoder:
         enc_hook: _EncHookSig = None,
         decimal_format: _DecimalFormatSig = "string",
         uuid_format: Literal["canonical", "hex", "bytes"] = "canonical",
+        float_format: Literal["float64", "float32"] = "float64",
         order: Literal["deterministic", "sorted"] | None = None,
     ) -> None: ...
     def encode(self, obj: Any, /) -> bytes: ...

@@ -35,6 +35,11 @@ if sys.version_info >= (3, 15):
 UTC = datetime.timezone.utc
 
 
+def _to_float32(value):
+    """Round a Python float to the nearest float32 value."""
+    return struct.unpack(">f", struct.pack(">f", value))[0]
+
+
 @pytest.mark.parametrize("ext", [False, True])
 @pytest.mark.parametrize(
     "format, shape",
@@ -313,6 +318,68 @@ class TestEncoderMisc:
 
         with pytest.raises(TypeError, match="enc_hook must be callable"):
             msgspec.msgpack.Encoder(enc_hook=1)
+
+    def test_encode_float_format(self):
+        # The default is MessagePack float64 (0xcb)
+        enc = msgspec.msgpack.Encoder()
+        assert enc.float_format == "float64"
+        assert enc.encode(1.5) == b"\xcb" + struct.pack(">d", 1.5)
+
+        # Opt-in to MessagePack float32 (0xca)
+        enc = msgspec.msgpack.Encoder(float_format="float32")
+        assert enc.float_format == "float32"
+        assert enc.encode(1.5) == b"\xca" + struct.pack(">f", 1.5)
+        assert msgspec.msgpack.decode(enc.encode(1.5)) == 1.5
+
+        enc = msgspec.msgpack.Encoder(float_format="float64")
+        assert enc.float_format == "float64"
+        assert enc.encode(1.5) == b"\xcb" + struct.pack(">d", 1.5)
+
+    def test_encode_float_format_invalid(self):
+        with pytest.raises(ValueError, match="float_format"):
+            msgspec.msgpack.Encoder(float_format="float16")
+
+    def test_encode_float_format_lossy(self):
+        # float32 is lossy, and a finite value that rounds to infinity raises
+        # OverflowError
+        enc = msgspec.msgpack.Encoder(float_format="float32")
+        values = [0.1, -0.1]
+        decoded = msgspec.msgpack.decode(enc.encode(values))
+        assert decoded == [_to_float32(value) for value in values]
+
+        for value in [1e300, -1e300]:
+            with pytest.raises(OverflowError, match="float32"):
+                enc.encode(value)
+
+        # Explicit infinities and nan are still encodable
+        assert msgspec.msgpack.decode(enc.encode([math.inf, -math.inf])) == [
+            math.inf,
+            -math.inf,
+        ]
+        assert math.isnan(msgspec.msgpack.decode(enc.encode(math.nan)))
+
+    def test_encode_float_format_overflow_boundary(self):
+        enc = msgspec.msgpack.Encoder(float_format="float32")
+        # Largest finite float32: (2 - 2**-23) * 2**127
+        # https://en.wikipedia.org/wiki/Single-precision_floating-point_format
+        flt_max = 3.4028234663852886e38
+
+        # The largest finite float32 round-trips.
+        assert msgspec.msgpack.decode(enc.encode(flt_max)) == flt_max
+        assert msgspec.msgpack.decode(enc.encode(-flt_max)) == -flt_max
+
+        # A value slightly above float32 max still rounds down to float32 max.
+        near = 3.40282356e38
+        assert msgspec.msgpack.decode(enc.encode(near)) == flt_max
+        assert msgspec.msgpack.decode(enc.encode(-near)) == -flt_max
+
+        # At the round-to-nearest overflow threshold the result would be
+        # infinity, so encoding raises instead. The threshold is
+        # (2 - 2**-24) * 2**127 = 2**128 - 2**103.
+        threshold = 2.0**128 - 2.0**103
+        for value in [threshold, -threshold, 3.4028236e38, -3.4028236e38]:
+            with pytest.raises(OverflowError, match="float32"):
+                enc.encode(value)
 
     @pytest.mark.parametrize("x", [-(2**63) - 1, 2**64])
     def test_encode_integer_limits(self, x):

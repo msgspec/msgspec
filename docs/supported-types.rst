@@ -175,6 +175,22 @@ doesn't support nonfinite numbers (``nan``, ``infinity``, ``-infinity``);
 ``msgpack``, ``toml``, and ``yaml`` protocols lack this restriction, and can
 accurately roundtrip any IEEE754 64 bit floating point value.
 
+For ``msgspec.msgpack``, floats are encoded as float64 by default. Creating an
+encoder with ``float_format="float32"`` writes them as float32 instead, which
+shrinks each encoded float from 9 bytes to 5 (including the type marker) at the
+cost of precision. A finite value too large for float32 raises
+:exc:`OverflowError`; explicit infinities are still encodable.
+
+.. code-block:: python
+
+    >>> enc = msgspec.msgpack.Encoder(float_format="float32")
+    >>> msgspec.msgpack.decode(enc.encode(0.1))
+    0.10000000149011612
+    >>> enc.encode(1e300)
+    Traceback (most recent call last):
+        ...
+    OverflowError: float too large to encode with float_format='float32'
+
 For all protocols, if a `float` type is specified and an `int` value is
 provided, the `int` will be automatically converted.
 
