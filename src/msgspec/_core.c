@@ -3735,29 +3735,25 @@ err_invalid_constraint(const char *name, const char *kind, PyObject *obj) {
     return -1;
 }
 
-/* Convert a float bound on an integer type to the equivalent integer bound.
+/* Convert a float bound on an integer type to an integer before applying any
+ * strict-bound offset in int64 arithmetic (so large floats like 2**53 don't
+ * lose +-1 to double rounding).
  *
  * `kind` says which constraint the bound belongs to:
  *   'e' ge, 'g' gt, 'l' le, 't' lt, 'm' multiple_of
- * For bounds the result is the inclusive integer limit, and `offset` is
- * cleared so the caller doesn't adjust it again. Returns a new reference, or
- * NULL on error. */
+ * Returns a new reference, or NULL on error. */
 static PyObject *
-_constr_float_to_int(PyObject *obj, char kind, int *offset) {
+_constr_float_to_int(PyObject *obj, char kind) {
     double d = PyFloat_AS_DOUBLE(obj);
     double bound;
     switch (kind) {
         case 'e':
+        case 't':
             bound = ceil(d);
             break;
         case 'g':
-            bound = floor(d) + 1;
-            break;
         case 'l':
             bound = floor(d);
-            break;
-        case 't':
-            bound = ceil(d) - 1;
             break;
         default:
             if (d != floor(d)) {
@@ -3771,7 +3767,6 @@ _constr_float_to_int(PyObject *obj, char kind, int *offset) {
             bound = d;
             break;
     }
-    *offset = 0;
     return PyLong_FromDouble(bound);
 }
 
@@ -3780,7 +3775,7 @@ _constr_as_i64(PyObject *obj, int64_t *target, int offset, char kind) {
     int overflow;
     PyObject *converted = NULL;
     if (PyFloat_Check(obj)) {
-        converted = _constr_float_to_int(obj, kind, &offset);
+        converted = _constr_float_to_int(obj, kind);
         if (converted == NULL) return false;
         obj = converted;
     }
