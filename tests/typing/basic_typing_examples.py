@@ -1238,7 +1238,7 @@ def check_json_schema() -> None:
     o1 = msgspec.json.schema(list[int])
     assert_type(o1, dict[str, Any])
 
-    o2 = msgspec.json.schema(list[int], schema_hook=lambda t: {"type": "object"})
+    o2 = msgspec.json.schema(list[int], schema_hook=lambda t: {"type": "object"}, enc_hook=str)
     assert_type(o2, dict[str, Any])
 
 
@@ -1252,7 +1252,7 @@ def check_json_schema_components() -> None:
     assert_type(c2, dict[str, Any])
 
     s3, c3 = msgspec.json.schema_components(
-        [list[int]], schema_hook=lambda t: {"type": "object"}
+        [list[int]], schema_hook=lambda t: {"type": "object"}, enc_hook=str
     )
     assert_type(s3, tuple[dict[str, Any], ...])
     assert_type(c3, dict[str, Any])
