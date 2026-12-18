@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Accept `ReadOnly` (PEP 705) on `TypedDict` fields, alone or combined with
+  `Required`, `NotRequired` and `Annotated`, instead of raising `TypeError`
+  when building a decoder, converting, inspecting or generating a JSON Schema.
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
   `float` or `Decimal` ({pr}`1420`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
