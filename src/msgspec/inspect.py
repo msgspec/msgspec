@@ -737,16 +737,18 @@ def _is_namedtuple(t):
     )
 
 
-def _merge_json(a, b):
+def _merge_json(a, b, *, merge_lists=True):
     if b:
         a = a.copy()
         for key, b_val in b.items():
             if key in a:
                 a_val = a[key]
                 if isinstance(a_val, dict) and isinstance(b_val, dict):
-                    a[key] = _merge_json(a_val, b_val)
-                elif isinstance(a_val, (list, tuple)) and isinstance(
-                    b_val, (list, tuple)
+                    a[key] = _merge_json(a_val, b_val, merge_lists=merge_lists)
+                elif (
+                    merge_lists
+                    and isinstance(a_val, (list, tuple))
+                    and isinstance(b_val, (list, tuple))
                 ):
                     a[key] = list(a_val) + list(b_val)
                 else:
