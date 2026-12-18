@@ -55,13 +55,13 @@ def gen_row(e):
 
     assert approx_n == biased_n
 
-    return "{0x%s, 0x%s},  // 1e%-04d" % (h[16:], h[:16], e)
+    return "{0x%s, 0x%s},  // 1e%d" % (h[16:], h[:16], e)
 
 
 # Keep these bounds in sync with parse_number_inline in src/msgspec/_core.c:
-# below -342 all uint64 mantissas round to zero; 288 keeps the fast path
-# below overflow. The table index in eisel_lemire is exp + 342.
-table_rows = [gen_row(e) for e in range(-342, 289)]
+# below -342 all uint64 mantissas round to zero; above 308 every nonzero
+# mantissa overflows. The table index in eisel_lemire is exp + 342.
+table_rows = [gen_row(e) for e in range(-342, 309)]
 
 f64_powers = [f"1e{i}" for i in range(23)]
 
