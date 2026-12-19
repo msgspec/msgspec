@@ -142,7 +142,7 @@ def _collect_component_types(type_infos: Iterable[mi.Type]) -> dict[Any, mi.Type
         elif isinstance(t, mi.TupleType):
             for st in t.item_types:
                 collect(st)
-        elif isinstance(t, (mi.DictType, mi.FrozenDictType)):
+        elif isinstance(t, (mi.DictType, mi.FrozenDictType, mi.MappingProxyType)):
             collect(t.key_type)
             collect(t.value_type)
         elif isinstance(t, mi.UnionType):
@@ -374,7 +374,7 @@ class _SchemaGenerator:
             if t.item_types:
                 schema["prefixItems"] = [self.to_schema(i) for i in t.item_types]
                 schema["items"] = False
-        elif isinstance(t, (mi.DictType, mi.FrozenDictType)):
+        elif isinstance(t, (mi.DictType, mi.FrozenDictType, mi.MappingProxyType)):
             schema["type"] = "object"
             # If keys have schema metadata or constraints, include them as propertyNames
             if _is_string_key_type(t.key_type):
