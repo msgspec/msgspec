@@ -532,6 +532,17 @@ class TestEncoderMisc:
         assert b"Z" not in buf
 
     @pytest.mark.parametrize(
+        "offset",
+        [sys.maxsize, (sys.maxsize // 3) * 2 + 10, (sys.maxsize // 3) * 2 + 1],
+    )
+    def test_encode_into_large_offset_overflow(self, offset):
+        enc = msgspec.msgpack.Encoder()
+        buf = bytearray(b"abc")
+        with pytest.raises(MemoryError):
+            enc.encode_into(1, buf, offset)
+        assert buf == b"abc"
+
+    @pytest.mark.parametrize(
         "dt, dt_str",
         [
             (datetime.datetime(1, 2, 3, 4, 5, 6), "0001-02-03T04:05:06"),

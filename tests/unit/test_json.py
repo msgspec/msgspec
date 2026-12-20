@@ -346,6 +346,17 @@ class TestEncoderMisc:
         assert buf.startswith(prefix + bytes(20 - len(prefix)))
         assert b"Z" not in buf
 
+    @pytest.mark.parametrize(
+        "offset",
+        [sys.maxsize, (sys.maxsize // 3) * 2 + 10, (sys.maxsize // 3) * 2 + 1],
+    )
+    def test_encode_into_large_offset_overflow(self, offset):
+        enc = msgspec.json.Encoder()
+        buf = bytearray(b"abc")
+        with pytest.raises(MemoryError):
+            enc.encode_into(1, buf, offset)
+        assert buf == b"abc"
+
     @pytest.mark.parametrize("n", range(3))
     @pytest.mark.parametrize("iterable", [False, True])
     def test_encode_lines(self, n, iterable):
@@ -1445,6 +1456,37 @@ class TestFloat:
         x2 = msgspec.json.decode(s)
         assert x == x2
         assert math.copysign(1.0, x) == math.copysign(1.0, x2)
+
+    def test_decode_negative_zero_int_token_as_float(self):
+        x = msgspec.json.decode(b"-0", type=float)
+        assert x == 0.0
+        assert math.copysign(1.0, x) == -1.0
+
+    def test_decode_negative_zero_int_token_as_decimal(self):
+        x = msgspec.json.decode(b"-0", type=decimal.Decimal)
+        assert x == 0
+        assert x.is_signed()
+
+    def test_decode_negative_zero_int_token_as_dict_key(self):
+        x = msgspec.json.decode(b'{"-0": 1}', type=dict[float, int])
+        (key,) = x.keys()
+        assert math.copysign(1.0, key) == -1.0
+
+    def test_decode_negative_zero_int_token_untyped_is_int_zero(self):
+        x = msgspec.json.decode(b"-0")
+        assert x == 0
+        assert isinstance(x, int)
+
+    def test_decode_negative_zero_int_token_prefers_int_in_union(self):
+        x = msgspec.json.decode(b"-0", type=float | int)
+        assert type(x) is int
+        assert x == 0
+
+    def test_decode_negative_zero_int_token_prefers_signed_float_in_union(self):
+        x = msgspec.json.decode(b"-0", type=Decimal | float)
+        assert type(x) is float
+        assert x == 0.0
+        assert math.copysign(1.0, x) == -1.0
 
     @pytest.mark.parametrize("n", range(-15, 15))
     def test_roundtrip_float_powers_10(self, n):
@@ -3379,6 +3421,10 @@ class TestFormat:
 
         assert res == sol
 
+    def test_format_escaped_key(self):
+        msg = rb'{ "a\u0062\"" : 1 }'
+        assert msgspec.json.format(msg, indent=-1) == rb'{"a\u0062\"":1}'
+
     def test_format_str(self):
         assert msgspec.json.format("[1,     2]", indent=0) == "[1, 2]"
 
@@ -3425,3 +3471,14 @@ class TestFormat:
     def test_format_malformed(self, msg, err):
         with pytest.raises(msgspec.DecodeError, match=err):
             msgspec.json.format(msg)
+
+    @pytest.mark.parametrize("msg", [b"[1]", b'{"a":1}', b"[[1]]"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, sys.maxsize - 1, sys.maxsize - 2])
+    def test_format_large_indent_overflow(self, msg, indent):
+        with pytest.raises((MemoryError, OverflowError)):
+            msgspec.json.format(msg, indent=indent)
+
+    @pytest.mark.parametrize("msg", [b"[]", b"{}"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, -sys.maxsize - 1])
+    def test_format_extreme_indent_empty_containers(self, msg, indent):
+        assert msgspec.json.format(msg, indent=indent) == msg

@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from msgspec import UNSET, Struct, UnsetType, defstruct, to_builtins
+from msgspec import UNSET, Struct, UnsetType, convert, defstruct, to_builtins
 
 from .utils import (
     CustomRow,
@@ -767,9 +767,55 @@ class TestToBuiltins:
         res = to_builtins(Ex(UNSET, UNSET))
         assert res == {}
 
-    def test_unset_errors_in_other_contexts(self):
+    def test_unset_struct_array_like(self):
+        class Ex(Struct, array_like=True):
+            z: int = 0
+            x: int | UnsetType = UNSET
+            y: int | UnsetType = UNSET
+
+        for x, y in [
+            (Ex(), [0]),
+            (Ex(z=3), [3]),
+            (Ex(x=1), [0, 1]),
+            (Ex(x=1, y=2), [0, 1, 2]),
+        ]:
+            res = to_builtins(x)
+            assert res == y
+            assert convert(res, type=Ex) == x
+
+    def test_unset_struct_array_like_tagged(self):
+        # The tag is not a field, so it stays when every field is omitted.
+        class Ex(Struct, array_like=True, tag=True):
+            x: int | UnsetType = UNSET
+            y: int | UnsetType = UNSET
+
+        for x, y in [
+            (Ex(), ["Ex"]),
+            (Ex(x=1), ["Ex", 1]),
+            (Ex(x=1, y=2), ["Ex", 1, 2]),
+        ]:
+            res = to_builtins(x)
+            assert res == y
+            assert convert(res, type=Ex) == x
+
+    @pytest.mark.parametrize(
+        "kwargs", [{}, {"enc_hook": str}, {"builtin_types": (UnsetType,)}]
+    )
+    def test_unset_struct_array_like_unset_before_set_errors(self, kwargs):
+        # Omitting x would shift y's value into x's position on convert, and
+        # neither an enc_hook nor builtin_types may put a value in x's place.
+        class Ex(Struct, array_like=True):
+            x: int | UnsetType = UNSET
+            y: int = 0
+
+        with pytest.raises(TypeError, match="Struct field 'x' is UNSET"):
+            to_builtins(Ex(), **kwargs)
+
+    @pytest.mark.parametrize("enc_hook", [None, str])
+    @pytest.mark.parametrize("obj", [UNSET, {"x": UNSET}, {UNSET: 1}])
+    def test_unset_errors_in_other_contexts(self, obj, enc_hook):
         with pytest.raises(TypeError):
-            to_builtins(UNSET)
+            to_builtins(obj, enc_hook=enc_hook)
 
     def test_custom(self):
         with pytest.raises(TypeError, match="Encoding objects of type Bad"):

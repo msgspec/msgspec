@@ -14,6 +14,16 @@
   raised, as without `order` ({pr}`1354`)
 - Fix invalid JSON when a `Struct` whose `tag_field` contains characters that
   must be escaped is encoded with `order="sorted"` ({pr}`1354`)
+- Preserve the sign of integer-token negative zero (`-0`) when decoding as
+  `float` or `Decimal` ({pr}`1420`).
+- Constrain the format of integer dictionary keys in generated JSON Schema
+  with a `propertyNames` pattern ({issue}`1340`).
+- Fix structs being left untracked by the garbage collector when `__post_init__`
+  stores a container in them, which kept reference cycles through the struct
+  from ever being freed. This affected `msgspec.structs.force_setattr`, and
+  plain attribute assignment in `__post_init__` when decoding or converting
+  `array_like` structs, converting with `from_attributes=True`, and
+  `msgspec.structs.replace` ({pr}`1392`).
 
 ## Version 0.23.0 (2026-11-28)
 
