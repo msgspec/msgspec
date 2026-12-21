@@ -208,6 +208,11 @@ unicode_str_and_size(PyObject *str, Py_ssize_t *size) {
 #ifndef Py_GIL_DISABLED
     const char *out = unicode_str_and_size_nocheck(str, size);
     if (MS_LIKELY(out != NULL)) return out;
+#else
+    if (PyUnicode_IS_COMPACT_ASCII(str)) {
+        *size = PyUnicode_GET_LENGTH(str);
+        return (const char *)PyUnicode_1BYTE_DATA(str);
+    }
 #endif
     return PyUnicode_AsUTF8AndSize(str, size);
 }
@@ -2716,13 +2721,18 @@ ms_err_changed_during_encoding(const char *msg) {
 
 #define ASSOCLIST_SORT_CUTOFF 16
 
-/* Items own references to `key_obj` (if any) and `val`, since encoding a
- * value may run Python code that removes the others from their source. */
+/* Keep the value and any Python key alive even if encoding a previous
+ * value removes them from the source. Slot names are C strings. */
 typedef struct {
-    const char *key;
-    Py_ssize_t key_size;
-    PyObject *key_obj;
-    PyObject *val;
+    uint64_t prefix;
+    union {
+        PyObject *obj;
+        const char *slot;
+    } key;
+    union {
+        PyObject *obj;
+        Py_ssize_t index;
+    } value;
 } AssocItem;
 
 typedef struct {
@@ -2730,6 +2740,28 @@ typedef struct {
     Py_ssize_t capacity;
     AssocItem items[];
 } AssocList;
+
+/* Cache the first seven UTF-8 bytes in comparison order. The low byte
+ * is zero for Python keys, or the slot name length plus one, capped at 255. */
+static inline uint64_t
+AssocItem_prefix(const char *key, Py_ssize_t size) {
+    /* Both Unicode buffers and slot names have a trailing NUL. */
+    if (size >= 7) return _msgspec_load64(uint64_t, key) & ~UINT64_C(255);
+    char buf[8] = {0};
+    memcpy(buf, key, size);
+    return _msgspec_load64(uint64_t, buf);
+}
+
+static inline const char *
+AssocItem_key(AssocItem *item, Py_ssize_t *size) {
+    uint8_t slot = (uint8_t)item->prefix;
+    if (MS_UNLIKELY(slot)) {
+        *size = slot == UINT8_MAX ? strlen(item->key.slot) : (size_t)(slot - 1);
+        return item->key.slot;
+    }
+    /* The UTF-8 representation was cached when the key was added. */
+    return unicode_str_and_size_nocheck(item->key.obj, size);
+}
 
 static AssocList *
 AssocList_New(Py_ssize_t capacity) {
@@ -2747,8 +2779,8 @@ static void
 AssocList_Free(AssocList *list) {
     if (list == NULL) return;
     for (Py_ssize_t i = 0; i < list->size; i++) {
-        Py_XDECREF(list->items[i].key_obj);
-        Py_DECREF(list->items[i].val);
+        if (!(uint8_t)list->items[i].prefix) Py_DECREF(list->items[i].key.obj);
+        Py_DECREF(list->items[i].value.obj);
     }
     PyMem_Free(list);
 }
@@ -2767,27 +2799,33 @@ AssocList_CheckCapacity(AssocList *list) {
 static int
 AssocList_AppendCStr(AssocList *list, const char *key, PyObject *val) {
     if (AssocList_CheckCapacity(list) < 0) return -1;
-    list->items[list->size].key = key;
-    list->items[list->size].key_size = strlen(key);
-    list->items[list->size].key_obj = NULL;
-    list->items[list->size].val = Py_NewRef(val);
-    list->size++;
+    AssocItem *item = &list->items[list->size++];
+    size_t size = strlen(key);
+    item->prefix = AssocItem_prefix(key, size) | Py_MIN(size + 1, UINT8_MAX);
+    item->key.slot = key;
+    item->value.obj = Py_NewRef(val);
     return 0;
 }
 
-static int
-AssocList_Append(AssocList *list, PyObject *key, PyObject *val) {
+static MS_INLINE int
+AssocList_AppendKey(
+    AssocList *list, PyObject *key, PyObject *val, const char *buf, Py_ssize_t size
+) {
     if (AssocList_CheckCapacity(list) < 0) return -1;
-    Py_ssize_t key_size;
-    const char* key_buf = unicode_str_and_size(key, &key_size);
-    if (key_buf == NULL) return -1;
-
-    list->items[list->size].key = key_buf;
-    list->items[list->size].key_size = key_size;
-    list->items[list->size].key_obj = Py_NewRef(key);
-    list->items[list->size].val = Py_NewRef(val);
-    list->size++;
+    if (buf == NULL) {
+        buf = unicode_str_and_size(key, &size);
+        if (buf == NULL) return -1;
+    }
+    AssocItem *item = &list->items[list->size++];
+    item->prefix = AssocItem_prefix(buf, size);
+    item->key.obj = Py_NewRef(key);
+    item->value.obj = Py_NewRef(val);
     return 0;
+}
+
+static inline int
+AssocList_Append(AssocList *list, PyObject *key, PyObject *val) {
+    return AssocList_AppendKey(list, key, val, NULL, 0);
 }
 
 static AssocList *
@@ -2820,28 +2858,37 @@ AssocList_FromDict(PyObject *dict) {
     return NULL;
 }
 
-static inline int
+static MS_INLINE int
+_AssocItem_lt_full(AssocItem *left, AssocItem *right) {
+    Py_ssize_t a_len, b_len;
+    const char *a = AssocItem_key(left, &a_len);
+    const char *b = AssocItem_key(right, &b_len);
+    int cmp = memcmp(a, b, Py_MIN(a_len, b_len));
+    return (cmp < 0) || ((cmp == 0) & (a_len < b_len));
+}
+
+static MS_INLINE int
 _AssocItem_lt(AssocItem *left, AssocItem *right) {
-    int left_shorter = left->key_size < right->key_size;
-    int cmp = memcmp(
-        left->key, right->key, (left_shorter) ? left->key_size : right->key_size
-    );
-    return (cmp < 0) || ((cmp == 0) & left_shorter);
+    uint64_t a = left->prefix >> 8;
+    uint64_t b = right->prefix >> 8;
+    /* Equal prefixes include short keys with trailing NUL bytes. */
+    if (MS_LIKELY(a != b)) return a < b;
+    return _AssocItem_lt_full(left, right);
 }
 
 static Py_ssize_t
 _AssocList_sort_partition(
-    AssocList* list, Py_ssize_t lo, Py_ssize_t hi, AssocItem *pivot
+    AssocItem *items, Py_ssize_t lo, Py_ssize_t hi, AssocItem *pivot
 ) {
     Py_ssize_t i = lo - 1;
     Py_ssize_t j = hi + 1;
     while (true) {
-        while (_AssocItem_lt(pivot, &(list->items[--j])));
-        while (_AssocItem_lt(&(list->items[++i]), pivot));
+        while (_AssocItem_lt(pivot, &(items[--j])));
+        while (_AssocItem_lt(&(items[++i]), pivot));
         if (i < j) {
-            AssocItem tmp = list->items[i];
-            list->items[i] = list->items[j];
-            list->items[j] = tmp;
+            AssocItem tmp = items[i];
+            items[i] = items[j];
+            items[j] = tmp;
         }
         else {
             return j;
@@ -2849,13 +2896,67 @@ _AssocList_sort_partition(
     }
 }
 
+/* If the keys share a long prefix, cache the bytes after it instead.
+ * Skip only bytes common to every key, including slot names. */
 static void
-_AssocList_sort_inner(AssocList* list, Py_ssize_t lo, Py_ssize_t hi) {
+AssocItem_skip_common_prefix(AssocItem *items, Py_ssize_t count) {
+    Py_ssize_t common;
+    const char *first = AssocItem_key(&items[0], &common);
+    for (Py_ssize_t i = 1; i < count; i++) {
+        Py_ssize_t size;
+        const char *key = AssocItem_key(&items[i], &size);
+        common = Py_MIN(common, size);
+        /* After a matching word, scan at most eight more bytes inline.
+         * Use memcmp for longer prefixes. */
+        if (common >= 8 && common <= 16 &&
+            _msgspec_load64(uint64_t, first) == _msgspec_load64(uint64_t, key)) {
+            Py_ssize_t j = 8;
+            while (j < common && first[j] == key[j]) j++;
+            common = j;
+        }
+        else if (memcmp(first, key, common) != 0) {
+            Py_ssize_t j = 0;
+            while (j < common && first[j] == key[j]) j++;
+            common = j;
+        }
+        if (common < 4) return;
+    }
+    for (Py_ssize_t i = 0; i < count; i++) {
+        AssocItem *item = &items[i];
+        Py_ssize_t size;
+        const char *key = AssocItem_key(item, &size);
+        uint64_t prefix = AssocItem_prefix(key + common, size - common);
+        item->prefix = prefix | (uint8_t)item->prefix;
+    }
+}
+
+static MS_INLINE void
+AssocItem_InsertionSort(AssocItem *items, Py_ssize_t lo, Py_ssize_t hi) {
+    /* Finish each partition separately, since its cached prefixes can
+     * start at a different byte than those in adjacent partitions. */
+    for (Py_ssize_t i = lo + 1; i <= hi; i++) {
+        AssocItem val = items[i];
+        Py_ssize_t j = i;
+        while (j > lo && _AssocItem_lt(&val, &(items[j - 1]))) {
+            items[j] = items[j - 1];
+            --j;
+        }
+        items[j] = val;
+    }
+}
+
+static void
+_AssocList_sort_inner(AssocItem *items, Py_ssize_t lo, Py_ssize_t hi) {
     while (lo + ASSOCLIST_SORT_CUTOFF < hi) {
-        AssocItem *v1 = &(list->items[lo]);
-        AssocItem *v2 = &(list->items[hi]);
-        AssocItem *v3 = &(list->items[(lo + hi)/2]);
+        AssocItem *v1 = &(items[lo]);
+        AssocItem *v2 = &(items[hi]);
+        AssocItem *v3 = &(items[(lo + hi)/2]);
         AssocItem pivot;
+
+        if ((v1->prefix >> 32) == (v2->prefix >> 32) &&
+            (v1->prefix >> 32) == (v3->prefix >> 32)) {
+            AssocItem_skip_common_prefix(v1, hi - lo + 1);
+        }
 
         if (_AssocItem_lt(v1, v2)) {
             if (_AssocItem_lt(v3, v1)) {
@@ -2880,27 +2981,53 @@ _AssocList_sort_inner(AssocList* list, Py_ssize_t lo, Py_ssize_t hi) {
             }
         }
 
-        Py_ssize_t partition = _AssocList_sort_partition(list, lo, hi, &pivot);
-        _AssocList_sort_inner(list, lo, partition);
+        Py_ssize_t partition = _AssocList_sort_partition(items, lo, hi, &pivot);
+        _AssocList_sort_inner(items, lo, partition);
         lo = partition + 1;
     }
+
+    AssocItem_InsertionSort(items, lo, hi);
 }
 
 static void
-AssocList_Sort(AssocList* list) {
-    if (list->size > ASSOCLIST_SORT_CUTOFF) {
-        _AssocList_sort_inner(list, 0, list->size - 1);
+AssocItem_Sort(AssocItem *items, Py_ssize_t size, bool struct_fields) {
+    /* Struct field order is computed once per type. For small object
+     * snapshots, avoid scanning all the keys again on every encoding. */
+    if (
+        size > 1 && (struct_fields || size > ASSOCLIST_SORT_CUTOFF) &&
+        (items[0].prefix >> 8) == (items[size - 1].prefix >> 8)
+    ) {
+        AssocItem_skip_common_prefix(items, size);
     }
-
-    for (Py_ssize_t i = 1; i < list->size; i++) {
-        AssocItem val = list->items[i];
-        Py_ssize_t j = i;
-        while (j > 0 && _AssocItem_lt(&val, &(list->items[j - 1]))) {
-            list->items[j] = list->items[j - 1];
-            --j;
+    if (size <= ASSOCLIST_SORT_CUTOFF) {
+        AssocItem_InsertionSort(items, 0, size - 1);
+        return;
+    }
+    Py_ssize_t end = size - 1;
+    /* Only skip sorting for strictly ordered prefixes. Equal keys
+     * must follow the same partitioning as in the general case. */
+    Py_ssize_t i = 0;
+    if ((items[0].prefix >> 8) < (items[end].prefix >> 8)) {
+        while (i < end && (items[i].prefix >> 8) < (items[i + 1].prefix >> 8)) i++;
+        if (i == end) return;
+    }
+    else {
+        while (i < end && (items[i].prefix >> 8) > (items[i + 1].prefix >> 8)) i++;
+        if (i == end) {
+            for (i = 0; i < end; i++, end--) {
+                AssocItem tmp = items[i];
+                items[i] = items[end];
+                items[end] = tmp;
+            }
+            return;
         }
-        list->items[j] = val;
     }
+    _AssocList_sort_inner(items, 0, size - 1);
+}
+
+static inline void
+AssocList_Sort(AssocList *list) {
+    AssocItem_Sort(list->items, list->size, false);
 }
 
 /*************************************************************************
@@ -8100,59 +8227,75 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
     return val;
 }
 
-typedef struct {
-    PyObject *name;
-    Py_ssize_t index;
-} SortedField;
+/* Names are borrowed from the type while computing the order. */
+static Py_ssize_t *
+StructMeta_make_sorted_order(StructMetaObject *self) {
+    PyObject *fields = self->struct_encode_fields;
+    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t n = nfields + (self->struct_tag_value != NULL);
+    if (n == 0) return &struct_sorted_order_empty;
 
-static int
-SortedField_cmp(const void *a, const void *b) {
-    return PyUnicode_Compare(
-        ((const SortedField *)a)->name, ((const SortedField *)b)->name
-    );
+    AssocItem *items = PyMem_New(AssocItem, n);
+    Py_ssize_t *order = PyMem_New(Py_ssize_t, n);
+    if (items == NULL || order == NULL) {
+        PyErr_NoMemory();
+        goto error;
+    }
+    for (Py_ssize_t i = 0; i < nfields; i++) {
+        PyObject *name = PyTuple_GET_ITEM(fields, i);
+        Py_ssize_t size;
+        const char *buf = unicode_str_and_size(name, &size);
+        if (buf == NULL) goto error;
+        items[i].prefix = AssocItem_prefix(buf, size);
+        items[i].key.obj = name;
+        items[i].value.index = i;
+    }
+    AssocItem_Sort(items, nfields, true);
+
+    /* A tag name need not have a UTF-8 representation. Insert it by
+     * code point order, which equals the UTF-8 byte order of the names,
+     * leaving any encoding error to the encoder. */
+    Py_ssize_t tag = n;
+    if (n != nfields) {
+        tag = 0;
+        Py_ssize_t end = nfields;
+        while (tag < end) {
+            Py_ssize_t mid = tag + (end - tag) / 2;
+            if (PyUnicode_Compare(items[mid].key.obj, self->struct_tag_field) < 0) {
+                tag = mid + 1;
+            }
+            else end = mid;
+        }
+    }
+    for (Py_ssize_t i = 0, j = 0; i < n; i++) {
+        order[i] = i == tag ? -1 : items[j++].value.index;
+    }
+    PyMem_Free(items);
+    return order;
+
+error:
+    PyMem_Free(items);
+    PyMem_Free(order);
+    return NULL;
 }
 
 /* Returns the order of encoded fields for `order="sorted"`: indices into
  * `struct_encode_fields` sorted by name, with -1 for the tag field. Computed
- * on first use. Comparing code points gives the same order as comparing
- * UTF-8 bytes. */
+ * on first use. */
 static Py_ssize_t *
 StructMeta_get_sorted_order(StructMetaObject *self) {
     Py_ssize_t *order;
     Py_BEGIN_CRITICAL_SECTION(self);
     order = self->struct_sorted_order;
     if (order == NULL) {
-        PyObject *fields = self->struct_encode_fields;
-        Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
-        bool tagged = self->struct_tag_value != NULL;
-        Py_ssize_t n = nfields + tagged;
-        if (n == 0) {
-            order = &struct_sorted_order_empty;
-            self->struct_sorted_order = order;
-        }
-        else {
-            SortedField *items = PyMem_New(SortedField, n);
-            order = PyMem_New(Py_ssize_t, n);
-            if (items == NULL || order == NULL) {
-                PyMem_Free(order);
-                order = NULL;
-                PyErr_NoMemory();
-            }
+        order = StructMeta_make_sorted_order(self);
+        if (order != NULL) {
+            /* UTF-8 conversion can suspend the critical section. */
+            if (self->struct_sorted_order == NULL) self->struct_sorted_order = order;
             else {
-                for (Py_ssize_t i = 0; i < n; i++) {
-                    Py_ssize_t index = i - tagged;
-                    items[i].name = (
-                        index < 0 ? self->struct_tag_field : PyTuple_GET_ITEM(fields, index)
-                    );
-                    items[i].index = index;
-                }
-                qsort(items, n, sizeof(SortedField), SortedField_cmp);
-                for (Py_ssize_t i = 0; i < n; i++) {
-                    order[i] = items[i].index;
-                }
-                self->struct_sorted_order = order;
+                if (order != &struct_sorted_order_empty) PyMem_Free(order);
+                order = self->struct_sorted_order;
             }
-            PyMem_Free(items);
         }
     }
     Py_END_CRITICAL_SECTION();
@@ -8176,7 +8319,7 @@ Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
  * below Struct_array_like_len. An UNSET value there raises a TypeError, so it
  * never reaches the encoder, where an enc_hook could encode a value in the
  * field's place. */
-static PyObject *
+static MS_INLINE PyObject *
 Struct_array_like_get_index(PyObject *obj, Py_ssize_t index) {
     PyObject *val = Struct_get_index(obj, index);
     if (MS_UNLIKELY(val == UNSET)) {
@@ -10096,9 +10239,9 @@ AssocList_FromObject(PyObject *obj) {
 
     if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
 
-    dict = PyObject_GenericGetDict(obj, NULL);
-    if (MS_UNLIKELY(dict == NULL)) {
-        PyErr_Clear();
+    if (Py_TYPE(obj)->tp_dictoffset) {
+        dict = PyObject_GenericGetDict(obj, NULL);
+        if (MS_UNLIKELY(dict == NULL)) PyErr_Clear();
     }
 
     /* Determine max size of AssocList needed */
@@ -10128,7 +10271,8 @@ AssocList_FromObject(PyObject *obj) {
                     break;
                 }
                 if (MS_UNLIKELY(*key_buf == '_')) continue;
-                if (MS_UNLIKELY(AssocList_Append(out, key, val) < 0)) {
+                int status = AssocList_AppendKey(out, key, val, key_buf, key_len);
+                if (MS_UNLIKELY(status < 0)) {
                     err = 1;
                     break;
                 }
@@ -13423,8 +13567,8 @@ mpack_encode_bool(EncoderState *self, PyObject *obj)
     return ms_write(self, &op, 1);
 }
 
-static MS_NOINLINE int
-mpack_encode_long(EncoderState *self, PyObject *obj)
+static MS_INLINE int
+mpack_encode_long_impl(EncoderState *self, PyObject *obj)
 {
     bool overflow, neg;
     uint64_t ux;
@@ -13501,6 +13645,17 @@ mpack_encode_long(EncoderState *self, PyObject *obj)
 }
 
 static MS_NOINLINE int
+mpack_encode_long(EncoderState *self, PyObject *obj) {
+    return mpack_encode_long_impl(self, obj);
+}
+
+static MS_INLINE int
+mpack_encode_field(EncoderState *self, PyObject *val) {
+    if (PyLong_CheckExact(val)) return mpack_encode_long_impl(self, val);
+    return mpack_encode_inline(self, val);
+}
+
+static MS_NOINLINE int
 mpack_encode_float(EncoderState *self, PyObject *obj)
 {
     char buf[9];
@@ -13549,12 +13704,24 @@ mpack_encode_cstr(EncoderState *self, const char *buf, Py_ssize_t len)
 }
 
 static MS_INLINE int
+mpack_encode_str_buf(EncoderState *self, const char *buf, Py_ssize_t len) {
+    if ((size_t)len < 32 && self->max_output_len - self->output_len > len) {
+        char *out = self->output_buffer_raw + self->output_len;
+        *out = MP_FIXSTR | (uint8_t)len;
+        memcpy(out + 1, buf, len);
+        self->output_len += len + 1;
+        return 0;
+    }
+    return mpack_encode_cstr(self, buf, len);
+}
+
+static MS_INLINE int
 mpack_encode_str(EncoderState *self, PyObject *obj)
 {
     Py_ssize_t len;
-    const char* buf = unicode_str_and_size(obj, &len);
+    const char *buf = unicode_str_and_size(obj, &len);
     if (buf == NULL) return -1;
-    return mpack_encode_cstr(self, buf, len);
+    return mpack_encode_str_buf(self, buf, len);
 }
 
 static int
@@ -13687,13 +13854,11 @@ mpack_encode_list(EncoderState *self, PyObject *obj)
             goto fullclean;
         }
         PyObject *item = PyList_GET_ITEM(obj, i);
-#ifdef Py_GIL_DISABLED
         /* Integer data is copied before buffer resizing can release the lock. */
         if (PyLong_CheckExact(item)) {
-            if (mpack_encode_long(self, item) < 0) goto fullclean;
+            if (mpack_encode_long_impl(self, item) < 0) goto fullclean;
             continue;
         }
-#endif
         MS_FT_INCREF(item);
         int encoded = mpack_encode_inline(self, item);
         MS_FT_DECREF(item);
@@ -13829,8 +13994,10 @@ mpack_encode_and_free_assoclist(EncoderState *self, AssocList *list) {
 
     for (Py_ssize_t i = 0; i < list->size; i++) {
         AssocItem *item = &(list->items[i]);
-        if (mpack_encode_cstr(self, item->key, item->key_size) < 0) goto cleanup;
-        if (mpack_encode_inline(self, item->val) < 0) goto cleanup;
+        Py_ssize_t size;
+        const char *key = AssocItem_key(item, &size);
+        if (mpack_encode_str_buf(self, key, size) < 0) goto cleanup;
+        if (mpack_encode_field(self, item->value.obj) < 0) goto cleanup;
     }
     status = 0;
 
@@ -13842,7 +14009,24 @@ cleanup2:
 }
 
 static MS_NOINLINE int
-mpack_encode_dict(EncoderState *self, PyObject *obj)
+mpack_encode_dict_sorted(EncoderState *self, PyObject *obj) {
+    Py_ssize_t len = PyDict_GET_SIZE(obj);
+    if (MS_UNLIKELY(len == 0)) {
+        char header[1] = {MP_FIXMAP};
+        return ms_write(self, header, 1);
+    }
+    /* See "Mutation during encoding" */
+    Py_INCREF(obj);
+    int status = mpack_encode_and_free_assoclist(self, AssocList_FromDict(obj));
+    if (status == 0 && MS_UNLIKELY(PyDict_GET_SIZE(obj) != len)) {
+        status = ms_err_changed_during_encoding(MS_DICT_CHANGED_SIZE);
+    }
+    Py_DECREF(obj);
+    return status;
+}
+
+static MS_NOINLINE int
+mpack_encode_dict_default(EncoderState *self, PyObject *obj)
 {
     PyObject *key, *val;
     Py_ssize_t pos = 0;
@@ -13857,15 +14041,6 @@ mpack_encode_dict(EncoderState *self, PyObject *obj)
 
     /* See "Mutation during encoding" */
     Py_INCREF(obj);
-    if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
-        status = mpack_encode_and_free_assoclist(self, AssocList_FromDict(obj));
-        if (status == 0 && MS_UNLIKELY(PyDict_GET_SIZE(obj) != len)) {
-            status = ms_err_changed_during_encoding(MS_DICT_CHANGED_SIZE);
-        }
-        Py_DECREF(obj);
-        return status;
-    }
-
     if (mpack_encode_map_header(self, len, "dicts") < 0) goto decref;
     if (Py_EnterRecursiveCall(" while serializing an object")) goto decref;
     Py_BEGIN_CRITICAL_SECTION(obj);
@@ -13874,7 +14049,7 @@ mpack_encode_dict(EncoderState *self, PyObject *obj)
         /* Encoding a str, exact int or exact float key runs no Python code */
         if (MS_LIKELY(PyUnicode_Check(key))) {
             if (mpack_encode_str(self, key) < 0) goto cleanup;
-            if (mpack_encode_inline(self, val) < 0) goto cleanup;
+            if (mpack_encode_field(self, val) < 0) goto cleanup;
         }
         else if (PyLong_CheckExact(key)) {
             if (mpack_encode_long(self, key) < 0) goto cleanup;
@@ -13911,6 +14086,17 @@ cleanup:;
 decref:
     Py_DECREF(obj);
     return status;
+}
+
+/* Checking the order here avoids also stacking the frame of the default order
+ * encoder when encoding a sorted dict. The JSON encoder is split the same way. */
+static MS_INLINE int
+mpack_encode_dict(EncoderState *self, PyObject *obj)
+{
+    if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
+        return mpack_encode_dict_sorted(self, obj);
+    }
+    return mpack_encode_dict_default(self, obj);
 }
 
 static int
@@ -14111,7 +14297,8 @@ mpack_encode_struct_array(
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_array_like_get_index(obj, i);
-        if (val == NULL || mpack_encode_inline(self, val) < 0) goto cleanup;
+        if (val == NULL) goto cleanup;
+        if (mpack_encode_field(self, val) < 0) goto cleanup;
     }
     status = 0;
 cleanup:
@@ -14167,7 +14354,7 @@ mpack_encode_struct_object_sorted(
             continue;
         }
         if (mpack_encode_str(self, PyTuple_GET_ITEM(fields, i)) < 0) goto cleanup;
-        if (mpack_encode(self, val) < 0) goto cleanup;
+        if (mpack_encode_field(self, val) < 0) goto cleanup;
     }
     if (MS_UNLIKELY(actual_len != len)) {
         /* Rewrite the header for the number of fields written. It must be
@@ -14627,6 +14814,9 @@ mpack_encode_inline(EncoderState *self, PyObject *obj)
         return mpack_encode_dict(self, obj);
     }
 #endif
+    else if (Py_TYPE(type) == &StructMetaType) {
+        return mpack_encode_struct(self, obj);
+    }
     else {
         return mpack_encode_uncommon(self, type, obj);
     }
@@ -14792,7 +14982,6 @@ PyDoc_STRVAR(JSONEncoder__doc__,
 );
 
 static int json_encode_inline(EncoderState*, PyObject*);
-static int json_encode_inline_typed(EncoderState*, PyObject*, PyTypeObject*);
 static int json_encode(EncoderState*, PyObject*);
 
 static MS_NOINLINE int
@@ -14840,11 +15029,6 @@ json_encode_long_impl(EncoderState *self, PyObject *obj, bool hold, bool comma) 
 static MS_NOINLINE int
 json_encode_long(EncoderState *self, PyObject *obj) {
     return json_encode_long_impl(self, obj, false, false);
-}
-
-static MS_NOINLINE int
-json_encode_list_long_comma(EncoderState *self, PyObject *obj) {
-    return json_encode_long_impl(self, obj, true, true);
 }
 
 static int
@@ -14910,7 +15094,7 @@ json_str_requires_escaping(PyObject *obj) {
 }
 
 static MS_INLINE int
-json_encode_cstr_inline(EncoderState *self, const char *src, Py_ssize_t len) {
+json_encode_cstr_inline(EncoderState *self, const char *src, Py_ssize_t len, bool comma) {
     const char* src_end = src + len;
 
     if (ms_ensure_space(self, len + 2) < 0) return -1;
@@ -14938,14 +15122,34 @@ noescape:
         src += 8;
     }
 
-    while (MS_LIKELY(src_end > src)) {
+    if (src_end - src >= 4) {
+        write_ascii_pre(0);
+        write_ascii_pre(1);
+        write_ascii_pre(2);
+        write_ascii_pre(3);
+        memcpy(out, src, 4);
+        out += 4;
+        src += 4;
+    }
+    if (src_end - src >= 2) {
+        write_ascii_pre(0);
+        write_ascii_pre(1);
+        memcpy(out, src, 2);
+        out += 2;
+        src += 2;
+    }
+    if (src_end > src) {
         write_ascii_pre(0);
         *out++ = *src++;
     }
 
     *out++ = '"';
+    if (comma && out < out_end) {
+        *out++ = ',';
+        comma = false;
+    }
     self->output_len = out - self->output_buffer_raw;
-    return 0;
+    return comma ? ms_write(self, ",", 1) : 0;
 
 repeat8(write_ascii_post);
 
@@ -14982,33 +15186,57 @@ escape:
 
 static int
 json_encode_cstr(EncoderState *self, const char *src, Py_ssize_t len) {
-    return json_encode_cstr_inline(self, src, len);
+    return json_encode_cstr_inline(self, src, len, false);
 }
 
 static MS_NOINLINE int
 json_encode_str(EncoderState *self, PyObject *obj) {
     Py_ssize_t len;
-    const char* buf = unicode_str_and_size(obj, &len);
+    const char *buf = unicode_str_and_size(obj, &len);
     if (buf == NULL) return -1;
-    return json_encode_cstr_inline(self, buf, len);
+    return json_encode_cstr_inline(self, buf, len, false);
 }
 
 static MS_INLINE int
-json_encode_cstr_noescape(EncoderState *self, const char *str, Py_ssize_t size) {
-    if (ms_ensure_space(self, size + 2) < 0) return -1;
+json_encode_str_comma(EncoderState *self, PyObject *obj) {
+    Py_ssize_t len;
+    const char *buf = unicode_str_and_size(obj, &len);
+    if (buf == NULL) return -1;
+    return json_encode_cstr_inline(self, buf, len, true);
+}
+
+static MS_INLINE int
+json_encode_field(EncoderState *self, PyObject *val) {
+    if (PyUnicode_CheckExact(val)) return json_encode_str_comma(self, val);
+    if (PyLong_CheckExact(val)) {
+        return json_encode_long_impl(self, val, true, true);
+    }
+    if (self->max_output_len - self->output_len >= 6) {
+        if (val == Py_None) return ms_write(self, "null,", 5);
+        if (val == Py_False) return ms_write(self, "false,", 6);
+        if (val == Py_True) return ms_write(self, "true,", 5);
+    }
+    if (json_encode_inline(self, val) < 0) return -1;
+    return ms_write(self, ",", 1);
+}
+
+static MS_INLINE int
+json_encode_cstr_key_noescape(EncoderState *self, const char *str, Py_ssize_t size) {
+    if (ms_ensure_space(self, size + 3) < 0) return -1;
     char *p = self->output_buffer_raw + self->output_len;
     *p++ = '"';
     memcpy(p, str, size);
-    *(p + size) = '"';
-    self->output_len += size + 2;
+    p[size] = '"';
+    p[size + 1] = ':';
+    self->output_len += size + 3;
     return 0;
 }
 
 static inline int
-json_encode_str_noescape(EncoderState *self, PyObject *obj) {
+json_encode_str_key_noescape(EncoderState *self, PyObject *obj) {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size_nocheck(obj, &len);
-    return json_encode_cstr_noescape(self, buf, len);
+    return json_encode_cstr_key_noescape(self, buf, len);
 }
 
 static int
@@ -15241,20 +15469,21 @@ cleanup:
  * This loop does not resize the buffer or suspend the critical section. */
 static MS_INLINE Py_ssize_t
 json_encode_list_long_run(
-    EncoderState *self, PyObject *list, Py_ssize_t start, Py_ssize_t stop
+    EncoderState *self, PyObject *list, PyObject *item,
+    Py_ssize_t start, Py_ssize_t stop
 ) {
     char *base = self->output_buffer_raw;
     char *out = base + self->output_len;
     char *last = base + (self->max_output_len - 21);
-    for (; start < stop && out <= last; start++) {
-        PyObject *item = PyList_GET_ITEM(list, start);
+    do {
         bool negative;
         uint64_t value;
-        if (!PyLong_CheckExact(item) ||
-            fast_long_extract_parts(item, &negative, &value)) break;
+        if (fast_long_extract_parts(item, &negative, &value)) break;
         out = json_write_decimal(value, negative, out);
         *out++ = ',';
-    }
+        if (++start == stop || out > last) break;
+        item = PyList_GET_ITEM(list, start);
+    } while (PyLong_CheckExact(item));
     self->output_len = out - base;
     return start;
 }
@@ -15288,19 +15517,16 @@ json_encode_list(EncoderState *self, PyObject *obj)
         if (type == &PyLong_Type) {
             if (self->max_output_len - self->output_len >= 21) {
                 Py_ssize_t next = json_encode_list_long_run(
-                    self, obj, i, Py_MIN(len, live_size)
+                    self, obj, item, i, Py_MIN(len, live_size)
                 );
                 if (next != i) {
                     i = next;
                     continue;
                 }
             }
-            if (json_encode_list_long_comma(self, item) < 0) goto fullclean;
+            if (json_encode_long_impl(self, item, true, true) < 0) goto fullclean;
         }
-        else {
-            if (json_encode_inline_typed(self, item, type) < 0) goto fullclean;
-            if (ms_write(self, ",", 1) < 0) goto fullclean;
-        }
+        else if (json_encode_field(self, item) < 0) goto fullclean;
         i++;
     }
     /* Overwrite trailing comma with ] */
@@ -15479,19 +15705,20 @@ json_encode_and_free_assoclist(EncoderState *self, AssocList *list, bool escape)
     if (escape) {
         for (Py_ssize_t i = 0; i < list->size; i++) {
             AssocItem *item = &(list->items[i]);
-            if (json_encode_cstr(self, item->key, item->key_size) < 0) goto cleanup;
+            Py_ssize_t size;
+            const char *key = AssocItem_key(item, &size);
+            if (json_encode_cstr(self, key, size) < 0) goto cleanup;
             if (ms_write(self, ":", 1) < 0) goto cleanup;
-            if (json_encode_inline(self, item->val) < 0) goto cleanup;
-            if (ms_write(self, ",", 1) < 0) goto cleanup;
+            if (json_encode_field(self, item->value.obj) < 0) goto cleanup;
         }
     }
     else {
         for (Py_ssize_t i = 0; i < list->size; i++) {
             AssocItem *item = &(list->items[i]);
-            if (json_encode_cstr_noescape(self, item->key, item->key_size) < 0) goto cleanup;
-            if (ms_write(self, ":", 1) < 0) goto cleanup;
-            if (json_encode_inline(self, item->val) < 0) goto cleanup;
-            if (ms_write(self, ",", 1) < 0) goto cleanup;
+            Py_ssize_t size;
+            const char *key = AssocItem_key(item, &size);
+            if (json_encode_cstr_key_noescape(self, key, size) < 0) goto cleanup;
+            if (json_encode_field(self, item->value.obj) < 0) goto cleanup;
         }
     }
     if (MS_UNLIKELY(start_len == self->output_len)) {
@@ -15511,7 +15738,23 @@ cleanup2:
 }
 
 static MS_NOINLINE int
-json_encode_dict(EncoderState *self, PyObject *obj)
+json_encode_dict_sorted(EncoderState *self, PyObject *obj) {
+    Py_ssize_t len = PyDict_GET_SIZE(obj);
+    if (len == 0) return ms_write(self, "{}", 2);
+    /* See "Mutation during encoding" */
+    Py_INCREF(obj);
+    int status = json_encode_and_free_assoclist(
+        self, AssocList_FromDict(obj), true
+    );
+    if (status == 0 && MS_UNLIKELY(PyDict_GET_SIZE(obj) != len)) {
+        status = ms_err_changed_during_encoding(MS_DICT_CHANGED_SIZE);
+    }
+    Py_DECREF(obj);
+    return status;
+}
+
+static MS_NOINLINE int
+json_encode_dict_default(EncoderState *self, PyObject *obj)
 {
     PyObject *key, *val;
     Py_ssize_t len, pos = 0;
@@ -15522,15 +15765,6 @@ json_encode_dict(EncoderState *self, PyObject *obj)
 
     /* See "Mutation during encoding" */
     Py_INCREF(obj);
-    if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
-        status = json_encode_and_free_assoclist(self, AssocList_FromDict(obj), true);
-        if (status == 0 && MS_UNLIKELY(PyDict_GET_SIZE(obj) != len)) {
-            status = ms_err_changed_during_encoding(MS_DICT_CHANGED_SIZE);
-        }
-        Py_DECREF(obj);
-        return status;
-    }
-
     if (ms_write(self, "{", 1) < 0) goto decref;
     if (Py_EnterRecursiveCall(" while serializing an object")) goto decref;
     Py_BEGIN_CRITICAL_SECTION(obj);
@@ -15541,7 +15775,10 @@ json_encode_dict(EncoderState *self, PyObject *obj)
         if (MS_LIKELY(PyUnicode_Check(key))) {
             if (json_encode_str(self, key) < 0) goto cleanup;
             if (ms_write(self, ":", 1) < 0) goto cleanup;
-            if (json_encode_inline(self, val) < 0) goto cleanup;
+            if (PyLong_CheckExact(val)) {
+                if (json_encode_long_impl(self, val, true, false) < 0) goto cleanup;
+            }
+            else if (json_encode_inline(self, val) < 0) goto cleanup;
         }
         else if (PyLong_CheckExact(key) && fast_long_fits(key)) {
             if (json_encode_long_as_str(self, key) < 0) goto cleanup;
@@ -15588,6 +15825,15 @@ decref:
     return status;
 }
 
+static MS_INLINE int
+json_encode_dict(EncoderState *self, PyObject *obj)
+{
+    if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
+        return json_encode_dict_sorted(self, obj);
+    }
+    return json_encode_dict_default(self, obj);
+}
+
 static int
 json_encode_dataclass(EncoderState *self, PyObject *obj, PyObject *fields)
 {
@@ -15613,8 +15859,7 @@ json_encode_dataclass(EncoderState *self, PyObject *obj, PyObject *fields)
         const char* field_buf = unicode_str_and_size(field, &field_len);
         bool errored = (
             (field_buf == NULL) ||
-            (json_encode_cstr_noescape(self, field_buf, field_len) < 0) ||
-            (ms_write(self, ":", 1) < 0) ||
+            (json_encode_cstr_key_noescape(self, field_buf, field_len) < 0) ||
             (json_encode(self, val) < 0) ||
             (ms_write(self, ",", 1) < 0)
         );
@@ -15675,11 +15920,7 @@ json_encode_object(EncoderState *self, PyObject *obj)
                     break;
                 }
                 if (MS_UNLIKELY(*key_buf == '_')) continue;
-                if (MS_UNLIKELY(json_encode_cstr_noescape(self, key_buf, key_len) < 0)) {
-                    err = 1;
-                    break;
-                }
-                if (MS_UNLIKELY(ms_write(self, ":", 1) < 0)) {
+                if (MS_UNLIKELY(json_encode_cstr_key_noescape(self, key_buf, key_len) < 0)) {
                     err = 1;
                     break;
                 }
@@ -15716,8 +15957,7 @@ json_encode_object(EncoderState *self, PyObject *obj)
                     if (MS_UNLIKELY(val == NULL)) continue;
                     if (MS_UNLIKELY(val == UNSET)) continue;
                     if (MS_UNLIKELY(*mp->name == '_')) continue;
-                    if (MS_UNLIKELY(json_encode_cstr_noescape(self, mp->name, strlen(mp->name)) < 0)) goto cleanup;
-                    if (MS_UNLIKELY(ms_write(self, ":", 1) < 0)) goto cleanup;
+                    if (MS_UNLIKELY(json_encode_cstr_key_noescape(self, mp->name, strlen(mp->name)) < 0)) goto cleanup;
                     if (MS_UNLIKELY(json_encode(self, val) < 0)) goto cleanup;
                     if (MS_UNLIKELY(ms_write(self, ",", 1) < 0)) goto cleanup;
                 }
@@ -15797,10 +16037,8 @@ json_encode_struct_object_sorted(
         ) {
             continue;
         }
-        if (json_encode_str_noescape(self, PyTuple_GET_ITEM(fields, i)) < 0) goto cleanup;
-        if (ms_write(self, ":", 1) < 0) goto cleanup;
-        if (json_encode(self, val) < 0) goto cleanup;
-        if (ms_write(self, ",", 1) < 0) goto cleanup;
+        if (json_encode_str_key_noescape(self, PyTuple_GET_ITEM(fields, i)) < 0) goto cleanup;
+        if (json_encode_field(self, val) < 0) goto cleanup;
     }
     if (MS_UNLIKELY(start_len == self->output_len)) {
         /* Empty struct, append "}" */
@@ -15855,8 +16093,7 @@ json_encode_struct_object(
         val = Struct_get_index(obj, i);
         if (MS_UNLIKELY(val == NULL)) goto cleanup;
         if (MS_UNLIKELY(val == UNSET)) continue;
-        if (json_encode_str_noescape(self, key) < 0) goto cleanup;
-        if (ms_write(self, ":", 1) < 0) goto cleanup;
+        if (json_encode_str_key_noescape(self, key) < 0) goto cleanup;
         if (json_encode(self, val) < 0) goto cleanup;
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
@@ -15867,8 +16104,7 @@ json_encode_struct_object(
         if (MS_UNLIKELY(val == UNSET)) continue;
         PyObject *default_val = PyTuple_GET_ITEM(defaults, i - nunchecked);
         if (!is_default(val, default_val)) {
-            if (json_encode_str_noescape(self, key) < 0) goto cleanup;
-            if (ms_write(self, ":", 1) < 0) goto cleanup;
+            if (json_encode_str_key_noescape(self, key) < 0) goto cleanup;
             if (json_encode(self, val) < 0) goto cleanup;
             if (ms_write(self, ",", 1) < 0) goto cleanup;
         }
@@ -15909,8 +16145,7 @@ json_encode_struct_array(
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_array_like_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (json_encode_inline(self, val) < 0) goto cleanup;
-        if (ms_write(self, ",", 1) < 0) goto cleanup;
+        if (json_encode_field(self, val) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
     *(self->output_buffer_raw + self->output_len - 1) = ']';
@@ -16028,8 +16263,9 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
 }
 
 static MS_INLINE int
-json_encode_inline_typed(EncoderState *self, PyObject *obj, PyTypeObject *type)
+json_encode_inline(EncoderState *self, PyObject *obj)
 {
+    PyTypeObject *type = Py_TYPE(obj);
     if (type == &PyUnicode_Type) {
         return json_encode_str(self, obj);
     }
@@ -16050,15 +16286,12 @@ json_encode_inline_typed(EncoderState *self, PyObject *obj, PyTypeObject *type)
         return json_encode_dict(self, obj);
     }
 #endif
+    else if (Py_TYPE(type) == &StructMetaType) {
+        return json_encode_struct(self, obj);
+    }
     else {
         return json_encode_uncommon(self, type, obj);
     }
-}
-
-static MS_INLINE int
-json_encode_inline(EncoderState *self, PyObject *obj)
-{
-    return json_encode_inline_typed(self, obj, Py_TYPE(obj));
 }
 
 static int
@@ -21427,18 +21660,24 @@ to_builtins_list(ToBuiltinsState *self, PyObject *obj) {
     out = PyList_New(size);
     if (out == NULL) goto cleanup;
     for (Py_ssize_t i = 0; i < size; i++) {
-        if (MS_UNLIKELY(i >= PyList_GET_SIZE(obj))) {
+        Py_ssize_t live_size = PyList_GET_SIZE(obj);
+        Py_ssize_t stop = Py_MIN(size, live_size);
+        /* Copy exact scalars under the lock. Recheck the live size after
+         * any conversion that can run Python code. */
+        while (i < stop) {
+            PyObject *item = PyList_GET_ITEM(obj, i);
+            PyTypeObject *type = Py_TYPE(item);
+            if (type != &PyLong_Type && type != &PyUnicode_Type) break;
+            PyList_SET_ITEM(out, i, Py_NewRef(item));
+            i++;
+        }
+        if (i == size) break;
+        if (MS_UNLIKELY(i >= stop)) {
             ms_err_changed_during_encoding(MS_LIST_CHANGED_SIZE);
             Py_CLEAR(out);
             goto cleanup;
         }
-        PyObject *item = PyList_GET_ITEM(obj, i);
-        PyTypeObject *type = Py_TYPE(item);
-        if (type == &PyLong_Type || type == &PyUnicode_Type) {
-            PyList_SET_ITEM(out, i, Py_NewRef(item));
-            continue;
-        }
-        PyObject *new = to_builtins(self, item, false);
+        PyObject *new = to_builtins(self, PyList_GET_ITEM(obj, i), false);
         if (new == NULL) {
             Py_CLEAR(out);
             goto cleanup;
@@ -21674,7 +21913,9 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         for (Py_ssize_t i = 0; i < nfields; i++) {
             PyObject *val = Struct_array_like_get_index(obj, i);
             if (val == NULL) goto cleanup;
-            PyObject *val2 = to_builtins(self, val, is_key);
+            PyTypeObject *type = Py_TYPE(val);
+            PyObject *val2 = (type == &PyLong_Type || type == &PyUnicode_Type)
+                ? Py_NewRef(val) : to_builtins(self, val, is_key);
             if (val2 == NULL) goto cleanup;
             if (is_key) {
                 PyTuple_SET_ITEM(out, i + tagged, val2);
