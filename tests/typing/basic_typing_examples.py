@@ -30,8 +30,7 @@ def check_unset() -> None:
 
 def check_unset_type_lowering(x: int | msgspec.UnsetType) -> None:
     if x is msgspec.UNSET:
-        # this is a bug in `pyrefly` https://github.com/facebook/pyrefly/issues/3820:
-        assert_type(x, Literal[msgspec.UnsetType.UNSET])  # pyrefly: ignore[assert-type]
+        assert_type(x, Literal[msgspec.UnsetType.UNSET])
     else:
         assert_type(x, int)
 
