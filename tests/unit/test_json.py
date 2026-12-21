@@ -9,7 +9,6 @@ import gc
 import itertools
 import json
 import math
-import multiprocessing
 import pickle
 import string
 import sys
@@ -3638,26 +3637,68 @@ class TestJSONCodecPickle:
             return
         assert enc2.encode("ok") == enc.encode("ok")
 
+    @pytest.mark.skipif(
+        sys.platform == "emscripten",
+        reason="Subprocesses are not available on Emscripten",
+    )
     def test_encoder_multiprocessing_spawn(self):
+        import multiprocessing
+
         ctx = multiprocessing.get_context("spawn")
         enc = msgspec.json.Encoder(order="deterministic")
         queue = ctx.Queue()
         proc = ctx.Process(target=_json_encoder_spawn_target, args=(enc, queue))
-        proc.start()
-        proc.join(5)
-        assert proc.exitcode == 0
-        assert json.loads(queue.get()) == {"spawn": True}
+        terminated = False
+        try:
+            proc.start()
+            proc.join(5)
+            assert proc.exitcode == 0
+            assert json.loads(queue.get(timeout=5)) == {"spawn": True}
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+                terminated = True
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(5)
+            if terminated:
+                queue.cancel_join_thread()
+            else:
+                queue.close()
+                queue.join_thread()
 
+    @pytest.mark.skipif(
+        sys.platform == "emscripten",
+        reason="Subprocesses are not available on Emscripten",
+    )
     def test_decoder_multiprocessing_spawn(self):
+        import multiprocessing
+
         ctx = multiprocessing.get_context("spawn")
         dec = msgspec.json.Decoder(list[int])
         buf = msgspec.json.encode([1, 2, 3])
         queue = ctx.Queue()
         proc = ctx.Process(target=_json_decoder_spawn_target, args=(dec, buf, queue))
-        proc.start()
-        proc.join(5)
-        assert proc.exitcode == 0
-        assert queue.get() == [1, 2, 3]
+        terminated = False
+        try:
+            proc.start()
+            proc.join(5)
+            assert proc.exitcode == 0
+            assert queue.get(timeout=5) == [1, 2, 3]
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+                terminated = True
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(5)
+            if terminated:
+                queue.cancel_join_thread()
+            else:
+                queue.close()
+                queue.join_thread()
 
     def test_decoder_uninitialized_not_picklable(self):
         dec = msgspec.json.Decoder.__new__(msgspec.json.Decoder)

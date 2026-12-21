@@ -8,7 +8,6 @@ import enum
 import gc
 import itertools
 import math
-import multiprocessing
 import pickle
 import struct
 import sys
@@ -2388,26 +2387,68 @@ class TestMsgpackCodecPickle:
             return
         assert enc2.encode("ok") == enc.encode("ok")
 
+    @pytest.mark.skipif(
+        sys.platform == "emscripten",
+        reason="Subprocesses are not available on Emscripten",
+    )
     def test_encoder_multiprocessing_spawn(self):
+        import multiprocessing
+
         ctx = multiprocessing.get_context("spawn")
         enc = msgspec.msgpack.Encoder(order="deterministic")
         queue = ctx.Queue()
         proc = ctx.Process(target=_msgpack_encoder_spawn_target, args=(enc, queue))
-        proc.start()
-        proc.join(5)
-        assert proc.exitcode == 0
-        assert msgspec.msgpack.decode(queue.get()) == {"spawn": True}
+        terminated = False
+        try:
+            proc.start()
+            proc.join(5)
+            assert proc.exitcode == 0
+            assert msgspec.msgpack.decode(queue.get(timeout=5)) == {"spawn": True}
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+                terminated = True
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(5)
+            if terminated:
+                queue.cancel_join_thread()
+            else:
+                queue.close()
+                queue.join_thread()
 
+    @pytest.mark.skipif(
+        sys.platform == "emscripten",
+        reason="Subprocesses are not available on Emscripten",
+    )
     def test_decoder_multiprocessing_spawn(self):
+        import multiprocessing
+
         ctx = multiprocessing.get_context("spawn")
         dec = msgspec.msgpack.Decoder(list[int])
         buf = msgspec.msgpack.encode([4, 5, 6])
         queue = ctx.Queue()
         proc = ctx.Process(target=_msgpack_decoder_spawn_target, args=(dec, buf, queue))
-        proc.start()
-        proc.join(5)
-        assert proc.exitcode == 0
-        assert queue.get() == [4, 5, 6]
+        terminated = False
+        try:
+            proc.start()
+            proc.join(5)
+            assert proc.exitcode == 0
+            assert queue.get(timeout=5) == [4, 5, 6]
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+                terminated = True
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(5)
+            if terminated:
+                queue.cancel_join_thread()
+            else:
+                queue.close()
+                queue.join_thread()
 
     def test_decoder_uninitialized_not_picklable(self):
         dec = msgspec.msgpack.Decoder.__new__(msgspec.msgpack.Decoder)
