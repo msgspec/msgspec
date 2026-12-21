@@ -651,9 +651,22 @@ def type_info(type: Any) -> Type:
     return multi_type_info([type])[0]
 
 
+def _is_sqlalchemy_mapped(origin):
+    # sqlalchemy.orm.Mapped[T] is a transparent annotation. Importing
+    # SQLAlchemy here would make it a hard dependency, so match the class by
+    # name and module. WriteOnlyMapped, DynamicMapped, and a Mapped generic
+    # from any other package stay custom types.
+    if getattr(origin, "__name__", None) != "Mapped":
+        return False
+    module = getattr(origin, "__module__", None)
+    if type(module) is not str:
+        return False
+    return module == "sqlalchemy" or module.startswith("sqlalchemy.")
+
+
 # Implementation details
 def _origin_args_metadata(t):
-    # Strip wrappers (Annotated, NewType, Final) until we hit a concrete type
+    # Strip wrappers (Annotated, NewType, Final, Mapped) until a concrete type
     metadata = []
     while True:
         try:
@@ -674,6 +687,13 @@ def _origin_args_metadata(t):
                 metadata[:0] = [m for m in t.__metadata__ if type(m) is msgspec.Meta]
                 t = origin
             elif origin == Final:
+                t = t.__args__[0]
+            elif (
+                _is_sqlalchemy_mapped(origin)
+                and len(getattr(t, "__args__", ()) or ()) == 1
+            ):
+                # Keep walking so Annotated inside or outside Mapped still
+                # contributes metadata in the same order as other wrappers.
                 t = t.__args__[0]
             elif type(origin) is _TypeAliasType:
                 t = origin.__value__[t.__args__]

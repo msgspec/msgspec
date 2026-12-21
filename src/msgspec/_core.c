@@ -513,6 +513,15 @@ typedef struct {
     PyObject *str___dataclass_fields__;
     PyObject *str___attrs_attrs__;
     PyObject *str___supertype__;
+    PyObject *str___name__;
+    PyObject *str___module__;
+    PyObject *str__sa_class_manager;
+    PyObject *str_setup_instance;
+    PyObject *str_class_;
+    PyObject *str_is_mapped;
+    PyObject *str_mapper;
+    PyObject *str_configured;
+    PyObject *str__check_configure;
 #if PY312_PLUS
     PyObject *str___value__;
 #endif
@@ -3051,6 +3060,9 @@ typedef struct {
     PyObject *pre_init;
     PyObject *post_init;
     PyObject *defaults;
+    /* True when the class is a SQLAlchemy mapped dataclass. The manager
+     * itself is not stored: it points back at the class and would cycle. */
+    bool mapped;
     DataclassField fields[];
 } DataclassInfo;
 
@@ -4988,6 +5000,55 @@ typenode_collect_clear_state(TypeNodeCollectState *state) {
  * - `args`: `__args__` on `t` (if present)
  * - `constraints`: Any constraints from `Meta` objects annotated on the type
  */
+/* 1 if origin is sqlalchemy.orm.Mapped, 0 if not, -1 on error.
+ * The match is by name and module so msgspec does not import SQLAlchemy.
+ * A leading "sqlalchemy." is required for submodules; "sqlalchemy_fake"
+ * must not match. */
+static int
+origin_is_sqlalchemy_mapped(MsgspecState *mod, PyObject *origin) {
+    PyObject *name = PyObject_GetAttr(origin, mod->str___name__);
+    if (name == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return 0;
+        }
+        return -1;
+    }
+    int name_match = PyUnicode_Check(name) &&
+        PyUnicode_CompareWithASCIIString(name, "Mapped") == 0;
+    if (PyErr_Occurred()) {
+        Py_DECREF(name);
+        return -1;
+    }
+    Py_DECREF(name);
+    if (!name_match) return 0;
+
+    PyObject *module = PyObject_GetAttr(origin, mod->str___module__);
+    if (module == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return 0;
+        }
+        return -1;
+    }
+    int status = 0;
+    if (PyUnicode_Check(module)) {
+        Py_ssize_t size;
+        const char *text = PyUnicode_AsUTF8AndSize(module, &size);
+        if (text == NULL) {
+            status = -1;
+        }
+        else if (size == 10 && memcmp(text, "sqlalchemy", 10) == 0) {
+            status = 1;
+        }
+        else if (size > 10 && memcmp(text, "sqlalchemy.", 11) == 0) {
+            status = 1;
+        }
+    }
+    Py_DECREF(module);
+    return status;
+}
+
 static PyObject *
 typenode_origin_args_metadata(
     TypeNodeCollectState *state, PyObject *obj,
@@ -4997,7 +5058,7 @@ typenode_origin_args_metadata(
     PyObject *t = obj;
     Py_INCREF(t);
 
-    /* First strip out meta "wrapper" types (Annotated, NewType, Final) */
+    /* First strip out meta wrapper types (Annotated, NewType, Final, Mapped) */
     while (true) {
         assert(t != NULL && origin == NULL && args == NULL);
 
@@ -5059,6 +5120,21 @@ typenode_origin_args_metadata(
                         Py_INCREF(temp);
                         t = temp;
                         continue;
+                    }
+                    /* Mapped[T] unwraps to T. Keep looping so nested Annotated
+                     * metadata is applied in the same order as other wrappers. */
+                    if (PyTuple_GET_SIZE(args) == 1) {
+                        int mapped = origin_is_sqlalchemy_mapped(state->mod, origin);
+                        if (mapped < 0) goto error;
+                        if (mapped) {
+                            PyObject *temp = PyTuple_GET_ITEM(args, 0);
+                            Py_INCREF(temp);
+                            Py_CLEAR(args);
+                            Py_CLEAR(origin);
+                            Py_DECREF(t);
+                            t = temp;
+                            continue;
+                        }
                     }
                     /* Check for parametrized TypeAliasType if Python 3.12+ */
                 #if PY312_PLUS
@@ -9317,6 +9393,50 @@ static PyTypeObject TypedDictInfo_Type = {
     .tp_dealloc = (destructor)TypedDictInfo_dealloc,
 };
 
+/* 1 when cls is a SQLAlchemy mapped dataclass, 0 when it is not, -1 on error.
+ * A dummy `_sa_class_manager` on an ordinary dataclass does not qualify:
+ * the manager must expose setup_instance and be bound to this class. */
+static int
+dataclass_class_is_mapped(MsgspecState *mod, PyObject *cls) {
+    PyObject *manager = PyObject_GetAttr(cls, mod->str__sa_class_manager);
+    if (manager == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return 0;
+        }
+        return -1;
+    }
+
+    int status = 0;
+    PyObject *setup = PyObject_GetAttr(manager, mod->str_setup_instance);
+    if (setup == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            status = -1;
+        }
+        else {
+            PyErr_Clear();
+        }
+    }
+    else {
+        Py_DECREF(setup);
+        PyObject *manager_cls = PyObject_GetAttr(manager, mod->str_class_);
+        if (manager_cls == NULL) {
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                status = -1;
+            }
+            else {
+                PyErr_Clear();
+            }
+        }
+        else {
+            status = manager_cls == cls;
+            Py_DECREF(manager_cls);
+        }
+    }
+    Py_DECREF(manager);
+    return status;
+}
+
 static PyObject *
 DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
     PyObject *cls = NULL, *fields = NULL, *field_defaults = NULL;
@@ -9370,8 +9490,13 @@ DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
         Py_INCREF(post_init);
         info->post_init = post_init;
     }
+    info->mapped = false;
 
+    /* Track before the mapped-class check so a failed check can dealloc. */
     PyObject_GC_Track(info);
+    int mapped = dataclass_class_is_mapped(mod, cls);
+    if (mapped < 0) goto cleanup;
+    info->mapped = mapped == 1;
     if (TypeBuild_set(build, obj, (PyObject *)info) < 0) goto cleanup;
 
     /* Traverse fields and initialize DataclassInfo */
@@ -9405,7 +9530,7 @@ cleanup:
 static MS_INLINE PyObject *
 DataclassInfo_lookup_key(
     DataclassInfo *self, const char * key, Py_ssize_t key_size,
-    TypeNode **type, Py_ssize_t *pos
+    TypeNode **type, Py_ssize_t *pos, Py_ssize_t *index
 ) {
     const char *field;
     Py_ssize_t nfields, field_size, i, offset = *pos;
@@ -9415,6 +9540,7 @@ DataclassInfo_lookup_key(
         if (key_size == field_size && memcmp(key, field, key_size) == 0) {
             *pos = i < (nfields - 1) ? (i + 1) : 0;
             *type = self->fields[i].type;
+            if (index != NULL) *index = i;
             return self->fields[i].key;
         }
     }
@@ -9423,6 +9549,7 @@ DataclassInfo_lookup_key(
         if (key_size == field_size && memcmp(key, field, key_size) == 0) {
             *pos = i + 1;
             *type = self->fields[i].type;
+            if (index != NULL) *index = i;
             return self->fields[i].key;
         }
     }
@@ -9430,14 +9557,185 @@ DataclassInfo_lookup_key(
 }
 
 
+/* Fields past this count allocate the assigned-mask. Mapped models are
+ * small in practice; the heap path exists so a wide model cannot overflow. */
+#define MS_DATACLASS_ASSIGNED_STACK 64
+
+typedef struct {
+    char stack[MS_DATACLASS_ASSIGNED_STACK];
+    char *flags;
+    Py_ssize_t nfields;
+    bool heap;
+} DataclassAssigned;
+
 static int
-DataclassInfo_post_decode(DataclassInfo *self, PyObject *obj, PathNode *path) {
+DataclassAssigned_begin(DataclassAssigned *assigned, DataclassInfo *info) {
+    assigned->flags = NULL;
+    assigned->nfields = 0;
+    assigned->heap = false;
+    if (!info->mapped) return 0;
+
+    Py_ssize_t nfields = Py_SIZE(info);
+    assigned->nfields = nfields;
+    if (nfields <= MS_DATACLASS_ASSIGNED_STACK) {
+        assigned->flags = assigned->stack;
+        if (nfields > 0) {
+            memset(assigned->flags, 0, (size_t)nfields);
+        }
+        return 0;
+    }
+    assigned->flags = PyMem_Calloc((size_t)nfields, 1);
+    if (assigned->flags == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    assigned->heap = true;
+    return 0;
+}
+
+static void
+DataclassAssigned_free(DataclassAssigned *assigned) {
+    if (assigned->heap) {
+        PyMem_Free(assigned->flags);
+        assigned->heap = false;
+    }
+    assigned->flags = NULL;
+}
+
+static MS_INLINE void
+DataclassAssigned_mark(DataclassAssigned *assigned, Py_ssize_t index) {
+    if (
+        assigned->flags != NULL &&
+        index >= 0 &&
+        index < assigned->nfields
+    ) {
+        assigned->flags[index] = 1;
+    }
+}
+
+/* 1 if the class dict now has a manager, 0 if not, -1 on error.
+ * A borrowed or owned dict is released by MS_RELEASE_TYPE_DICT. */
+static int
+dataclass_manager_in_dict(PyObject *cls) {
+    if (!PyType_Check(cls)) return 0;
+    PyObject *dict = MS_GET_TYPE_DICT((PyTypeObject *)cls);
+    if (dict == NULL) {
+        if (PyErr_Occurred()) return -1;
+        return 0;
+    }
+    int present = PyDict_GetItem(
+        dict, msgspec_get_global_state()->str__sa_class_manager
+    ) != NULL;
+    MS_RELEASE_TYPE_DICT(dict);
+    return present;
+}
+
+/* Install SQLAlchemy instance state before any attribute is set.
+ * Configuration runs here, not when the type is cached, so a failed
+ * mapper._check_configure() can be retried on the next decode.
+ * The cached flag follows the class: mapping can be attached later
+ * (registry.map_imperatively) or removed (registry.dispose). */
+static int
+DataclassInfo_setup_mapped(DataclassInfo *info, PyObject *obj) {
+    int present = dataclass_manager_in_dict(info->class);
+    if (present < 0) return -1;
+    if (!present) {
+        info->mapped = false;
+        return 0;
+    }
+    if (!info->mapped) {
+        int mapped = dataclass_class_is_mapped(
+            msgspec_get_global_state(), info->class
+        );
+        if (mapped < 0) return -1;
+        if (!mapped) return 0;
+        info->mapped = true;
+    }
+
+    MsgspecState *mod = msgspec_get_global_state();
+    PyObject *manager = NULL;
+    PyObject *setup = NULL;
+    PyObject *manager_cls = NULL;
+    PyObject *is_mapped_obj = NULL;
+    PyObject *mapper = NULL;
+    PyObject *configured = NULL;
+    PyObject *check = NULL;
+    PyObject *res = NULL;
+    int status = -1;
+
+    manager = PyObject_GetAttr(info->class, mod->str__sa_class_manager);
+    if (manager == NULL) goto done;
+
+    setup = PyObject_GetAttr(manager, mod->str_setup_instance);
+    if (setup == NULL) goto done;
+
+    manager_cls = PyObject_GetAttr(manager, mod->str_class_);
+    if (manager_cls == NULL) goto done;
+    if (manager_cls != info->class) {
+        PyErr_Format(
+            PyExc_TypeError,
+            "SQLAlchemy class manager for %R is bound to %R",
+            info->class,
+            manager_cls
+        );
+        goto done;
+    }
+
+    is_mapped_obj = PyObject_GetAttr(manager, mod->str_is_mapped);
+    if (is_mapped_obj == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) goto done;
+        PyErr_Clear();
+    }
+    else {
+        int is_mapped = PyObject_IsTrue(is_mapped_obj);
+        if (is_mapped < 0) goto done;
+        if (is_mapped) {
+            mapper = PyObject_GetAttr(manager, mod->str_mapper);
+            if (mapper == NULL) goto done;
+            configured = PyObject_GetAttr(mapper, mod->str_configured);
+            if (configured == NULL) goto done;
+            int is_configured = PyObject_IsTrue(configured);
+            if (is_configured < 0) goto done;
+            if (!is_configured) {
+                check = PyObject_GetAttr(mapper, mod->str__check_configure);
+                if (check == NULL) goto done;
+                res = PyObject_CallNoArgs(check);
+                if (res == NULL) goto done;
+                Py_CLEAR(res);
+            }
+        }
+    }
+
+    res = PyObject_CallOneArg(setup, obj);
+    if (res == NULL) goto done;
+    status = 0;
+
+done:
+    Py_XDECREF(manager);
+    Py_XDECREF(setup);
+    Py_XDECREF(manager_cls);
+    Py_XDECREF(is_mapped_obj);
+    Py_XDECREF(mapper);
+    Py_XDECREF(configured);
+    Py_XDECREF(check);
+    Py_XDECREF(res);
+    return status;
+}
+
+static int
+DataclassInfo_post_decode(
+    DataclassInfo *self, PyObject *obj, PathNode *path, const char *assigned
+) {
     Py_ssize_t nfields = Py_SIZE(self);
     Py_ssize_t ndefaults = PyTuple_GET_SIZE(self->defaults);
 
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *name = self->fields[i].key;
-        if (!PyObject_HasAttr(obj, name)) {
+        /* InstrumentedAttribute.__get__ succeeds when the key was never set,
+         * so HasAttr cannot see an omitted mapped field. The decode sites
+         * record the fields they actually assigned instead. */
+        bool present = assigned != NULL ? assigned[i] : PyObject_HasAttr(obj, name);
+        if (!present) {
             if (i < (nfields - ndefaults)) {
                 ms_missing_required_field(name, path);
                 return -1;
@@ -17081,10 +17379,14 @@ mpack_decode_dataclass(
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
 
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
+    DataclassAssigned assigned;
+    memset(&assigned, 0, sizeof(assigned));
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     PyObject *out = dataclass_type->tp_alloc(dataclass_type, 0);
     if (out == NULL) goto error;
+    if (DataclassInfo_setup_mapped(info, out) < 0) goto error;
+    if (DataclassAssigned_begin(&assigned, info) < 0) goto error;
     if (info->pre_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->pre_init, out);
         if (res == NULL) goto error;
@@ -17099,7 +17401,10 @@ mpack_decode_dataclass(
         if (MS_UNLIKELY(key_size < 0)) goto error;
 
         TypeNode *field_type;
-        PyObject *field = DataclassInfo_lookup_key(info, key, key_size, &field_type, &pos);
+        Py_ssize_t field_index = -1;
+        PyObject *field = DataclassInfo_lookup_key(
+            info, key, key_size, &field_type, &pos, &field_index
+        );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
             PyObject *val = mpack_decode(self, field_type, &field_path, false);
@@ -17107,17 +17412,20 @@ mpack_decode_dataclass(
             int status = PyObject_GenericSetAttr(out, field, val);
             Py_DECREF(val);
             if (status < 0) goto error;
+            DataclassAssigned_mark(&assigned, field_index);
         }
         else {
             /* Unknown field, skip */
             if (mpack_skip(self) < 0) goto error;
         }
     }
-    if (DataclassInfo_post_decode(info, out, path) < 0) goto error;
+    if (DataclassInfo_post_decode(info, out, path, assigned.flags) < 0) goto error;
 
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     return out;
 error:
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
@@ -19630,12 +19938,16 @@ json_decode_dataclass(
     bool first = true;
     Py_ssize_t key_size, pos = 0;
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
+    DataclassAssigned assigned;
+    memset(&assigned, 0, sizeof(assigned));
 
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     out = dataclass_type->tp_alloc(dataclass_type, 0);
     if (out == NULL) goto error;
+    if (DataclassInfo_setup_mapped(info, out) < 0) goto error;
+    if (DataclassAssigned_begin(&assigned, info) < 0) goto error;
     if (info->pre_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->pre_init, out);
         if (res == NULL) goto error;
@@ -19689,7 +20001,10 @@ json_decode_dataclass(
 
         /* Parse value */
         TypeNode *field_type;
-        PyObject *field = DataclassInfo_lookup_key(info, key, key_size, &field_type, &pos);
+        Py_ssize_t field_index = -1;
+        PyObject *field = DataclassInfo_lookup_key(
+            info, key, key_size, &field_type, &pos, &field_index
+        );
 
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
@@ -19698,17 +20013,20 @@ json_decode_dataclass(
             int status = PyObject_GenericSetAttr(out, field, val);
             Py_DECREF(val);
             if (status < 0) goto error;
+            DataclassAssigned_mark(&assigned, field_index);
         }
         else {
             /* Skip unknown fields */
             if (json_skip(self) < 0) goto error;
         }
     }
-    if (DataclassInfo_post_decode(info, out, path) < 0) goto error;
+    if (DataclassInfo_post_decode(info, out, path, assigned.flags) < 0) goto error;
 
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     return out;
 error:
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
@@ -22821,10 +23139,14 @@ convert_dict_to_dataclass(
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
 
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
+    DataclassAssigned assigned;
+    memset(&assigned, 0, sizeof(assigned));
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     PyObject *out = dataclass_type->tp_alloc(dataclass_type, 0);
     if (out == NULL) goto error;
+    if (DataclassInfo_setup_mapped(info, out) < 0) goto error;
+    if (DataclassAssigned_begin(&assigned, info) < 0) goto error;
     if (info->pre_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->pre_init, out);
         if (res == NULL) goto error;
@@ -22840,8 +23162,9 @@ convert_dict_to_dataclass(
         if (MS_UNLIKELY(key == NULL)) goto error;
 
         TypeNode *field_type;
+        Py_ssize_t field_index = -1;
         PyObject *field = DataclassInfo_lookup_key(
-            info, key, key_size, &field_type, &pos
+            info, key, key_size, &field_type, &pos, &field_index
         );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
@@ -22852,12 +23175,15 @@ convert_dict_to_dataclass(
             int status = PyObject_GenericSetAttr(out, field, val);
             Py_DECREF(val);
             if (status < 0) goto error;
+            DataclassAssigned_mark(&assigned, field_index);
         }
     }
-    if (DataclassInfo_post_decode(info, out, path) < 0) goto error;
+    if (DataclassInfo_post_decode(info, out, path, assigned.flags) < 0) goto error;
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     return out;
 error:
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
@@ -23049,12 +23375,16 @@ convert_object_to_dataclass(
 
     Py_ssize_t nfields = Py_SIZE(info);
     Py_ssize_t ndefaults = PyTuple_GET_SIZE(info->defaults);
+    DataclassAssigned assigned;
+    memset(&assigned, 0, sizeof(assigned));
 
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
 
     PyTypeObject *dataclass_type = (PyTypeObject *)(info->class);
     PyObject *out = dataclass_type->tp_alloc(dataclass_type, 0);
     if (out == NULL) goto error;
+    if (DataclassInfo_setup_mapped(info, out) < 0) goto error;
+    if (DataclassAssigned_begin(&assigned, info) < 0) goto error;
     if (info->pre_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->pre_init, out);
         if (res == NULL) goto error;
@@ -23067,6 +23397,10 @@ convert_object_to_dataclass(
         PyObject *val;
         if (attr == NULL) {
             if (!convert_field_missing()) goto error;
+            /* Mapped targets record source hits and let post_decode fill
+             * defaults. The source getter already decided the field was
+             * absent, which HasAttr on the target cannot do. */
+            if (assigned.flags != NULL) continue;
             if (MS_LIKELY(i >= (nfields - ndefaults))) {
                 PyObject *default_val = PyTuple_GET_ITEM(
                     info->defaults, i - (nfields - ndefaults)
@@ -23094,8 +23428,14 @@ convert_object_to_dataclass(
         int status = PyObject_GenericSetAttr(out, field, val);
         Py_DECREF(val);
         if (status < 0) goto error;
+        DataclassAssigned_mark(&assigned, i);
     }
-    if (info->post_init != NULL) {
+    if (assigned.flags != NULL) {
+        if (DataclassInfo_post_decode(info, out, path, assigned.flags) < 0) {
+            goto error;
+        }
+    }
+    else if (info->post_init != NULL) {
         PyObject *res = PyObject_CallOneArg(info->post_init, out);
         if (res == NULL) {
             ms_maybe_wrap_validation_error(path);
@@ -23103,10 +23443,12 @@ convert_object_to_dataclass(
         }
         Py_DECREF(res);
     }
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     return out;
 
 error:
+    DataclassAssigned_free(&assigned);
     Py_LeaveRecursiveCall();
     Py_XDECREF(out);
     return NULL;
@@ -23632,6 +23974,15 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str___dataclass_fields__);
     Py_CLEAR(st->str___attrs_attrs__);
     Py_CLEAR(st->str___supertype__);
+    Py_CLEAR(st->str___name__);
+    Py_CLEAR(st->str___module__);
+    Py_CLEAR(st->str__sa_class_manager);
+    Py_CLEAR(st->str_setup_instance);
+    Py_CLEAR(st->str_class_);
+    Py_CLEAR(st->str_is_mapped);
+    Py_CLEAR(st->str_mapper);
+    Py_CLEAR(st->str_configured);
+    Py_CLEAR(st->str__check_configure);
 #if PY312_PLUS
     Py_CLEAR(st->str___value__);
 #endif
@@ -24011,6 +24362,15 @@ PyInit__core(void)
     CACHED_STRING(str___dataclass_fields__, "__dataclass_fields__");
     CACHED_STRING(str___attrs_attrs__, "__attrs_attrs__");
     CACHED_STRING(str___supertype__, "__supertype__");
+    CACHED_STRING(str___name__, "__name__");
+    CACHED_STRING(str___module__, "__module__");
+    CACHED_STRING(str__sa_class_manager, "_sa_class_manager");
+    CACHED_STRING(str_setup_instance, "setup_instance");
+    CACHED_STRING(str_class_, "class_");
+    CACHED_STRING(str_is_mapped, "is_mapped");
+    CACHED_STRING(str_mapper, "mapper");
+    CACHED_STRING(str_configured, "configured");
+    CACHED_STRING(str__check_configure, "_check_configure");
 #if PY312_PLUS
     CACHED_STRING(str___value__, "__value__");
 #endif
