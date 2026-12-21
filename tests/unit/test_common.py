@@ -5779,8 +5779,11 @@ class TestMutationDuringEncode:
         with pytest.raises(RuntimeError, match="list changed size during encoding"):
             encode(items, enc_hook=enc_hook)
 
-    @pytest.mark.parametrize("order", [None, "sorted"])
-    @pytest.mark.parametrize("kind", ["list", "dict", "struct", "array_like", "tuple"])
+    @pytest.mark.parametrize(
+        "kind, order",
+        [(k, None) for k in ["list", "dict", "struct", "array_like", "tuple"]]
+        + [("dict", "sorted"), ("struct", "sorted")],
+    )
     def test_value_removed_from_parent(self, encode, kind, order):
         if kind == "list":
             value, sol = self.List([self.Item()]), [1]

@@ -424,6 +424,19 @@ class TestEncoderMisc:
         with pytest.raises(RuntimeError, match="list changed size during encoding"):
             enc.encode_lines(items)
 
+    def test_encode_lines_list_appended_items_not_encoded(self):
+        class Ex:
+            pass
+
+        items = [Ex(), Ex()]
+
+        def enc_hook(obj):
+            items.append(0)
+            return 1
+
+        enc = msgspec.json.Encoder(enc_hook=enc_hook)
+        assert enc.encode_lines(items) == b"1\n1\n"
+
 
 class TestDecodeFunction:
     def test_decode(self):
