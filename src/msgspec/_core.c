@@ -10577,6 +10577,60 @@ static PyGetSetDef Encoder_getset[] = {
     {NULL},
 };
 
+static PyObject *
+Encoder_reduce(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    Encoder *enc = (Encoder *)self;
+    MsgspecState *mod = msgspec_get_global_state();
+    PyObject *kwargs = NULL;
+    PyObject *val = NULL;
+    PyObject *hook = NULL;
+    PyObject *out = NULL;
+
+    if (mod == NULL)
+        return NULL;
+    kwargs = PyDict_New();
+    if (kwargs == NULL)
+        return NULL;
+
+    hook = enc->enc_hook != NULL ? enc->enc_hook : Py_None;
+    if (PyDict_SetItem(kwargs, mod->str_enc_hook, hook) < 0)
+        goto cleanup;
+
+    val = Encoder_decimal_format(enc, NULL);
+    if (val == NULL)
+        goto cleanup;
+    if (PyDict_SetItemString(kwargs, "decimal_format", val) < 0)
+        goto cleanup;
+    Py_DECREF(val);
+    val = NULL;
+
+    val = Encoder_uuid_format(enc, NULL);
+    if (val == NULL)
+        goto cleanup;
+    if (PyDict_SetItemString(kwargs, "uuid_format", val) < 0)
+        goto cleanup;
+    Py_DECREF(val);
+    val = NULL;
+
+    val = Encoder_order(enc, NULL);
+    if (val == NULL)
+        goto cleanup;
+    if (PyDict_SetItem(kwargs, mod->str_order, val) < 0)
+        goto cleanup;
+    Py_DECREF(val);
+    val = NULL;
+
+    out = Py_BuildValue("O(OO)", mod->rebuild, Py_TYPE(self), kwargs);
+    Py_DECREF(kwargs);
+    return out;
+
+cleanup:
+    Py_XDECREF(val);
+    Py_DECREF(kwargs);
+    return NULL;
+}
+
 /*************************************************************************
  * Shared Decoding Utilities                                             *
  *************************************************************************/
@@ -14435,6 +14489,7 @@ static struct PyMethodDef Encoder_methods[] = {
         "encode_into", (PyCFunction) Encoder_encode_into, METH_FASTCALL,
         Encoder_encode_into__doc__,
     },
+    {"__reduce__", (PyCFunction) Encoder_reduce, METH_NOARGS},
     {NULL, NULL}                /* sentinel */
 };
 
@@ -15675,6 +15730,7 @@ static struct PyMethodDef JSONEncoder_methods[] = {
         "encode_lines", (PyCFunction) JSONEncoder_encode_lines, METH_FASTCALL,
         JSONEncoder_encode_lines__doc__,
     },
+    {"__reduce__", (PyCFunction) Encoder_reduce, METH_NOARGS},
     {NULL, NULL}                /* sentinel */
 };
 
@@ -17537,12 +17593,64 @@ Decoder_decode(Decoder *self, PyObject *const *args, Py_ssize_t nargs)
     return NULL;
 }
 
+static PyObject *
+Decoder_reduce(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    Decoder *dec = (Decoder *)self;
+    MsgspecState *mod = msgspec_get_global_state();
+    PyObject *kwargs = NULL;
+    PyObject *strict = NULL;
+    PyObject *hook = NULL;
+    PyObject *out = NULL;
+
+    if (dec->orig_type == NULL) {
+        PyErr_SetString(
+            PyExc_TypeError, "cannot pickle an uninitialized Decoder"
+        );
+        return NULL;
+    }
+    if (mod == NULL)
+        return NULL;
+    kwargs = PyDict_New();
+    if (kwargs == NULL)
+        return NULL;
+
+    if (PyDict_SetItem(kwargs, mod->str_type, dec->orig_type) < 0)
+        goto cleanup;
+
+    strict = PyBool_FromLong(dec->strict);
+    if (strict == NULL)
+        goto cleanup;
+    if (PyDict_SetItem(kwargs, mod->str_strict, strict) < 0)
+        goto cleanup;
+    Py_DECREF(strict);
+    strict = NULL;
+
+    hook = dec->dec_hook != NULL ? dec->dec_hook : Py_None;
+    if (PyDict_SetItem(kwargs, mod->str_dec_hook, hook) < 0)
+        goto cleanup;
+
+    hook = dec->ext_hook != NULL ? dec->ext_hook : Py_None;
+    if (PyDict_SetItem(kwargs, mod->str_ext_hook, hook) < 0)
+        goto cleanup;
+
+    out = Py_BuildValue("O(OO)", mod->rebuild, Py_TYPE(self), kwargs);
+    Py_DECREF(kwargs);
+    return out;
+
+cleanup:
+    Py_XDECREF(strict);
+    Py_DECREF(kwargs);
+    return NULL;
+}
+
 static struct PyMethodDef Decoder_methods[] = {
     {
         "decode", (PyCFunction) Decoder_decode, METH_FASTCALL,
         Decoder_decode__doc__,
     },
     {"__class_getitem__", Py_GenericAlias, METH_O|METH_CLASS},
+    {"__reduce__", (PyCFunction) Decoder_reduce, METH_NOARGS},
     {NULL, NULL}                /* sentinel */
 };
 
@@ -20638,6 +20746,57 @@ JSONDecoder_decode_lines(JSONDecoder *self, PyObject *const *args, Py_ssize_t na
     return NULL;
 }
 
+static PyObject *
+JSONDecoder_reduce(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    JSONDecoder *dec = (JSONDecoder *)self;
+    MsgspecState *mod = msgspec_get_global_state();
+    PyObject *kwargs = NULL;
+    PyObject *strict = NULL;
+    PyObject *hook = NULL;
+    PyObject *out = NULL;
+
+    if (dec->orig_type == NULL) {
+        PyErr_SetString(
+            PyExc_TypeError, "cannot pickle an uninitialized Decoder"
+        );
+        return NULL;
+    }
+    if (mod == NULL)
+        return NULL;
+    kwargs = PyDict_New();
+    if (kwargs == NULL)
+        return NULL;
+
+    if (PyDict_SetItem(kwargs, mod->str_type, dec->orig_type) < 0)
+        goto cleanup;
+
+    strict = PyBool_FromLong(dec->strict);
+    if (strict == NULL)
+        goto cleanup;
+    if (PyDict_SetItem(kwargs, mod->str_strict, strict) < 0)
+        goto cleanup;
+    Py_DECREF(strict);
+    strict = NULL;
+
+    hook = dec->dec_hook != NULL ? dec->dec_hook : Py_None;
+    if (PyDict_SetItem(kwargs, mod->str_dec_hook, hook) < 0)
+        goto cleanup;
+
+    hook = dec->float_hook != NULL ? dec->float_hook : Py_None;
+    if (PyDict_SetItemString(kwargs, "float_hook", hook) < 0)
+        goto cleanup;
+
+    out = Py_BuildValue("O(OO)", mod->rebuild, Py_TYPE(self), kwargs);
+    Py_DECREF(kwargs);
+    return out;
+
+cleanup:
+    Py_XDECREF(strict);
+    Py_DECREF(kwargs);
+    return NULL;
+}
+
 static struct PyMethodDef JSONDecoder_methods[] = {
     {
         "decode", (PyCFunction) JSONDecoder_decode, METH_FASTCALL,
@@ -20648,6 +20807,7 @@ static struct PyMethodDef JSONDecoder_methods[] = {
         JSONDecoder_decode_lines__doc__,
     },
     {"__class_getitem__", Py_GenericAlias, METH_O|METH_CLASS},
+    {"__reduce__", (PyCFunction) JSONDecoder_reduce, METH_NOARGS},
     {NULL, NULL}                /* sentinel */
 };
 

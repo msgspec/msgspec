@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import datetime
 import decimal
 import enum
@@ -8,6 +9,8 @@ import gc
 import itertools
 import json
 import math
+import multiprocessing
+import pickle
 import string
 import sys
 import uuid
@@ -3458,3 +3461,205 @@ class TestFormat:
     @pytest.mark.parametrize("indent", [sys.maxsize, -sys.maxsize - 1])
     def test_format_extreme_indent_empty_containers(self, msg, indent):
         assert msgspec.json.format(msg, indent=indent) == msg
+
+
+class _PickleJSONPoint(msgspec.Struct):
+    x: int
+    y: int
+
+
+class _PickleJSONCustom:
+    def __init__(self, value: int):
+        self.value = value
+
+
+def _json_encoder_spawn_target(enc, queue):
+    queue.put(enc.encode({"spawn": True}))
+
+
+def _json_decoder_spawn_target(dec, buf, queue):
+    queue.put(dec.decode(buf))
+
+
+def _json_pickle_decimal_format(d):
+    return format(d, "f")
+
+
+def _json_pickle_dec_hook_decimal(typ, obj):
+    if typ is decimal.Decimal:
+        return decimal.Decimal(obj)
+    raise NotImplementedError
+
+
+def _json_pickle_float_hook_decimal(val):
+    return decimal.Decimal(val)
+
+
+def _json_pickle_enc_hook_custom(obj):
+    if isinstance(obj, _PickleJSONCustom):
+        return {"value": obj.value}
+    raise NotImplementedError
+
+
+def _json_pickle_dec_hook_custom(typ, obj):
+    if typ is _PickleJSONCustom:
+        return _PickleJSONCustom(obj["value"])
+    raise NotImplementedError
+
+
+class _CyclicJSONEncHook:
+    def __init__(self):
+        self.encoder = None
+
+    def __call__(self, obj):
+        return str(obj)
+
+
+class TestJSONCodecPickle:
+    @staticmethod
+    def _assert_encoder_equivalent(a, b):
+        assert a.enc_hook == b.enc_hook
+        assert a.decimal_format == b.decimal_format
+        assert a.uuid_format == b.uuid_format
+        assert a.order == b.order
+        sample = {"n": 1, "u": uuid.uuid4()}
+        assert a.encode(sample) == b.encode(sample)
+
+    @staticmethod
+    def _assert_decoder_equivalent(a, b, buf: bytes):
+        assert a.type == b.type
+        assert a.strict == b.strict
+        assert a.dec_hook == b.dec_hook
+        assert a.float_hook == b.float_hook
+        assert a.decode(buf) == b.decode(buf)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_encoder_default(self, protocol):
+        enc = msgspec.json.Encoder()
+        enc2 = pickle.loads(pickle.dumps(enc, protocol=protocol))
+        self._assert_encoder_equivalent(enc, enc2)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_default(self, protocol):
+        dec = msgspec.json.Decoder()
+        buf = msgspec.json.encode([1, "two"])
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        self._assert_decoder_equivalent(dec, dec2, buf)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_encoder_configured(self, protocol):
+        enc = msgspec.json.Encoder(
+            enc_hook=str,
+            decimal_format=_json_pickle_decimal_format,
+            uuid_format="hex",
+            order="deterministic",
+        )
+        enc2 = pickle.loads(pickle.dumps(enc, protocol=protocol))
+        self._assert_encoder_equivalent(enc, enc2)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_configured(self, protocol):
+        dec = msgspec.json.Decoder(
+            _PickleJSONPoint,
+            strict=False,
+            dec_hook=_json_pickle_dec_hook_decimal,
+            float_hook=_json_pickle_float_hook_decimal,
+        )
+        buf = msgspec.json.encode({"x": "1", "y": 2})
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        self._assert_decoder_equivalent(dec, dec2, buf)
+        float_dec = msgspec.json.Decoder(
+            Any, float_hook=_json_pickle_float_hook_decimal
+        )
+        float_dec2 = pickle.loads(pickle.dumps(float_dec, protocol=protocol))
+        result = float_dec2.decode(b"1.25")
+        assert isinstance(result, decimal.Decimal)
+        assert result == decimal.Decimal("1.25")
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_encoder_dec_hook_roundtrip(self, protocol):
+        enc = msgspec.json.Encoder(enc_hook=_json_pickle_enc_hook_custom)
+        enc2 = pickle.loads(pickle.dumps(enc, protocol=protocol))
+        obj = _PickleJSONCustom(3)
+        assert enc2.encode(obj) == enc.encode(obj)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_dec_hook_roundtrip(self, protocol):
+        dec = msgspec.json.Decoder(
+            _PickleJSONCustom, dec_hook=_json_pickle_dec_hook_custom
+        )
+        buf = msgspec.json.encode({"value": 8})
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        assert dec2.decode(buf).value == dec.decode(buf).value
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_strict_false_after_pickle(self, protocol):
+        dec = msgspec.json.Decoder(int, strict=False)
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        assert dec2.decode(b'"9"') == 9
+        strict = msgspec.json.Decoder(int, strict=True)
+        with pytest.raises(msgspec.ValidationError):
+            strict.decode(b'"9"')
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_typed_struct(self, protocol):
+        dec = msgspec.json.Decoder(list[_PickleJSONPoint])
+        buf = msgspec.json.encode([{"x": 1, "y": 2}])
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        assert dec2.decode(buf) == [_PickleJSONPoint(1, 2)]
+
+    def test_encoder_copy_and_deepcopy(self):
+        enc = msgspec.json.Encoder(enc_hook=str, order="sorted")
+        enc_copy = copy.copy(enc)
+        enc_deep = copy.deepcopy(enc)
+        self._assert_encoder_equivalent(enc, enc_copy)
+        self._assert_encoder_equivalent(enc, enc_deep)
+
+    def test_decoder_copy_and_deepcopy(self):
+        dec = msgspec.json.Decoder(list[int], strict=False)
+        buf = msgspec.json.encode([1, 2])
+        dec_copy = copy.copy(dec)
+        dec_deep = copy.deepcopy(dec)
+        self._assert_decoder_equivalent(dec, dec_copy, buf)
+        self._assert_decoder_equivalent(dec, dec_deep, buf)
+
+    def test_encoder_lambda_not_picklable(self):
+        enc = msgspec.json.Encoder(enc_hook=lambda x: x)
+        with pytest.raises((TypeError, pickle.PicklingError, AttributeError)):
+            pickle.dumps(enc)
+
+    def test_encoder_cyclic_hook_fails_cleanly(self):
+        hook = _CyclicJSONEncHook()
+        enc = msgspec.json.Encoder(enc_hook=hook)
+        hook.encoder = enc
+        try:
+            enc2 = pickle.loads(pickle.dumps(enc))
+        except (RecursionError, pickle.PicklingError, RuntimeError, AttributeError):
+            return
+        assert enc2.encode("ok") == enc.encode("ok")
+
+    def test_encoder_multiprocessing_spawn(self):
+        ctx = multiprocessing.get_context("spawn")
+        enc = msgspec.json.Encoder(order="deterministic")
+        queue = ctx.Queue()
+        proc = ctx.Process(target=_json_encoder_spawn_target, args=(enc, queue))
+        proc.start()
+        proc.join(5)
+        assert proc.exitcode == 0
+        assert json.loads(queue.get()) == {"spawn": True}
+
+    def test_decoder_multiprocessing_spawn(self):
+        ctx = multiprocessing.get_context("spawn")
+        dec = msgspec.json.Decoder(list[int])
+        buf = msgspec.json.encode([1, 2, 3])
+        queue = ctx.Queue()
+        proc = ctx.Process(target=_json_decoder_spawn_target, args=(dec, buf, queue))
+        proc.start()
+        proc.join(5)
+        assert proc.exitcode == 0
+        assert queue.get() == [1, 2, 3]
+
+    def test_decoder_uninitialized_not_picklable(self):
+        dec = msgspec.json.Decoder.__new__(msgspec.json.Decoder)
+        with pytest.raises((TypeError, pickle.PicklingError)):
+            pickle.dumps(dec)

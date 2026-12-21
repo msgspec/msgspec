@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import array
+import copy
 import datetime
+import decimal
 import enum
 import gc
 import itertools
 import math
+import multiprocessing
 import pickle
 import struct
 import sys
+import uuid
 from typing import (
     Any,
     Dict,
@@ -2196,3 +2200,216 @@ class TestRaw:
         s = msgspec.msgpack.encode({"x": [1, 2]})
         res = msgspec.msgpack.decode(s, type=Test, dec_hook=dec_hook)
         assert res == Test(Custom(1, 2))
+
+
+class _PickleMsgpackPoint(msgspec.Struct):
+    x: int
+    y: int
+
+
+class _PickleMsgpackCustom:
+    def __init__(self, value: int):
+        self.value = value
+
+
+def _msgpack_encoder_spawn_target(enc, queue):
+    queue.put(enc.encode({"spawn": True}))
+
+
+def _msgpack_decoder_spawn_target(dec, buf, queue):
+    queue.put(dec.decode(buf))
+
+
+def _msgpack_pickle_decimal_format(d):
+    return format(d, "f")
+
+
+def _msgpack_pickle_dec_hook_decimal(typ, obj):
+    if typ is decimal.Decimal:
+        return decimal.Decimal(obj.decode())
+    raise NotImplementedError
+
+
+def _msgpack_pickle_ext_hook_configured(code, data):
+    assert code == 42
+    return int(bytes(data))
+
+
+def _msgpack_pickle_ext_hook_standalone(code, data):
+    assert code == 9
+    return {"code": code, "len": len(data)}
+
+
+def _msgpack_pickle_enc_hook_custom(obj):
+    if isinstance(obj, _PickleMsgpackCustom):
+        return {"value": obj.value}
+    raise NotImplementedError
+
+
+def _msgpack_pickle_dec_hook_custom(typ, obj):
+    if typ is _PickleMsgpackCustom:
+        return _PickleMsgpackCustom(obj["value"])
+    raise NotImplementedError
+
+
+class _CyclicMsgpackEncHook:
+    def __init__(self):
+        self.encoder = None
+
+    def __call__(self, obj):
+        return str(obj)
+
+
+class TestMsgpackCodecPickle:
+    @staticmethod
+    def _assert_encoder_equivalent(a, b):
+        assert a.enc_hook == b.enc_hook
+        assert a.decimal_format == b.decimal_format
+        assert a.uuid_format == b.uuid_format
+        assert a.order == b.order
+        sample = {"n": 1, "u": uuid.uuid4()}
+        assert a.encode(sample) == b.encode(sample)
+
+    @staticmethod
+    def _assert_decoder_equivalent(a, b, buf: bytes):
+        assert a.type == b.type
+        assert a.strict == b.strict
+        assert a.dec_hook == b.dec_hook
+        assert a.ext_hook == b.ext_hook
+        assert a.decode(buf) == b.decode(buf)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_encoder_default(self, protocol):
+        enc = msgspec.msgpack.Encoder()
+        enc2 = pickle.loads(pickle.dumps(enc, protocol=protocol))
+        self._assert_encoder_equivalent(enc, enc2)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_default(self, protocol):
+        dec = msgspec.msgpack.Decoder()
+        buf = msgspec.msgpack.encode([1, b"two"])
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        self._assert_decoder_equivalent(dec, dec2, buf)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_encoder_configured(self, protocol):
+        enc = msgspec.msgpack.Encoder(
+            enc_hook=str,
+            decimal_format=_msgpack_pickle_decimal_format,
+            uuid_format="bytes",
+            order="deterministic",
+        )
+        enc2 = pickle.loads(pickle.dumps(enc, protocol=protocol))
+        self._assert_encoder_equivalent(enc, enc2)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_configured(self, protocol):
+        dec = msgspec.msgpack.Decoder(
+            _PickleMsgpackPoint,
+            strict=False,
+            dec_hook=_msgpack_pickle_dec_hook_decimal,
+            ext_hook=_msgpack_pickle_ext_hook_configured,
+        )
+        buf = msgspec.msgpack.encode({"x": 1, "y": 2})
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        self._assert_decoder_equivalent(dec, dec2, buf)
+        ext_dec = msgspec.msgpack.Decoder(ext_hook=_msgpack_pickle_ext_hook_configured)
+        ext_dec2 = pickle.loads(pickle.dumps(ext_dec, protocol=protocol))
+        assert (
+            ext_dec2.decode(msgspec.msgpack.encode(msgspec.msgpack.Ext(42, b"7"))) == 7
+        )
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_encoder_enc_hook_roundtrip(self, protocol):
+        enc = msgspec.msgpack.Encoder(enc_hook=_msgpack_pickle_enc_hook_custom)
+        enc2 = pickle.loads(pickle.dumps(enc, protocol=protocol))
+        obj = _PickleMsgpackCustom(5)
+        assert enc2.encode(obj) == enc.encode(obj)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_dec_hook_roundtrip(self, protocol):
+        dec = msgspec.msgpack.Decoder(
+            _PickleMsgpackCustom, dec_hook=_msgpack_pickle_dec_hook_custom
+        )
+        buf = msgspec.msgpack.encode({"value": 11})
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        assert dec2.decode(buf).value == dec.decode(buf).value
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_ext_hook_roundtrip(self, protocol):
+        dec = msgspec.msgpack.Decoder(ext_hook=_msgpack_pickle_ext_hook_standalone)
+        buf = msgspec.msgpack.encode(msgspec.msgpack.Ext(9, b"payload"))
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        assert dec2.decode(buf) == dec.decode(buf)
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_strict_false_after_pickle(self, protocol):
+        dec = msgspec.msgpack.Decoder(int, strict=False)
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        assert dec2.decode(msgspec.msgpack.encode("4")) == 4
+        strict = msgspec.msgpack.Decoder(int, strict=True)
+        with pytest.raises(msgspec.ValidationError):
+            strict.decode(msgspec.msgpack.encode("4"))
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_decoder_typed_struct(self, protocol):
+        dec = msgspec.msgpack.Decoder(list[_PickleMsgpackPoint])
+        buf = msgspec.msgpack.encode([{"x": 3, "y": 4}])
+        dec2 = pickle.loads(pickle.dumps(dec, protocol=protocol))
+        assert dec2.decode(buf) == [_PickleMsgpackPoint(3, 4)]
+
+    def test_encoder_copy_and_deepcopy(self):
+        enc = msgspec.msgpack.Encoder(enc_hook=str, order="sorted")
+        enc_copy = copy.copy(enc)
+        enc_deep = copy.deepcopy(enc)
+        self._assert_encoder_equivalent(enc, enc_copy)
+        self._assert_encoder_equivalent(enc, enc_deep)
+
+    def test_decoder_copy_and_deepcopy(self):
+        dec = msgspec.msgpack.Decoder(list[int], strict=False)
+        buf = msgspec.msgpack.encode([3, 4])
+        dec_copy = copy.copy(dec)
+        dec_deep = copy.deepcopy(dec)
+        self._assert_decoder_equivalent(dec, dec_copy, buf)
+        self._assert_decoder_equivalent(dec, dec_deep, buf)
+
+    def test_encoder_lambda_not_picklable(self):
+        enc = msgspec.msgpack.Encoder(enc_hook=lambda x: x)
+        with pytest.raises((TypeError, pickle.PicklingError, AttributeError)):
+            pickle.dumps(enc)
+
+    def test_encoder_cyclic_hook_fails_cleanly(self):
+        hook = _CyclicMsgpackEncHook()
+        enc = msgspec.msgpack.Encoder(enc_hook=hook)
+        hook.encoder = enc
+        try:
+            enc2 = pickle.loads(pickle.dumps(enc))
+        except (RecursionError, pickle.PicklingError, RuntimeError, AttributeError):
+            return
+        assert enc2.encode("ok") == enc.encode("ok")
+
+    def test_encoder_multiprocessing_spawn(self):
+        ctx = multiprocessing.get_context("spawn")
+        enc = msgspec.msgpack.Encoder(order="deterministic")
+        queue = ctx.Queue()
+        proc = ctx.Process(target=_msgpack_encoder_spawn_target, args=(enc, queue))
+        proc.start()
+        proc.join(5)
+        assert proc.exitcode == 0
+        assert msgspec.msgpack.decode(queue.get()) == {"spawn": True}
+
+    def test_decoder_multiprocessing_spawn(self):
+        ctx = multiprocessing.get_context("spawn")
+        dec = msgspec.msgpack.Decoder(list[int])
+        buf = msgspec.msgpack.encode([4, 5, 6])
+        queue = ctx.Queue()
+        proc = ctx.Process(target=_msgpack_decoder_spawn_target, args=(dec, buf, queue))
+        proc.start()
+        proc.join(5)
+        assert proc.exitcode == 0
+        assert queue.get() == [4, 5, 6]
+
+    def test_decoder_uninitialized_not_picklable(self):
+        dec = msgspec.msgpack.Decoder.__new__(msgspec.msgpack.Decoder)
+        with pytest.raises((TypeError, pickle.PicklingError)):
+            pickle.dumps(dec)
