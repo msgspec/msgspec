@@ -6293,7 +6293,7 @@ class TestOrder:
         assert res == proto.encode({"ab": 1, **tag_items}, order="sorted")
 
     def test_order_struct_shared_prefix_non_ascii_tag(self, proto):
-        names = [f"column_{i:02d}" for i in range(12)][::-1]
+        names = [f"column_{i * 5 % 12:02d}" for i in range(12)]
         cls = msgspec.defstruct("Test", names, tag_field="column_0é", tag="é")
         sol = dict(zip(names, range(12)), column_0é="é")
         res = proto.encode(cls(*range(12)), order="sorted")
@@ -6309,14 +6309,18 @@ class TestOrder:
         with pytest.raises(AttributeError, match="Struct field 'x' is unset"):
             proto.encode(ex, order="sorted")
 
+    @pytest.mark.parametrize("moved", [0, 1, 12])
     @pytest.mark.parametrize("insertion", ["shuffled", "sorted", "reversed"])
     @pytest.mark.parametrize("n", [0, 2, 3, 7, 15, 16, 17, 32, 100, 500, 1000, 10000])
-    def test_order_sort_implementation(self, rand, n, insertion):
+    def test_order_sort_implementation(self, rand, n, insertion, moved):
         keys = sorted(f"x_{i}" for i in range(n))
         if insertion == "shuffled":
             rand.shuffle(keys)
         elif insertion == "reversed":
             keys.reverse()
+        tail = keys[:moved]
+        rand.shuffle(tail)
+        keys = keys[moved:] + tail
         msg = dict(zip(keys, range(n)))
         res = msgspec.json.encode(msg, order="deterministic")
         sol = msgspec.json.encode(dict(sorted(msg.items())))

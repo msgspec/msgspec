@@ -2930,11 +2930,12 @@ AssocItem_skip_common_prefix(AssocItem *items, Py_ssize_t count) {
     }
 }
 
+/* Sort items[lo..hi], where items[lo..start - 1] are already in order. */
 static MS_INLINE void
-AssocItem_InsertionSort(AssocItem *items, Py_ssize_t lo, Py_ssize_t hi) {
-    /* Finish each partition separately, since its cached prefixes can
-     * start at a different byte than those in adjacent partitions. */
-    for (Py_ssize_t i = lo + 1; i <= hi; i++) {
+AssocItem_InsertionSort(
+    AssocItem *items, Py_ssize_t lo, Py_ssize_t start, Py_ssize_t hi
+) {
+    for (Py_ssize_t i = start; i <= hi; i++) {
         AssocItem val = items[i];
         Py_ssize_t j = i;
         while (j > lo && _AssocItem_lt(&val, &(items[j - 1]))) {
@@ -2986,48 +2987,42 @@ _AssocList_sort_inner(AssocItem *items, Py_ssize_t lo, Py_ssize_t hi) {
         lo = partition + 1;
     }
 
-    AssocItem_InsertionSort(items, lo, hi);
+    /* Finish each partition separately, since its cached prefixes can
+     * start at a different byte than those in adjacent partitions. */
+    AssocItem_InsertionSort(items, lo, lo + 1, hi);
 }
 
 static void
-AssocItem_Sort(AssocItem *items, Py_ssize_t size, bool struct_fields) {
-    /* Struct field order is computed once per type. For small object
-     * snapshots, avoid scanning all the keys again on every encoding. */
-    if (
-        size > 1 && (struct_fields || size > ASSOCLIST_SORT_CUTOFF) &&
-        (items[0].prefix >> 8) == (items[size - 1].prefix >> 8)
-    ) {
-        AssocItem_skip_common_prefix(items, size);
-    }
-    if (size <= ASSOCLIST_SORT_CUTOFF) {
-        AssocItem_InsertionSort(items, 0, size - 1);
+AssocItem_Sort(AssocItem *items, Py_ssize_t size) {
+    if (size < 2) return;
+    /* Keys often arrive in ascending or descending order, sometimes with a
+     * few new keys at the end. Find how far that order goes. */
+    bool descending = _AssocItem_lt(&items[1], &items[0]);
+    Py_ssize_t run = 2;
+    while (
+        run < size && _AssocItem_lt(&items[run], &items[run - 1]) == descending
+    ) run++;
+    if (size - run > ASSOCLIST_SORT_CUTOFF) {
+        _AssocList_sort_inner(items, 0, size - 1);
         return;
     }
-    Py_ssize_t end = size - 1;
-    /* Only skip sorting for strictly ordered prefixes. Equal keys
-     * must follow the same partitioning as in the general case. */
-    Py_ssize_t i = 0;
-    if ((items[0].prefix >> 8) < (items[end].prefix >> 8)) {
-        while (i < end && (items[i].prefix >> 8) < (items[i + 1].prefix >> 8)) i++;
-        if (i == end) return;
-    }
-    else {
-        while (i < end && (items[i].prefix >> 8) > (items[i + 1].prefix >> 8)) i++;
-        if (i == end) {
-            for (i = 0; i < end; i++, end--) {
-                AssocItem tmp = items[i];
-                items[i] = items[end];
-                items[end] = tmp;
-            }
-            return;
+    if (descending) {
+        for (Py_ssize_t lo = 0, hi = run - 1; lo < hi; lo++, hi--) {
+            AssocItem tmp = items[lo];
+            items[lo] = items[hi];
+            items[hi] = tmp;
         }
     }
-    _AssocList_sort_inner(items, 0, size - 1);
+    /* Reading every key again only pays off if many are left to insert. */
+    if (size - run > 8 && (items[0].prefix >> 8) == (items[size - 1].prefix >> 8)) {
+        AssocItem_skip_common_prefix(items, size);
+    }
+    AssocItem_InsertionSort(items, 0, run, size - 1);
 }
 
 static inline void
 AssocList_Sort(AssocList *list) {
-    AssocItem_Sort(list->items, list->size, false);
+    AssocItem_Sort(list->items, list->size);
 }
 
 /*************************************************************************
@@ -8250,7 +8245,7 @@ StructMeta_make_sorted_order(StructMetaObject *self) {
         items[i].key.obj = name;
         items[i].value.index = i;
     }
-    AssocItem_Sort(items, nfields, true);
+    AssocItem_Sort(items, nfields);
 
     /* A tag name need not have a UTF-8 representation. Insert it by
      * code point order, which equals the UTF-8 byte order of the names,
