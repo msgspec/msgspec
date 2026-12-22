@@ -9,7 +9,13 @@
 #define MS_UNLIKELY(pred) (pred)
 #endif
 
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__OPTIMIZE__)
+/* At -O0 (debug, sanitizer and coverage builds) the locals of each
+ * force-inlined function occupy separate slots in the caller's frame, which
+ * multiplies the stack used per level of nested containers. */
+#define MS_INLINE inline
+#define MS_NOINLINE __attribute__((noinline))
+#elif defined(__GNUC__)
 #define MS_INLINE __attribute__((always_inline)) inline
 #define MS_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)

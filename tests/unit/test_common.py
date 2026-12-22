@@ -6090,6 +6090,14 @@ class TestOrder:
 
         assert res == sol
 
+    def test_order_dict_shared_prefix(self, proto):
+        keys = ["a\0", "a", "", "abcdefg🙂", "abcdefg", "abcdefg\0", "abcdefgé"]
+        keys.extend("abcdefg" + end * n for n in (1, 8, 9) for end in ("z", "a"))
+        keys.extend(f"group_{i % 3}_long_prefix_{i}" for i in range(150))
+        msg = dict(zip(keys, range(len(keys))))
+        expected = proto.encode(dict(sorted(msg.items())))
+        assert proto.encode(msg, order="sorted") == expected
+
     def test_order_dict_non_str_errors(self, proto):
         with pytest.raises(TypeError, match="Only dicts with str keys"):
             proto.encode({"b": 2, 1: "a"}, order="deterministic")
@@ -6182,6 +6190,22 @@ class TestOrder:
         sol = proto.encode(dict(sorted(zip(fields, range(n)))))
         assert res == sol
 
+    def test_order_inherited_slots(self, proto):
+        attrs = pytest.importorskip("attrs")
+        fields = ["section_" + "x" * n for n in (245, 246, 247)]
+        parent = attrs.make_class("Parent", fields, slots=True)
+        child = attrs.make_class("Child", ["section_z"], bases=(parent,), slots=False)
+        obj = child(1, 2, 3, 4)
+        expected = dict(zip(fields, (1, 2, 3)))
+        expected["section_z"] = 4
+        assert proto.encode(obj, order="sorted") == proto.encode(expected)
+
+        extra = {f"section_{i}": i for i in range(17)}
+        obj.__dict__.update(extra)
+        expected.update(extra)
+        wire = proto.encode(dict(sorted(expected.items())))
+        assert proto.encode(obj, order="sorted") == wire
+
     @pytest.mark.parametrize("kind", ["struct", "dataclass", "attrs", "attrs-dict"])
     def test_order_unset(self, kind, proto):
         if kind == "struct":
@@ -6268,6 +6292,13 @@ class TestOrder:
         res = proto.encode(cls(ab=1), order="sorted")
         assert res == proto.encode({"ab": 1, **tag_items}, order="sorted")
 
+    def test_order_struct_shared_prefix_non_ascii_tag(self, proto):
+        names = [f"column_{i * 5 % 12:02d}" for i in range(12)]
+        cls = msgspec.defstruct("Test", names, tag_field="column_0é", tag="é")
+        sol = dict(zip(names, range(12)), column_0é="é")
+        res = proto.encode(cls(*range(12)), order="sorted")
+        assert res == proto.encode(dict(sorted(sol.items())))
+
     def test_order_struct_unset_field_errors(self, proto):
         class Ex(Struct):
             x: int
@@ -6278,14 +6309,31 @@ class TestOrder:
         with pytest.raises(AttributeError, match="Struct field 'x' is unset"):
             proto.encode(ex, order="sorted")
 
+    @pytest.mark.parametrize("moved", [0, 1, 12])
+    @pytest.mark.parametrize("insertion", ["shuffled", "sorted", "reversed"])
     @pytest.mark.parametrize("n", [0, 2, 3, 7, 15, 16, 17, 32, 100, 500, 1000, 10000])
-    def test_order_sort_implementation(self, rand, n):
-        keys = [f"x_{i}" for i in range(n)]
-        rand.shuffle(keys)
+    def test_order_sort_implementation(self, rand, n, insertion, moved):
+        keys = sorted(f"x_{i}" for i in range(n))
+        if insertion == "shuffled":
+            rand.shuffle(keys)
+        elif insertion == "reversed":
+            keys.reverse()
+        tail = keys[:moved]
+        rand.shuffle(tail)
+        keys = keys[moved:] + tail
         msg = dict(zip(keys, range(n)))
         res = msgspec.json.encode(msg, order="deterministic")
         sol = msgspec.json.encode(dict(sorted(msg.items())))
         assert res == sol
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_order_sort_prefix_tie(self, proto, reverse):
+        keys = sorted((f"key_{i:04d}" for i in range(20)), reverse=reverse)
+        # Equal first 7 bytes, out of order
+        keys[0], keys[1] = keys[1], keys[0]
+        msg = dict.fromkeys(keys, 0)
+        res = proto.encode(msg, order="sorted")
+        assert res == proto.encode(dict(sorted(msg.items())))
 
 
 class TestFinal:

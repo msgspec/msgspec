@@ -470,6 +470,14 @@ class TestEncoderMisc:
         assert out is None
         assert buf == encoded
 
+    @pytest.mark.parametrize("size", [31, 32, 34])
+    def test_encode_into_fixstr_boundary(self, size):
+        enc = msgspec.msgpack.Encoder()
+        for value, header in [("é" * 15 + "x", b"\xbf"), ("é" * 16, b"\xd9\x20")]:
+            buf = bytearray(b"!" + bytes(size))
+            enc.encode_into(value, buf, 1)
+            assert buf == b"!" + header + value.encode()
+
     def test_encode_into_offset(self):
         enc = msgspec.msgpack.Encoder()
         msg = {"key": "value"}

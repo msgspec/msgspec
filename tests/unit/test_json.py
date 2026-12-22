@@ -322,6 +322,33 @@ class TestEncoderMisc:
         out2 = enc.encode([1, 2, 3])
         assert out1 == out2
 
+    @pytest.mark.parametrize("size", [0, 6, 7, 64])
+    def test_encode_into_list_literals(self, size):
+        enc = msgspec.json.Encoder()
+        for values, expected in [
+            ([False, None, True], b"[false,null,true]"),
+            (["abc", 'é"'], b'["abc","\xc3\xa9\\""]'),
+        ]:
+            buf = bytearray(size)
+            enc.encode_into(values, buf)
+            assert buf == expected
+
+    @pytest.mark.parametrize("size", [9, 10, 11, 20, 21, 22])
+    def test_encode_into_short_integer_tail(self, size):
+        enc = msgspec.json.Encoder()
+        for values in (
+            [-(2**63)],
+            [2**64 - 1],
+            [2**64],
+            [1, -99999999],
+            [1, 2**64],
+            [1, None],
+            list(range(12)),
+        ):
+            buf = bytearray(size)
+            enc.encode_into(values, buf)
+            assert buf == json.dumps(values, separators=(",", ":")).encode()
+
     def test_encode_into_preserves_integer_prefix_on_error(self):
         enc = msgspec.json.Encoder()
         prefix = b"prefix:"
