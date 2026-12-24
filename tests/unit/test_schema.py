@@ -10,7 +10,7 @@ import typing
 import uuid
 from base64 import b64encode
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, make_dataclass
 from typing import (
     Annotated,
     Any,
@@ -530,6 +530,30 @@ def test_enum_unhashable_members():
         "$ref": "#/$defs/Example",
         "$defs": {"Example": {"title": "Example", "enum": [1, 2]}},
     }
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (["c", 2, "a", 1], [1, 2, "a", "c"]),
+        ([1.5, None, "a"], [None, 1.5, "a"]),
+    ],
+)
+def test_enum_mixed_value_types(values, expected):
+    # enums mixing value types can be encoded but not decoded. building their
+    # schema must not crash trying to sort values of incomparable types.
+    Example = enum.Enum("Example", {f"M{i}": v for i, v in enumerate(values)})
+
+    with pytest.raises(TypeError, match="all str or all int values"):
+        msgspec.json.schema(Example)
+
+    assert msgspec.json.schema(Example, validate_for_decode=False) == {
+        "$ref": "#/$defs/Example",
+        "$defs": {"Example": {"title": "Example", "enum": expected}},
+    }
+    # The listed values are what the members are encoded as
+    encoded = msgspec.json.encode([Example(value) for value in expected])
+    assert msgspec.json.decode(encoded) == expected
 
 
 def test_int_literal():
@@ -1340,6 +1364,139 @@ def test_struct_tagged_union_with_none_and_other():
         {"type": "null"},
     ]
     assert "discriminator" not in schema
+
+
+def test_struct_tagged_union_repeated_member():
+    class Point(msgspec.Struct, tag=True):
+        x: int
+        y: int
+
+    class Point3D(Point):
+        z: int
+
+    typ = Union[Annotated[Point, Meta(title="A point")], Point, Point3D]
+    schema = msgspec.json.schema(typ)
+    assert schema["anyOf"] == [{"$ref": "#/$defs/Point"}, {"$ref": "#/$defs/Point3D"}]
+    assert schema["discriminator"] == {
+        "mapping": {"Point": "#/$defs/Point", "Point3D": "#/$defs/Point3D"},
+        "propertyName": "type",
+    }
+
+
+def test_struct_tagged_union_validate_for_decode_false():
+    class Point(msgspec.Struct, tag=True):
+        x: int
+        y: int
+
+    class Point3D(Point):
+        z: int
+
+    schema = msgspec.json.schema(Point | Point3D, validate_for_decode=False)
+    assert schema == msgspec.json.schema(Point | Point3D)
+    assert schema["discriminator"] == {
+        "mapping": {"Point": "#/$defs/Point", "Point3D": "#/$defs/Point3D"},
+        "propertyName": "type",
+    }
+
+
+# Unions of multiple structs that the decoder can't tell apart. These can still
+# be encoded, so a schema is generated when decoder validation is disabled.
+UNDISCRIMINATED_STRUCT_UNIONS = [
+    pytest.param({}, {}, "must be tagged", id="untagged"),
+    pytest.param({"tag": True}, {}, "must be tagged", id="partially-tagged"),
+    pytest.param({"tag": "a"}, {"tag": "a"}, "unique `tag` values", id="same-tag"),
+    pytest.param(
+        {"tag_field": "kind"},
+        {"tag_field": "type"},
+        "same `tag_field`",
+        id="different-tag-fields",
+    ),
+    pytest.param(
+        {"tag": 1}, {"tag": "1"}, "both `int` and `str` tags", id="mixed-tag-types"
+    ),
+]
+
+
+@pytest.mark.parametrize("config1, config2, error", UNDISCRIMINATED_STRUCT_UNIONS)
+def test_struct_union_without_discriminator(config1, config2, error):
+    class Point(msgspec.Struct, **config1):
+        x: int
+        y: int
+
+    class Circle(msgspec.Struct, **config2):
+        radius: float
+
+    with pytest.raises(TypeError, match=error):
+        msgspec.json.schema(Point | Circle)
+
+    schema = msgspec.json.schema(Point | Circle, validate_for_decode=False)
+    components = msgspec.json.schema_components([Point, Circle])[1]
+
+    assert schema == {
+        "anyOf": [{"$ref": "#/$defs/Point"}, {"$ref": "#/$defs/Circle"}],
+        "$defs": components,
+    }
+
+
+@pytest.mark.parametrize("config1, config2, error", UNDISCRIMINATED_STRUCT_UNIONS)
+def test_struct_union_without_discriminator_with_none_and_other(
+    config1, config2, error
+):
+    class Point(msgspec.Struct, **config1):
+        x: int
+        y: int
+
+    class Circle(msgspec.Struct, **config2):
+        radius: float
+
+    typ = Union[Point, None, int, Circle]
+
+    with pytest.raises(TypeError, match=error):
+        msgspec.json.schema(typ)
+
+    schema = msgspec.json.schema(typ, validate_for_decode=False)
+    assert schema["anyOf"] == [
+        {"type": "integer"},
+        {"$ref": "#/$defs/Point"},
+        {"$ref": "#/$defs/Circle"},
+        {"type": "null"},
+    ]
+    assert "discriminator" not in schema
+
+
+@pytest.mark.parametrize(
+    "make_cls",
+    [
+        lambda name, fields: make_dataclass(name, list(fields.items())),
+        lambda name, fields: TypedDict(name, fields),
+        lambda name, fields: NamedTuple(name, list(fields.items())),
+    ],
+    ids=["dataclass", "typeddict", "namedtuple"],
+)
+def test_non_struct_union_validate_for_decode_false(make_cls):
+    # the decoder raises for unions of several dict-like or array-like types, but
+    # they can still be encoded. every member must show up in the schema with
+    # 'validate_for_decode=False'
+    Point = make_cls("Point", {"x": int, "y": int})
+    Circle = make_cls("Circle", {"radius": float})
+
+    class Square(msgspec.Struct):
+        side: float
+
+    typ = Union[Point, Circle, Square, None]
+
+    with pytest.raises(TypeError, match="may not contain more than one"):
+        msgspec.json.schema(typ)
+
+    schema = msgspec.json.schema(typ, validate_for_decode=False)
+    assert schema["anyOf"] == [
+        {"$ref": "#/$defs/Point"},
+        {"$ref": "#/$defs/Circle"},
+        {"$ref": "#/$defs/Square"},
+        {"type": "null"},
+    ]
+    assert "discriminator" not in schema
+    assert set(schema["$defs"]) == {"Point", "Circle", "Square"}
 
 
 def test_optional_union_null_member_metadata_preserved():

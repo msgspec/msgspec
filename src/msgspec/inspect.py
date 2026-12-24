@@ -607,11 +607,12 @@ def multi_type_info(
     ----------
     types: an iterable of types
         The types to get info about.
-    validate_for_decode: Ensure 'types' are valid to encode with the specified encoder.
-        Raise a :ecx:`TypeError` if a type is passed that's not compatible with the
-        specified encoder. Pass ``False`` to disable validation. Note that this only
-        validates support statically, so false negatives are possible; 'dec_hook' and
-        other runtime behaviour can change whether a type actually decodes
+    validate_for_decode: "msgpack", "json", or False, optional
+        If not ``False`` raise a :exc:`TypeError` if any type of ``types`` is not
+        supported by the decoder type. Defaults to ``"msgpack"``.
+        Note that this only validates support statically, so false negatives are
+        possible; ``dec_hook`` and other runtime behaviour can change whether a
+        type actually decodes.
 
     Returns
     -------
@@ -641,11 +642,12 @@ def type_info(
     ----------
     type: type
         The type to get info about.
-    validate_for_decode: Ensure 'types' are valid to encode with the specified encoder.
-        Raise a :ecx:`TypeError` if a type is passed that's not compatible with the
-        specified encoder. Pass ``False`` to disable validation. Note that this only
-        validates support statically, so false negatives are possible; 'dec_hook' and
-        other runtime behaviour can change whether a type actually decodes
+    validate_for_decode: "msgpack", "json", or False, optional
+        If not ``False`` raise a :exc:`TypeError` if any type of ``types`` is not
+        supported by the decoder type. Defaults to ``"msgpack"``.
+        Note that this only validates support statically, so false negatives are
+        possible; ``dec_hook`` and other runtime behaviour can change whether a
+        type actually decodes.
 
     Returns
     -------
@@ -785,7 +787,7 @@ class _Translator:
             out = self.type_hints[t] = _get_class_annotations(t)
             return out
 
-    def run(self, validate_for_decode: Literal["msgpack", "json", False] = "msgpack"):
+    def run(self, validate_for_decode="msgpack"):
         # First construct a decoder to validate the types are valid
         if validate_for_decode == "msgpack":
             from ._core import MsgpackDecoder
