@@ -468,6 +468,39 @@ def _wrap_attrs_validators(fields, post_init):
     return inner
 
 
+class computed_field(property):
+    """Mark a method of a Struct as a computed field.
+
+    A computed field is read like a `property`, and is included when the struct
+    is encoded. It's calculated on every access, and any value for it in a
+    message is ignored when decoding.
+
+    Examples
+    --------
+    >>> import msgspec
+    >>> class Circle(msgspec.Struct):
+    ...     radius: float
+    ...
+    ...     @msgspec.computed_field
+    ...     def diameter(self) -> float:
+    ...         return self.radius * 2
+    >>> circle = Circle(1.5)
+    >>> circle.diameter
+    3.0
+    >>> msgspec.json.encode(circle)
+    b'{"radius":1.5,"diameter":3.0}'
+    """
+
+    __module__ = "msgspec"
+
+    def __init__(self, fget, fset=None, fdel=None, doc=None):
+        if not callable(fget):
+            raise TypeError(
+                f"`computed_field` must decorate a method, got `{type(fget).__name__}`"
+            )
+        super().__init__(fget, fset, fdel, doc)
+
+
 def rebuild(cls, kwargs):
     """Used to unpickle Structs with keyword-only fields"""
     return cls(**kwargs)

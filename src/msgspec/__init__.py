@@ -25,4 +25,5 @@ field.__doc__ = _Field.__doc__
 
 
 from . import inspect, json, msgpack, structs, toml, yaml
+from ._utils import computed_field
 from ._version import __version__

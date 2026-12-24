@@ -542,6 +542,7 @@ typedef struct {
     PyObject *get_dataclass_info;
     PyObject *convert_generic_alias;
     PyObject *rebuild;
+    PyObject *ComputedFieldType;
     PyObject *types_uniontype;
 #if PY312_PLUS
     PyObject *typing_typealiastype;
@@ -2696,6 +2697,7 @@ typedef struct {
 
 typedef struct {
     Py_ssize_t size;
+    PyObject *owned;  /* list of what the items borrow from, may be NULL */
     AssocItem items[];
 } AssocList;
 
@@ -2707,11 +2709,14 @@ AssocList_New(Py_ssize_t capacity) {
         return NULL;
     }
     out->size = 0;
+    out->owned = NULL;
     return out;
 }
 
 static void
 AssocList_Free(AssocList *list) {
+    if (list == NULL) return;
+    Py_XDECREF(list->owned);
     PyMem_Free(list);
 }
 
@@ -3087,6 +3092,7 @@ typedef struct {
     int8_t gc;
     int8_t omit_defaults;
     int8_t forbid_unknown_fields;
+    PyObject *struct_computed_fields;  /* tuple of (name, encode_name, getter), or NULL */
 } StructMetaObject;
 
 typedef struct StructInfo {
@@ -5770,6 +5776,18 @@ StructMeta_get_field_index(
     return -1;
 }
 
+static bool
+StructMeta_is_computed_field(StructMetaObject *self, const char *key, Py_ssize_t key_size) {
+    if (self->struct_computed_fields == NULL) return false;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(self->struct_computed_fields); i++) {
+        PyObject *item = PyTuple_GET_ITEM(self->struct_computed_fields, i);
+        Py_ssize_t size;
+        const char *name = unicode_str_and_size_nocheck(PyTuple_GET_ITEM(item, 1), &size);
+        if (key_size == size && memcmp(key, name, key_size) == 0) return true;
+    }
+    return false;
+}
+
 static int
 dict_discard(PyObject *dict, PyObject *key) {
     int status = PyDict_Contains(dict, key);
@@ -5932,6 +5950,11 @@ rename_mapping(PyObject *rename, PyObject *field) {
     return NULL;
 }
 
+static MS_INLINE bool
+ms_is_computed_field(MsgspecState *mod, PyObject *obj) {
+    return PyObject_TypeCheck(obj, (PyTypeObject *)mod->ComputedFieldType);
+}
+
 typedef struct {
     /* Temporary state. All owned references. */
     PyObject *defaults_lk;
@@ -5948,6 +5971,7 @@ typedef struct {
     PyObject *tag;
     PyObject *tag_field;
     PyObject *tag_value;
+    PyObject *computed_fields;
     Py_ssize_t *offsets;
     Py_ssize_t nkwonly;
     Py_ssize_t n_trailing_defaults;
@@ -6235,8 +6259,19 @@ structmeta_process_rename(
 }
 
 static int
-structmeta_process_default(StructMetaInfo *info, PyObject *name) {
+structmeta_err_field_is_computed(PyObject *name) {
+    PyErr_Format(
+        PyExc_TypeError, "%R cannot be both a field and a computed field", name
+    );
+    return -1;
+}
+
+static int
+structmeta_process_default(StructMetaInfo *info, MsgspecState *mod, PyObject *name) {
     PyObject *obj = PyDict_GetItem(info->namespace, name);
+    if (obj != NULL && ms_is_computed_field(mod, obj)) {
+        return structmeta_err_field_is_computed(name);
+    }
     if (structmeta_process_rename(info, name, obj) < 0) return -1;
 
     if (obj == NULL) {
@@ -6458,7 +6493,7 @@ structmeta_collect_fields(StructMetaInfo *info, MsgspecState *mod, bool kwonly) 
             if (PySet_Discard(info->kwonly_fields, field) < 0) goto error;
         }
 
-        if (structmeta_process_default(info, field) < 0) goto error;
+        if (structmeta_process_default(info, mod, field) < 0) goto error;
     }
     Py_DECREF(annotations);
     Py_XDECREF(module_ns);
@@ -6788,6 +6823,172 @@ structmeta_construct_offsets(
     return 0;
 }
 
+/* Returns the encoded name that a base struct already has for the computed field
+ * `name` of `definer`, or None if there is none. Returns a borrowed reference. */
+static PyObject *
+structmeta_inherited_computed_name(PyObject *cls, PyTypeObject *definer, PyObject *name) {
+    PyObject *mro = ((PyTypeObject *)cls)->tp_mro;
+    for (Py_ssize_t i = 1; i < PyTuple_GET_SIZE(mro); i++) {
+        PyObject *base = PyTuple_GET_ITEM(mro, i);
+        if (!ms_is_struct_cls(base)) continue;
+        if (!PyType_IsSubtype((PyTypeObject *)base, definer)) continue;
+        PyObject *computed = ((StructMetaObject *)base)->struct_computed_fields;
+        if (computed == NULL) continue;
+        for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(computed); j++) {
+            PyObject *item = PyTuple_GET_ITEM(computed, j);
+            if (PyUnicode_Compare(PyTuple_GET_ITEM(item, 0), name) == 0) {
+                return PyTuple_GET_ITEM(item, 1);
+            }
+        }
+    }
+    return Py_None;
+}
+
+/* Returns a new dict of the computed fields that `cls` defines or inherits, which
+ * maps their names to `(decorated object, inherited encoded name or None)`.
+ * Reads the type dicts, since `getattr` runs the `__get__` of any descriptor. */
+static PyObject *
+structmeta_collect_computed_fields(MsgspecState *mod, PyObject *cls) {
+    PyObject *out = PyDict_New();
+    if (out == NULL) return NULL;
+
+    PyObject *mro = ((PyTypeObject *)cls)->tp_mro;
+    for (Py_ssize_t i = PyTuple_GET_SIZE(mro) - 1; i >= 0; i--) {
+        PyTypeObject *base = (PyTypeObject *)PyTuple_GET_ITEM(mro, i);
+        if (!PyType_HasFeature(base, Py_TPFLAGS_HEAPTYPE)) continue;
+
+        /* Alternating names and values. Changes to `out` may run any code, so
+         * they have to wait until `tp_dict` is no longer being read. */
+        PyObject *found = PyList_New(0);
+        if (found == NULL) goto error;
+
+        int status = 0;
+        bool may_replace = PyDict_GET_SIZE(out) != 0;
+        PyObject *name, *val;
+        Py_ssize_t pos = 0;
+        PyObject *tp_dict = MS_GET_TYPE_DICT(base);
+        Py_BEGIN_CRITICAL_SECTION(tp_dict);
+        while (status == 0 && PyDict_Next(tp_dict, &pos, &name, &val)) {
+            if (may_replace || ms_is_computed_field(mod, val)) {
+                status = PyList_Append(found, name);
+                if (status == 0) status = PyList_Append(found, val);
+            }
+        }
+        Py_END_CRITICAL_SECTION();
+        MS_RELEASE_TYPE_DICT(tp_dict);
+
+        for (Py_ssize_t j = 0; status == 0 && j < PyList_GET_SIZE(found); j += 2) {
+            name = PyList_GET_ITEM(found, j);
+            val = PyList_GET_ITEM(found, j + 1);
+            if (!ms_is_computed_field(mod, val)) {
+                /* Replaced by something else in a subclass */
+                status = dict_discard(out, name);
+            }
+            else if (!PyUnicode_CheckExact(name)) {
+                PyErr_SetString(PyExc_TypeError, "Computed field names must be strings");
+                status = -1;
+            }
+            else {
+                PyObject *encode_name = structmeta_inherited_computed_name(cls, base, name);
+                PyObject *item = PyTuple_Pack(2, val, encode_name);
+                status = item == NULL ? -1 : PyDict_SetItem(out, name, item);
+                Py_XDECREF(item);
+            }
+        }
+        Py_DECREF(found);
+        if (status < 0) goto error;
+    }
+    return out;
+
+error:
+    Py_DECREF(out);
+    return NULL;
+}
+
+static int
+structmeta_check_computed_name(StructMetaInfo *info, PyObject *encode_name, Py_ssize_t n) {
+    int conflict = PySequence_Contains(info->encode_fields, encode_name);
+    if (conflict < 0) return -1;
+    if (info->tag_field != NULL && PyUnicode_Compare(info->tag_field, encode_name) == 0) {
+        conflict = 1;
+    }
+    for (Py_ssize_t i = 0; i < n && !conflict; i++) {
+        PyObject *item = PyTuple_GET_ITEM(info->computed_fields, i);
+        conflict = PyUnicode_Compare(PyTuple_GET_ITEM(item, 1), encode_name) == 0;
+    }
+    if (conflict) {
+        PyErr_Format(
+            PyExc_ValueError,
+            "Computed field name %R conflicts with another field or the tag field",
+            encode_name
+        );
+        return -1;
+    }
+
+    int status = json_str_requires_escaping(encode_name);
+    if (status == 1) {
+        PyErr_Format(
+            PyExc_ValueError,
+            "Computed field names must not contain '\\', '\"', or control characters "
+            "('\\u0000' to '\\u001F') - '%U' is invalid",
+            encode_name
+        );
+        return -1;
+    }
+    return status;
+}
+
+static int
+structmeta_construct_computed_fields(
+    StructMetaInfo *info, MsgspecState *mod, PyObject *cls
+) {
+    PyObject *found = structmeta_collect_computed_fields(mod, cls);
+    if (found == NULL) return -1;
+
+    int status = -1;
+    Py_ssize_t n = PyDict_GET_SIZE(found);
+    if (n == 0) {
+        status = 0;
+        goto cleanup;
+    }
+    if (info->array_like == OPT_TRUE) {
+        PyErr_SetString(
+            PyExc_ValueError, "Cannot use computed fields with array_like=True"
+        );
+        goto cleanup;
+    }
+
+    info->computed_fields = PyTuple_New(n);
+    if (info->computed_fields == NULL) goto cleanup;
+
+    PyObject *name, *val;
+    Py_ssize_t pos = 0;
+    for (Py_ssize_t i = 0; PyDict_Next(found, &pos, &name, &val); i++) {
+        if (PyDict_GetItem(info->defaults_lk, name) != NULL) {
+            structmeta_err_field_is_computed(name);
+            goto cleanup;
+        }
+
+        PyObject *encode_name = PyTuple_GET_ITEM(val, 1);
+        if (encode_name == Py_None) {
+            if (structmeta_process_rename(info, name, NULL) < 0) goto cleanup;
+            encode_name = PyDict_GetItem(info->renamed_fields, name);
+            if (encode_name == NULL) encode_name = name;
+        }
+        PyObject *getter = PyObject_GetAttrString(PyTuple_GET_ITEM(val, 0), "fget");
+        if (getter == NULL) goto cleanup;
+        PyObject *item = PyTuple_Pack(3, name, encode_name, getter);
+        Py_DECREF(getter);
+        if (item == NULL) goto cleanup;
+        PyTuple_SET_ITEM(info->computed_fields, i, item);
+        if (structmeta_check_computed_name(info, PyTuple_GET_ITEM(item, 1), i) < 0) goto cleanup;
+    }
+    status = 0;
+
+cleanup:
+    Py_DECREF(found);
+    return status;
+}
 
 static PyObject *
 StructMeta_new_inner(
@@ -6818,6 +7019,7 @@ StructMeta_new_inner(
         .tag = NULL,
         .tag_field = NULL,
         .tag_value = NULL,
+        .computed_fields = NULL,
         .offsets = NULL,
         .nkwonly = 0,
         .n_trailing_defaults = 0,
@@ -6976,6 +7178,9 @@ StructMeta_new_inner(
     /* Fill in struct offsets */
     if (structmeta_construct_offsets(&info, mod, cls) < 0) goto cleanup;
 
+    /* Construct computed_fields */
+    if (structmeta_construct_computed_fields(&info, mod, (PyObject *)cls) < 0) goto cleanup;
+
     /* Cache access to __post_init__ (if defined). */
     cls->post_init = PyObject_GetAttr((PyObject *)cls, mod->str___post_init__);
     if (cls->post_init == NULL) {
@@ -7000,6 +7205,8 @@ StructMeta_new_inner(
     cls->struct_tag_field = info.tag_field;
     Py_XINCREF(info.tag_value);
     cls->struct_tag_value = info.tag_value;
+    Py_XINCREF(info.computed_fields);
+    cls->struct_computed_fields = info.computed_fields;
     Py_XINCREF(info.rename);
     cls->rename = info.rename;
     cls->hash_offset = info.hash_offset;
@@ -7030,6 +7237,7 @@ cleanup:
     Py_XDECREF(info.tag);
     Py_XDECREF(info.tag_field);
     Py_XDECREF(info.tag_value);
+    Py_XDECREF(info.computed_fields);
     if (!ok) {
         if (info.offsets != NULL) {
             PyMem_Free(info.offsets);
@@ -7583,6 +7791,7 @@ StructMeta_traverse(StructMetaObject *self, visitproc visit, void *arg)
     Py_VISIT(self->rename);  /* May be a function */
     Py_VISIT(self->post_init);
     Py_VISIT(self->struct_info);
+    Py_VISIT(self->struct_computed_fields);
     return PyType_Type.tp_traverse((PyObject *)self, visit, arg);
 }
 
@@ -7601,6 +7810,7 @@ StructMeta_clear(StructMetaObject *self)
     Py_CLEAR(self->rename);
     Py_CLEAR(self->post_init);
     Py_CLEAR(self->struct_info);
+    Py_CLEAR(self->struct_computed_fields);
     Py_CLEAR(self->match_args);
     if (self->struct_offsets != NULL) {
         PyMem_Free(self->struct_offsets);
@@ -8609,6 +8819,13 @@ error:
     return NULL;
 }
 
+/* Calls the getter of a computed field, see `struct_computed_fields`. Getters
+ * may run any code, so callers must own references to `item` and `obj`. */
+static MS_INLINE PyObject *
+Struct_get_computed(PyObject *item, PyObject *obj) {
+    return PyObject_CallOneArg(PyTuple_GET_ITEM(item, 2), obj);
+}
+
 static AssocList *
 AssocList_FromStruct(PyObject *obj) {
     if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
@@ -8623,9 +8840,18 @@ AssocList_FromStruct(PyObject *obj) {
     Py_ssize_t npos = nfields - PyTuple_GET_SIZE(defaults);
     bool omit_defaults = struct_type->omit_defaults == OPT_TRUE;
 
-    AssocList *out = AssocList_New(nfields + (tag_value != NULL));
+    PyObject *computed = struct_type->struct_computed_fields;
+    Py_ssize_t ncomputed = computed == NULL ? 0 : PyTuple_GET_SIZE(computed);
+
+    AssocList *out = AssocList_New(nfields + ncomputed + (tag_value != NULL));
     if (out == NULL) goto cleanup;
 
+    if (computed != NULL) {
+        out->owned = PyList_New(0);
+        if (out->owned == NULL) goto cleanup;
+        if (PyList_Append(out->owned, (PyObject *)struct_type) < 0) goto cleanup;
+        if (PyList_Append(out->owned, obj) < 0) goto cleanup;
+    }
     if (tag_value != NULL) {
         if (AssocList_Append(out, tag_field, tag_value) < 0) goto cleanup;
     }
@@ -8639,8 +8865,19 @@ AssocList_FromStruct(PyObject *obj) {
             i < npos ||
             !is_default(val, PyTuple_GET_ITEM(defaults, i - npos))
         ) {
+            if (computed != NULL && PyList_Append(out->owned, val) < 0) goto cleanup;
             if (AssocList_Append(out, key, val) < 0) goto cleanup;
         }
+    }
+    for (Py_ssize_t i = 0; i < ncomputed; i++) {
+        PyObject *item = PyTuple_GET_ITEM(computed, i);
+        PyObject *val = Struct_get_computed(item, obj);
+        if (val == NULL) goto cleanup;
+        int status = PyList_Append(out->owned, val);
+        Py_DECREF(val);
+        if (status < 0) goto cleanup;
+        if (val == UNSET) continue;
+        if (AssocList_Append(out, PyTuple_GET_ITEM(item, 1), val) < 0) goto cleanup;
     }
     ok = true;
 
@@ -8648,6 +8885,7 @@ cleanup:
     Py_LeaveRecursiveCall();
     if (!ok) {
         AssocList_Free(out);
+        return NULL;
     }
     return out;
 }
@@ -13960,6 +14198,28 @@ cleanup:
     return status;
 }
 
+/* Returns the number of fields left out for being UNSET, or -1 on error */
+static MS_NOINLINE Py_ssize_t
+mpack_encode_struct_computed(EncoderState *self, PyObject *computed, PyObject *obj) {
+    Py_ssize_t omitted = 0;
+    for (Py_ssize_t i = 0; omitted >= 0 && i < PyTuple_GET_SIZE(computed); i++) {
+        PyObject *item = PyTuple_GET_ITEM(computed, i);
+        PyObject *val = Struct_get_computed(item, obj);
+        if (val == UNSET) {
+            omitted++;
+        }
+        else if (
+            val == NULL ||
+            mpack_encode_str(self, PyTuple_GET_ITEM(item, 1)) < 0 ||
+            mpack_encode(self, val) < 0
+        ) {
+            omitted = -1;
+        }
+        Py_XDECREF(val);
+    }
+    return omitted;
+}
+
 static int
 mpack_encode_struct_object(
     EncoderState *self, StructMetaObject *struct_type, PyObject *obj
@@ -13973,10 +14233,17 @@ mpack_encode_struct_object(
     PyObject *tag_value = struct_type->struct_tag_value;
     int tagged = tag_value != NULL;
     PyObject *fields = struct_type->struct_encode_fields;
+    PyObject *computed = struct_type->struct_computed_fields;
     Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
     Py_ssize_t len = nfields + tagged;
+    if (MS_UNLIKELY(computed != NULL)) len += PyTuple_GET_SIZE(computed);
 
     if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
+    if (MS_UNLIKELY(computed != NULL)) {
+        /* A getter can replace the class of `obj`, or drop the last reference */
+        Py_INCREF(struct_type);
+        Py_INCREF(obj);
+    }
 
     Py_ssize_t header_offset = self->output_len;
     if (mpack_encode_map_header(self, len, "structs") < 0) goto cleanup;
@@ -14017,6 +14284,11 @@ mpack_encode_struct_object(
             if (mpack_encode(self, val) < 0) goto cleanup;
         }
     }
+    if (MS_UNLIKELY(computed != NULL)) {
+        Py_ssize_t omitted = mpack_encode_struct_computed(self, computed, obj);
+        if (omitted < 0) goto cleanup;
+        actual_len -= omitted;
+    }
     if (MS_UNLIKELY(actual_len != len)) {
         /* Fixup the header length after we know how many fields were
          * actually written */
@@ -14033,6 +14305,10 @@ mpack_encode_struct_object(
     }
     status = 0;
 cleanup:
+    if (MS_UNLIKELY(computed != NULL)) {
+        Py_DECREF(struct_type);
+        Py_DECREF(obj);
+    }
     Py_LeaveRecursiveCall();
     return status;
 }
@@ -15446,6 +15722,67 @@ cleanup:
     return status;
 }
 
+/* Adds the computed fields to the object that starts at `start` */
+static int
+json_encode_computed_fields(
+    EncoderState *self, PyObject *computed, PyObject *obj, Py_ssize_t start
+) {
+    if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
+    int status = -1;
+
+    /* Reopen the object, and replace the "}" */
+    self->output_len--;
+    if (self->output_len != start + 1) {
+        if (ms_write(self, ",", 1) < 0) goto cleanup;
+    }
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(computed); i++) {
+        PyObject *item = PyTuple_GET_ITEM(computed, i);
+        PyObject *val = Struct_get_computed(item, obj);
+        if (val == NULL) goto cleanup;
+        bool ok = val == UNSET || (
+            json_encode_str_noescape(self, PyTuple_GET_ITEM(item, 1)) == 0 &&
+            ms_write(self, ":", 1) == 0 &&
+            json_encode(self, val) == 0 &&
+            ms_write(self, ",", 1) == 0
+        );
+        Py_DECREF(val);
+        if (!ok) goto cleanup;
+    }
+    if (self->output_len == start + 1) {
+        if (ms_write(self, "}", 1) < 0) goto cleanup;
+    }
+    else {
+        /* Overwrite trailing comma with } */
+        *(self->output_buffer_raw + self->output_len - 1) = '}';
+    }
+    status = 0;
+cleanup:
+    Py_LeaveRecursiveCall();
+    return status;
+}
+
+/* Separate from `json_encode_struct_object` to not slow down other structs */
+static MS_NOINLINE int
+json_encode_struct_object_computed(
+    EncoderState *self, StructMetaObject *struct_type, PyObject *obj
+) {
+    if (self->order == ORDER_SORTED) {
+        return json_encode_and_free_assoclist(self, AssocList_FromStruct(obj), false);
+    }
+    Py_INCREF(struct_type);
+    Py_INCREF(obj);
+    Py_ssize_t start = self->output_len;
+    int status = json_encode_struct_object(self, struct_type, obj);
+    if (status == 0) {
+        status = json_encode_computed_fields(
+            self, struct_type->struct_computed_fields, obj, start
+        );
+    }
+    Py_DECREF(obj);
+    Py_DECREF(struct_type);
+    return status;
+}
+
 static int
 json_encode_struct(EncoderState *self, PyObject *obj)
 {
@@ -15453,6 +15790,9 @@ json_encode_struct(EncoderState *self, PyObject *obj)
 
     if (struct_type->array_like == OPT_TRUE) {
         return json_encode_struct_array(self, struct_type, obj);
+    }
+    if (MS_UNLIKELY(struct_type->struct_computed_fields != NULL)) {
+        return json_encode_struct_object_computed(self, struct_type, obj);
     }
     return json_encode_struct_object(self, struct_type, obj);
 }
@@ -17153,7 +17493,10 @@ mpack_decode_struct_map(
             }
             else {
                 /* Unknown field */
-                if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
+                if (
+                    MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE) &&
+                    !StructMeta_is_computed_field(st_type, key, key_size)
+                ) {
                     ms_error_unknown_field(key, key_size, path);
                     goto error;
                 }
@@ -19796,7 +20139,10 @@ json_decode_struct_map_inner(
         }
         else {
             /* Unknown field */
-            if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
+            if (
+                MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE) &&
+                !StructMeta_is_computed_field(st_type, key, key_size)
+            ) {
                 ms_error_unknown_field(key, key_size, path);
                 goto error;
             }
@@ -21071,6 +21417,26 @@ to_builtins_frozendict(ToBuiltinsState *self, PyObject *obj) {
 }
 #endif
 
+static MS_NOINLINE int
+to_builtins_struct_computed(
+    ToBuiltinsState *self, PyObject *computed, PyObject *obj, PyObject *out
+) {
+    int status = 0;
+    for (Py_ssize_t i = 0; status == 0 && i < PyTuple_GET_SIZE(computed); i++) {
+        PyObject *item = PyTuple_GET_ITEM(computed, i);
+        PyObject *val = Struct_get_computed(item, obj);
+        if (val == UNSET) {
+            Py_DECREF(val);
+            continue;
+        }
+        PyObject *val2 = val == NULL ? NULL : to_builtins(self, val, false);
+        status = val2 == NULL ? -1 : PyDict_SetItem(out, PyTuple_GET_ITEM(item, 1), val2);
+        Py_XDECREF(val);
+        Py_XDECREF(val2);
+    }
+    return status;
+}
+
 static PyObject *
 to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
@@ -21082,10 +21448,16 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     PyObject *tag_value = struct_type->struct_tag_value;
     PyObject *fields = struct_type->struct_encode_fields;
     PyObject *defaults = struct_type->struct_defaults;
+    PyObject *computed = struct_type->struct_computed_fields;
     Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
     Py_ssize_t npos = nfields - PyTuple_GET_SIZE(defaults);
     bool omit_defaults = struct_type->omit_defaults == OPT_TRUE;
 
+    if (MS_UNLIKELY(computed != NULL)) {
+        /* A getter can replace the class of `obj`, or drop the last reference */
+        Py_INCREF(struct_type);
+        Py_INCREF(obj);
+    }
     if (struct_type->array_like == OPT_TRUE) {
         Py_ssize_t tagged = (tag_value != NULL);
         nfields = Struct_array_like_len(obj, nfields);
@@ -21143,6 +21515,9 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
                 if (status < 0) goto cleanup;
             }
         }
+        if (MS_UNLIKELY(computed != NULL)) {
+            if (to_builtins_struct_computed(self, computed, obj, out) < 0) goto cleanup;
+        }
         if (MS_UNLIKELY(self->order == ORDER_SORTED)) {
             sort_dict_inplace(&out);
         }
@@ -21150,6 +21525,10 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     ok = true;
 
 cleanup:
+    if (MS_UNLIKELY(computed != NULL)) {
+        Py_DECREF(struct_type);
+        Py_DECREF(obj);
+    }
     Py_LeaveRecursiveCall();
     if (!ok) {
         Py_CLEAR(out);
@@ -22719,7 +23098,10 @@ convert_dict_to_struct(
             }
             else {
                 /* Unknown field */
-                if (MS_UNLIKELY(struct_type->forbid_unknown_fields == OPT_TRUE)) {
+                if (
+                    MS_UNLIKELY(struct_type->forbid_unknown_fields == OPT_TRUE) &&
+                    !StructMeta_is_computed_field(struct_type, key, key_size)
+                ) {
                     ms_error_unknown_field(key, key_size, path);
                     goto error;
                 }
@@ -23660,6 +24042,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->get_typeddict_info);
     Py_CLEAR(st->get_dataclass_info);
     Py_CLEAR(st->rebuild);
+    Py_CLEAR(st->ComputedFieldType);
     Py_CLEAR(st->types_uniontype);
     Py_CLEAR(st->convert_generic_alias);
 #if PY312_PLUS
@@ -23735,6 +24118,7 @@ msgspec_traverse(PyObject *m, visitproc visit, void *arg)
     Py_VISIT(st->get_typeddict_info);
     Py_VISIT(st->get_dataclass_info);
     Py_VISIT(st->rebuild);
+    Py_VISIT(st->ComputedFieldType);
     Py_VISIT(st->types_uniontype);
     Py_VISIT(st->convert_generic_alias);
 #if PY312_PLUS
@@ -23939,6 +24323,7 @@ PyInit__core(void)
     SET_REF(typing_annotated_alias, "_AnnotatedAlias");
     SET_REF(rebuild, "rebuild");
     SET_REF(convert_generic_alias, "convert_generic_alias");
+    SET_REF(ComputedFieldType, "computed_field");
 
     IMPORT_TEMP_MODULE("types");
     SET_REF(types_uniontype, "UnionType");

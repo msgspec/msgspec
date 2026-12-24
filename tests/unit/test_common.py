@@ -5869,6 +5869,16 @@ class TestOrder:
         sol = proto.encode({"x": -1, "z": 10})
         assert res == sol
 
+    def test_order_struct_unset_attribute(self, proto):
+        class Ex(Struct):
+            x: int
+            y: int
+
+        msg = Ex(1, 2)
+        del msg.y
+        with pytest.raises(AttributeError, match="Struct field 'y' is unset"):
+            proto.encode(msg, order="sorted")
+
     def test_order_struct_omit_defaults(self, proto):
         class Ex(Struct, omit_defaults=True):
             z: int = 0
