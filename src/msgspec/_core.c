@@ -600,38 +600,48 @@ ms_check_valid_utf8(const unsigned char *buf, Py_ssize_t size) {
         unsigned char c = buf[i];
         if (c < 0x80) {
             i++;
+            while (i + 8 <= size) {
+                uint64_t word;
+                memcpy(&word, buf + i, 8);
+                if (word & 0x8080808080808080ULL) break;
+                i += 8;
+            }
             continue;
         }
-        uint32_t cp;
-        int extra;
-        if ((c & 0xE0) == 0xC0) {
-            if (c < 0xC2) goto invalid;
-            cp = c & 0x1F;
-            extra = 1;
+        else if (c < 0xE0) {
+            /* 2-byte sequence: 0xC2..0xDF, 0x80..0xBF */
+            if (c < 0xC2 || i + 1 >= size ||
+                (buf[i + 1] & 0xC0) != 0x80) {
+                goto invalid;
+            }
+            i += 2;
         }
-        else if ((c & 0xF0) == 0xE0) {
-            cp = c & 0x0F;
-            extra = 2;
-        }
-        else if ((c & 0xF8) == 0xF0) {
-            if (c > 0xF4) goto invalid;
-            cp = c & 0x07;
-            extra = 3;
+        else if (c < 0xF0) {
+            /* 3-byte sequence: 0xE0..0xEF, 0x80..0xBF, 0x80..0xBF */
+            if (i + 2 >= size) goto invalid;
+            unsigned char c1 = buf[i + 1];
+            unsigned char c2 = buf[i + 2];
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) goto invalid;
+            if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) {
+                goto invalid;
+            }
+            i += 3;
         }
         else {
-            goto invalid;
+            /* 4-byte sequence: 0xF0..0xF4, 0x80..0xBF x3 */
+            if (c > 0xF4 || i + 3 >= size) goto invalid;
+            unsigned char c1 = buf[i + 1];
+            unsigned char c2 = buf[i + 2];
+            unsigned char c3 = buf[i + 3];
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 ||
+                (c3 & 0xC0) != 0x80) {
+                goto invalid;
+            }
+            if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) {
+                goto invalid;
+            }
+            i += 4;
         }
-        if (i + extra >= size) goto invalid;
-        for (int k = 1; k <= extra; k++) {
-            unsigned char cc = buf[i + k];
-            if ((cc & 0xC0) != 0x80) goto invalid;
-            cp = (cp << 6) | (cc & 0x3F);
-        }
-        if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
-            cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-            goto invalid;
-        }
-        i += extra + 1;
     }
     return 0;
 
@@ -641,6 +651,17 @@ invalid:
         "Invalid UTF-8 encoded string"
     );
     return -1;
+}
+
+/* Unknown object keys and keys only compared against field names are raw
+ * views; validate them when skipped. Matched field names are already valid
+ * UTF-8, and decoded values validate their own input. */
+static MS_INLINE int
+json_check_skipped_key_utf8(const char *key, Py_ssize_t size, bool is_ascii) {
+    if (MS_UNLIKELY(!is_ascii)) {
+        return ms_check_valid_utf8((const unsigned char *)key, size);
+    }
+    return 0;
 }
 
 static int
@@ -17973,10 +17994,6 @@ top:
     }
     else if (c == '"') {
         if (json_scratch_extend(self, start, self->input_pos - start) < 0) return -1;
-        if (!*is_ascii &&
-            ms_check_valid_utf8((unsigned char *)self->scratch, self->scratch_len) < 0) {
-            return -1;
-        }
         self->input_pos++;
         *out = (char *)(self->scratch);
         return self->scratch_len;
@@ -18070,7 +18087,6 @@ parse_unicode_end:
 
     if (MS_LIKELY(*self->input_pos == '"')) {
         Py_ssize_t size = self->input_pos - start;
-        if (ms_check_valid_utf8(start, size) < 0) return -1;
         self->input_pos++;
         *out = (char *)start;
         return size;
@@ -18087,27 +18103,11 @@ json_skip_string(JSONDecoderState *self) {
     bool non_ascii = false;
 
 scan_fragment:
-    /* Detect non-ASCII in the initial scan, without rescanning ASCII strings. */
-    if (!non_ascii) {
-        while (self->input_end - self->input_pos >= 8) {
-            repeat8(parse_ascii_pre);
-            self->input_pos += 8;
-            continue;
-            repeat8(parse_ascii_post);
-        }
-        while (true) {
-            if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
-            if (MS_UNLIKELY(char_is_special_or_nonascii(*self->input_pos))) break;
-            self->input_pos++;
-        }
-    parse_ascii_end:
-        OPT_FORCE_RELOAD(*self->input_pos);
-        if (MS_LIKELY((*self->input_pos & 0x80) == 0)) goto parse_unicode_end;
-        non_ascii = true;
-    }
-
-    /* Loop until `"` or `\` */
+    /* Loop until `"` or `\`, recording whether any byte is non-ASCII. */
     while (self->input_end - self->input_pos >= 8) {
+        uint64_t word;
+        memcpy(&word, self->input_pos, 8);
+        if (MS_UNLIKELY(word & 0x8080808080808080ULL)) non_ascii = true;
         repeat8(parse_unicode_pre);
         self->input_pos += 8;
         continue;
@@ -18115,7 +18115,9 @@ scan_fragment:
     }
     while (true) {
         if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
-        if (MS_UNLIKELY(char_is_special(*self->input_pos))) break;
+        unsigned char c = *self->input_pos;
+        if (MS_UNLIKELY(char_is_special(c))) break;
+        if (MS_UNLIKELY(c & 0x80)) non_ascii = true;
         self->input_pos++;
     }
 
@@ -19263,6 +19265,7 @@ json_decode_typeddict(
     unsigned char c;
     char *key = NULL;
     bool first = true;
+    bool is_ascii = true;
     Py_ssize_t key_size, nrequired = 0, pos = 0;
     TypedDictInfo *info = TypeNode_get_typeddict_info(type);
     if (TypedDictInfo_check_initialized(info) < 0) return NULL;
@@ -19296,7 +19299,7 @@ json_decode_typeddict(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -19341,6 +19344,7 @@ json_decode_typeddict(
         }
         else {
             /* Skip unknown fields */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (json_skip(self) < 0) goto error;
         }
     }
@@ -19365,6 +19369,7 @@ json_decode_dataclass(
     unsigned char c;
     char *key = NULL;
     bool first = true;
+    bool is_ascii = true;
     Py_ssize_t key_size, pos = 0;
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
 
@@ -19403,7 +19408,7 @@ json_decode_dataclass(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -19438,6 +19443,7 @@ json_decode_dataclass(
         }
         else {
             /* Skip unknown fields */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (json_skip(self) < 0) goto error;
         }
     }
@@ -19461,6 +19467,7 @@ json_decode_struct_map_inner(
     unsigned char c;
     char *key = NULL;
     bool first = starting_index == 0;
+    bool is_ascii = true;
     StructMetaObject *st_type = info->class;
     PathNode field_path = {path, 0, (PyObject *)st_type};
 
@@ -19493,7 +19500,7 @@ json_decode_struct_map_inner(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -19533,6 +19540,7 @@ json_decode_struct_map_inner(
         }
         else {
             /* Unknown field */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
                 ms_error_unknown_field(key, key_size, path);
                 goto error;
@@ -19600,8 +19608,8 @@ json_decode_struct_union(
         /* Parse a string key */
         Py_ssize_t key_size;
         char *key = NULL;
+        bool is_ascii = true;
         if (c == '"') {
-            bool is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) return NULL;
         }
@@ -19637,6 +19645,7 @@ json_decode_struct_union(
             return json_decode_struct_map_inner(self, info, path, i == 0 ? 1 : 0);
         }
         else {
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) return NULL;
             if (json_skip(self) < 0) return NULL;
         }
     }

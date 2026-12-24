@@ -578,6 +578,62 @@ class TestDecoderMisc:
         buf = b'{"y": "caf\xc3\xa9", "x": 1}'
         assert msgspec.json.decode(buf, type=S).x == 1
 
+    @pytest.mark.parametrize("kind", ["typeddict", "dataclass"])
+    def test_decode_invalid_utf8_in_skipped_key(self, kind):
+        if kind == "typeddict":
+
+            class Obj(TypedDict):
+                x: int
+        else:
+
+            @dataclass
+            class Obj:
+                x: int
+
+        for buf in (b'{"k\xff": 1, "x": 1}', b'{"k\\n\xff": 1, "x": 1}'):
+            with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+                msgspec.json.decode(buf, type=Obj)
+
+    def test_decode_invalid_utf8_in_skipped_union_key(self):
+        class A(msgspec.Struct, tag=True):
+            x: int
+
+        class B(msgspec.Struct, tag=True):
+            x: int
+
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(b'{"k\xff": 1, "type": "A", "x": 1}', type=Union[A, B])
+
+    def test_decode_invalid_utf8_in_forbidden_unknown_key(self):
+        class S(msgspec.Struct, forbid_unknown_fields=True):
+            x: int
+
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(b'{"k\xff": 1, "x": 1}', type=S)
+
+    @pytest.mark.parametrize(
+        "target, expected",
+        [
+            (uuid.UUID, r"Invalid UUID - at `\$\.x`"),
+            (datetime.datetime, r"Invalid RFC3339 encoded datetime - at `\$\.x`"),
+            (bytes, r"Invalid base64 encoded string - at `\$\.x`"),
+            (int, r"Expected `int`, got `str` - at `\$\.x`"),
+        ],
+    )
+    def test_decode_invalid_utf8_non_str_preserves_validation_error(
+        self, target, expected
+    ):
+        S = msgspec.defstruct("S", [("x", target)])
+
+        with pytest.raises(msgspec.ValidationError, match=expected):
+            msgspec.json.decode(b'{"x": "\xff"}', type=S)
+
+    def test_decode_invalid_utf8_non_str_dict_key_preserves_validation_error(self):
+        with pytest.raises(
+            msgspec.ValidationError, match=r"Expected `int`, got `str` - at `key`"
+        ):
+            msgspec.json.decode(b'{"\xff": 1}', type=dict[int, int])
+
     def test_decode_valid_escaped_utf8_in_skipped_field(self):
         class S(msgspec.Struct):
             x: int
