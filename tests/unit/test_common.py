@@ -3915,14 +3915,15 @@ class TestDataclass:
         class Ex:
             a: int
             b: ClassVar[int] = 2
-            c: InitVar[int] = 3
-            d: int = 4
+            c: ClassVar[int] = 3
+            d: InitVar[int] = 4
+            e: int = 5
 
             def __getattr__(self, key):
                 raise AttributeError(key)
 
         msg = proto.encode(Ex(a=1))
-        assert msg == proto.encode({"a": 1, "d": 4})
+        assert msg == proto.encode({"a": 1, "e": 5})
 
     def test_encode_dataclass_extra_fields_ignored(self, proto):
         @dataclass
@@ -3979,12 +3980,12 @@ class TestDataclass:
 
     def test_encode_dataclass_ducktyped_unknown_field_kind(self, proto):
         class Ex:
-            __dataclass_fields__ = {"a": None}
+            __dataclass_fields__ = {"a": None, "b": field()}
 
             def __getattr__(self, key):
                 return key
 
-        assert proto.encode(Ex()) == proto.encode({"a": "a"})
+        assert proto.encode(Ex()) == proto.encode({"a": "a", "b": "b"})
 
     def test_encode_non_dataclass_skips_instance_getattr(self, proto):
         calls = []

@@ -9821,6 +9821,7 @@ typedef struct {
     PyObject *obj;
     PyObject *fields;
     PyObject *dict;
+    MsgspecState *mod;
     PyObject *field_kind;
     Py_ssize_t fields_pos;
     Py_ssize_t dict_pos;
@@ -9838,6 +9839,12 @@ ms_type_lookup_ref(PyTypeObject *type, PyObject *name) {
     return out;
 #endif
 }
+
+#if PY313_PLUS
+#define ms_get_optional_attr PyObject_GetOptionalAttr
+#else
+#define ms_get_optional_attr _PyObject_LookupAttr
+#endif
 
 static PyObject *
 ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
@@ -9882,6 +9889,9 @@ dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
             iter->fastpath = true;
         }
     }
+    else {
+        iter->mod = msgspec_get_global_state();
+    }
     return true;
 }
 
@@ -9895,37 +9905,29 @@ dataclass_iter_cleanup(DataclassIter *iter) {
  * rather than a field, 0 if not, or -1 with an exception set. */
 static int
 dataclass_is_pseudo_field(DataclassIter *iter, PyObject *field) {
-    MsgspecState *mod = msgspec_get_global_state();
-    PyObject *name = NULL;
-    PyObject *kind = PyObject_GetAttr(field, mod->str__field_type);
-    if (kind != NULL) {
-        /* Regular fields share one kind, its name is only checked once */
-        if (kind == iter->field_kind) {
-            Py_DECREF(kind);
-            return 0;
-        }
-        name = PyObject_GetAttr(kind, mod->str_name);
+    MsgspecState *mod = iter->mod;
+    PyObject *kind, *name;
+    /* Entries of dataclass-like objects may lack these attributes */
+    int out = ms_get_optional_attr(field, mod->str__field_type, &kind);
+    if (out <= 0) return out;
+    /* Regular fields share one kind, its name is only checked once */
+    if (kind == iter->field_kind) {
+        Py_DECREF(kind);
+        return 0;
     }
-
-    int out = -1;
-    if (name != NULL) {
+    out = ms_get_optional_attr(kind, mod->str_name, &name);
+    if (out > 0) {
         out = PyUnicode_Check(name) && (
             PyUnicode_CompareWithASCIIString(name, "_FIELD_CLASSVAR") == 0 ||
             PyUnicode_CompareWithASCIIString(name, "_FIELD_INITVAR") == 0
         );
         Py_DECREF(name);
     }
-    else if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
-        /* Entries of dataclass-like objects may lack these attributes */
-        PyErr_Clear();
-        out = 0;
-    }
-
     if (out == 0) {
         Py_XSETREF(iter->field_kind, kind);
     }
     else {
-        Py_XDECREF(kind);
+        Py_DECREF(kind);
     }
     return out;
 }
