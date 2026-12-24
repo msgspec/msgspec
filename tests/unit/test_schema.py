@@ -2231,3 +2231,14 @@ def test_docstring_schema_does_not_import_inspect():
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_invalid_type_for_decode_ignored_with_validate_for_decode_false():
+    with pytest.raises(TypeError):
+        msgspec.json.schema(str | bytes)
+
+    with pytest.raises(TypeError):
+        msgspec.json.schema_components([str | bytes])
+
+    msgspec.json.schema(str | bytes, validate_for_decode=False)
+    msgspec.json.schema_components([str | bytes], validate_for_decode=False)

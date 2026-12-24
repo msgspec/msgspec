@@ -17,6 +17,7 @@ def schema(
     *,
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
     ref_template: str = _REF_TEMPLATE,
+    validate_for_decode: bool = True,
 ) -> dict[str, Any]:
     """Generate a JSON Schema for a given type.
 
@@ -41,6 +42,11 @@ def schema(
         somewhere other than a top-level ``"$defs"`` field. For example, you
         might use ``ref_template="#/components/{name}"`` if generating an
         OpenAPI schema.
+    validate_for_decode: bool
+        Whether to validate that 'type' is supported by the JSON encoder. Note
+        that this only validates support statically, so false negatives are
+        possible; 'dec_hook' and other runtime behaviour can change whether
+        a type actually decodes
 
     Returns
     -------
@@ -55,6 +61,7 @@ def schema(
         (type,),
         schema_hook=schema_hook,
         ref_template=ref_template,
+        validate_for_decode=validate_for_decode,
     )
     if components:
         out["$defs"] = components
@@ -66,6 +73,7 @@ def schema_components(
     *,
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
     ref_template: str = _REF_TEMPLATE,
+    validate_for_decode: bool = True,
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
     """Generate JSON Schemas for one or more types.
 
@@ -87,6 +95,11 @@ def schema_components(
         somewhere other than a top-level ``"$defs"`` field. For example, you
         might use ``ref_template="#/components/{name}"`` if generating an
         OpenAPI schema.
+    validate_for_decode: bool
+        Whether to validate that 'typse' are supported by the JSON encoder.
+        Note that this only validates support statically, so false negatives are
+        possible; 'dec_hook' and other runtime behaviour can change whether
+        a type actually decodes
 
     Returns
     -------
@@ -100,7 +113,9 @@ def schema_components(
     --------
     schema
     """
-    type_infos = mi.multi_type_info(types)
+    type_infos = mi.multi_type_info(
+        types, validate_for_decode="json" if validate_for_decode is True else False
+    )
 
     component_types = _collect_component_types(type_infos)
 

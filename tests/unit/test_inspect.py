@@ -1062,3 +1062,27 @@ def test_is_struct_type_runtime():
     assert mi.is_struct_type(Custom)
     assert not mi.is_struct_type(NotStruct)
     assert not mi.is_struct_type(object)
+
+
+def test_invalid_type_raises():
+    with pytest.raises(TypeError):
+        mi.type_info(str | bytes)
+
+    with pytest.raises(TypeError):
+        mi.multi_type_info([str | bytes])
+
+
+@pytest.mark.parametrize("validate_for_decode", ["msgpack", "json"])
+def test_invalid_type_raises_validate_for_decode_explicit(
+    validate_for_decode: Literal["msgpack", "json"],
+):
+    with pytest.raises(TypeError):
+        mi.type_info(str | bytes, validate_for_decode=validate_for_decode)
+
+    with pytest.raises(TypeError):
+        mi.multi_type_info([str | bytes], validate_for_decode=validate_for_decode)
+
+
+def test_invalid_type_for_decode_ignores_with_validate_for_decode_false():
+    mi.type_info(str | bytes, validate_for_decode=False)
+    mi.multi_type_info([str | bytes], validate_for_decode=False)
