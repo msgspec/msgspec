@@ -312,6 +312,54 @@ Importing ``ClassVar`` or ``typing`` under an aliased name (e.g. ``import
 typing as typ`` or ``from typing import ClassVar as CV``) will not be properly
 detected.
 
+.. _computed-fields:
+
+Computed Fields
+---------------
+
+A value that's calculated from other fields can be included when encoding by
+decorating a method with `msgspec.computed_field`. The method is read like a
+`property`, and runs every time it's accessed or the struct is encoded.
+
+.. code-block:: python
+
+   >>> import msgspec
+
+   >>> class Rectangle(msgspec.Struct):
+   ...     width: int
+   ...     height: int
+   ...
+   ...     @msgspec.computed_field
+   ...     def area(self) -> int:
+   ...         return self.width * self.height
+
+   >>> rect = Rectangle(2, 3)
+
+   >>> rect.area
+   6
+
+   >>> msgspec.json.encode(rect)
+   b'{"width":2,"height":3,"area":6}'
+
+When decoding, any value for a computed field in the message is ignored, even if
+``forbid_unknown_fields=True`` is set, so a struct can decode the messages it
+encodes.
+
+.. code-block:: python
+
+   >>> msgspec.json.decode(b'{"width":2,"height":3,"area":100}', type=Rectangle)
+   Rectangle(width=2, height=3)
+
+Some additional notes:
+
+- Computed fields are encoded after all other fields, unless ``order="sorted"``
+  is used.
+- The ``rename`` option of the struct that defines a computed field applies to it.
+- Returning `msgspec.UNSET` omits the field from the message.
+- Structs with ``array_like=True`` can't have computed fields.
+- Computed fields aren't included in the output of ``repr``,
+  `msgspec.structs.asdict`, `msgspec.json.schema`, or `msgspec.inspect.type_info`.
+
 Type Validation
 ---------------
 

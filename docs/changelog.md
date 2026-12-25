@@ -12,6 +12,9 @@
   plain attribute assignment in `__post_init__` when decoding or converting
   `array_like` structs, converting with `from_attributes=True`, and
   `msgspec.structs.replace` ({pr}`1392`).
+- Add {class}`msgspec.computed_field`, for `Struct` properties that are included
+  when encoding ({issue}`573`).
+- Fix a crash when encoding a struct with a missing attribute with `order="sorted"`.
 
 ## Version 0.23.0 (2026-11-28)
 

@@ -84,6 +84,30 @@ def check_struct_field() -> None:
     msgspec.field(default=1, default_factory=int)  # type: ignore[call-overload]  # pyright: ignore[reportCallIssue]  # pyrefly: ignore[no-matching-overload]
 
 
+def check_struct_computed_field() -> None:
+    class Test(msgspec.Struct):
+        x: int
+
+        @msgspec.computed_field
+        def y(self) -> str:
+            return str(self.x)
+
+        @msgspec.computed_field
+        def z(self) -> int:
+            return self.x
+
+        @z.setter
+        def z(self, value: int) -> None:
+            self.x = value
+
+    t = Test(1)
+    assert_type(t.x, int)
+    assert_type(t.y, str)
+    assert_type(t.z, int)
+    t.z = 2
+    t.y = "2"  # type: ignore[misc]  # pyright: ignore[reportAttributeAccessIssue]  # pyrefly: ignore[read-only]
+
+
 def check_struct_kw_only() -> None:
     class Test(msgspec.Struct, kw_only=True):
         x: int
