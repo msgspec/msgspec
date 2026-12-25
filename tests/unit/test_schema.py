@@ -1893,6 +1893,25 @@ def test_object_metadata(field, constraint):
     assert msgspec.json.schema(typ) == {"type": "object", constraint: 2}
 
 
+def test_extra_json_schema_overrides_nested_constraints():
+    typ = Annotated[
+        list[Annotated[int, Meta(ge=0)]],
+        Meta(extra_json_schema={"items": {"minimum": 1}}),
+    ]
+    assert msgspec.json.schema(typ) == {
+        "type": "array",
+        "items": {"type": "integer", "minimum": 1},
+    }
+
+
+def test_extra_json_schema_replaces_nested_enum():
+    typ = Annotated[
+        list[Literal["a", "b"]],
+        Meta(extra_json_schema={"items": {"enum": ["a"]}}),
+    ]
+    assert msgspec.json.schema(typ) == {"type": "array", "items": {"enum": ["a"]}}
+
+
 def test_generic_metadata():
     typ = Annotated[
         int,
