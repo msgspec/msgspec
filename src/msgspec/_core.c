@@ -6056,6 +6056,43 @@ structmeta_get_module_ns(MsgspecState *mod, StructMetaInfo *info) {
     return out;
 }
 
+/* Struct instances are allocated without calling `__new__` of a base class. If
+ * that `__new__` is implemented in C, the methods of its type (including
+ * `tp_traverse`) may rely on memory it sets up, so inheriting it is an error. */
+static int
+structmeta_check_inherited_new(PyTypeObject *base) {
+    for (
+        PyTypeObject *type = base->tp_base;
+        type != NULL && type != &PyBaseObject_Type;
+        type = type->tp_base
+    ) {
+        PyObject *tp_dict = MS_GET_TYPE_DICT(type);
+        if (tp_dict == NULL) {
+            PyErr_Format(
+                PyExc_TypeError, "Cannot read the attributes of base class %R", type
+            );
+            return -1;
+        }
+        PyObject *func = PyDict_GetItemString(tp_dict, "__new__");
+        /* `__new__` of a type implemented in C is bound to that type */
+        bool is_builtin = (
+            func != NULL
+            && PyCFunction_Check(func)
+            && PyCFunction_GET_SELF(func) == (PyObject *)type
+        );
+        MS_RELEASE_TYPE_DICT(tp_dict);
+        if (is_builtin) {
+            PyErr_Format(
+                PyExc_TypeError,
+                "Struct base classes cannot inherit __new__ from %R",
+                type
+            );
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int
 structmeta_collect_base(StructMetaInfo *info, MsgspecState *mod, PyObject *base) {
     if (!PyType_Check(base)) {
@@ -6109,7 +6146,7 @@ structmeta_collect_base(StructMetaInfo *info, MsgspecState *mod, PyObject *base)
             }
         }
         MS_RELEASE_TYPE_DICT(tp_dict);
-        return 0;
+        return structmeta_check_inherited_new((PyTypeObject *)base);
     }
 
     StructMetaObject *st_type = (StructMetaObject *)base;

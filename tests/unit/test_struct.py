@@ -7,6 +7,7 @@ import pickle
 import sys
 import textwrap
 import weakref
+from collections import OrderedDict
 from contextlib import contextmanager
 from inspect import Parameter, Signature
 from types import SimpleNamespace
@@ -263,6 +264,44 @@ class TestMixins:
 
             class Test(Struct, Exception):
                 pass
+
+    @pytest.mark.parametrize("builtin", [dict, OrderedDict, Exception])
+    def test_mixin_forbids_inherited_builtin_new(self, builtin):
+        class Mixin(builtin):
+            pass
+
+        with pytest.raises(TypeError, match="cannot inherit __new__ from <class"):
+
+            class Test(Struct, Mixin):
+                pass
+
+    def test_mixin_forbids_builtin_new_behind_python_new(self):
+        class Mixin(dict):
+            def __new__(cls):
+                return super().__new__(cls)
+
+        class Child(Mixin):
+            pass
+
+        with pytest.raises(
+            TypeError, match="cannot inherit __new__ from <class 'dict'>"
+        ):
+
+            class Test(Struct, Child):
+                pass
+
+    @pytest.mark.parametrize("new", [lambda cls: None, object.__new__])
+    def test_mixin_allows_inherited_new(self, new):
+        class Mixin:
+            __new__ = new
+
+        class Child(Mixin):
+            pass
+
+        class Test(Struct, Child):
+            x: int
+
+        assert Test(1).x == 1
 
 
 def test_struct_subclass_forbids_non_types():
@@ -1021,7 +1060,8 @@ def test_struct_definition_does_not_leak_module_namespace(spelling):
     assert [ref() for ref in refs] == [None, None, None]
 
 
-def test_struct_definition_does_not_leak_non_struct_base_dict():
+@pytest.mark.parametrize("inherited", [False, True])
+def test_struct_definition_does_not_leak_non_struct_base_dict(inherited):
     """Defining a struct must not retain the type dict of a non-struct base"""
 
     class Sentinel:
@@ -1030,6 +1070,8 @@ def test_struct_definition_does_not_leak_non_struct_base_dict():
     def define_struct_type():
         sentinel = Sentinel()
         Mixin = type("Mixin", (), {"sentinel": sentinel})
+        if inherited:
+            Mixin = type("Child", (Mixin,), {})
 
         class Example(Mixin, Struct):
             x: int
