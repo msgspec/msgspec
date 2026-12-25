@@ -12,6 +12,8 @@
   plain attribute assignment in `__post_init__` when decoding or converting
   `array_like` structs, converting with `from_attributes=True`, and
   `msgspec.structs.replace` ({pr}`1392`).
+- Accept `UNSET` in `convert` for types whose annotation includes `UnsetType`,
+  instead of raising a `ValidationError` ({issue}`758`, {pr}`1395`).
 
 ## Version 0.23.0 (2026-11-28)
 
