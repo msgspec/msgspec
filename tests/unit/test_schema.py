@@ -146,6 +146,68 @@ def test_custom_schema_hook_shared_defaults(kind):
     assert msgspec.json.schema(CustomUUID, schema_hook=schema_hook) == shared
 
 
+def test_custom_defaults_enc_hook():
+    @dataclass
+    class Palette:
+        stops: tuple[complex, ...] = (1 + 2j,)
+
+    class Style(msgspec.Struct):
+        offset: complex = 3 + 4j
+        palette: Palette = msgspec.field(default_factory=Palette)
+
+    def schema_hook(cls):
+        assert cls is complex
+        return {"type": "string"}
+
+    def enc_hook(value):
+        assert isinstance(value, complex)
+        return str(value)
+
+    schema = msgspec.json.schema(Style, schema_hook=schema_hook, enc_hook=enc_hook)
+    _, components = msgspec.json.schema_components(
+        [Style], schema_hook=schema_hook, enc_hook=enc_hook
+    )
+
+    assert schema["$defs"] == components
+    assert components["Style"]["properties"]["offset"]["default"] == "(3+4j)"
+    assert components["Palette"]["properties"]["stops"]["default"] == ("(1+2j)",)
+    assert "default" not in components["Style"]["properties"]["palette"]
+
+
+@pytest.mark.parametrize("kind", ["struct", "dataclass", "namedtuple"])
+def test_nonfinite_defaults_from_enc_hook(kind):
+    class Struct(msgspec.Struct):
+        value: complex = 1j
+
+    @dataclass
+    class Dataclass:
+        value: complex = 1j
+
+    class NamedTuple(typing.NamedTuple):
+        value: complex = 1j
+
+    source = {"values": [float("nan"), float("inf"), -float("inf"), 1.5]}
+
+    def enc_hook(value):
+        assert value == 1j
+        return source
+
+    cls = {"struct": Struct, "dataclass": Dataclass, "namedtuple": NamedTuple}[kind]
+    schema = msgspec.json.schema(
+        cls, schema_hook=lambda _: {"type": "object"}, enc_hook=enc_hook
+    )
+    component = schema["$defs"][cls.__name__]
+    field = (
+        component["prefixItems"][0]
+        if kind == "namedtuple"
+        else component["properties"]["value"]
+    )
+    assert field["default"] == {"values": [None, None, None, 1.5]}
+    assert math.isnan(source["values"][0])
+    assert source["values"][1:] == [float("inf"), -float("inf"), 1.5]
+    assert msgspec.json.decode(msgspec.json.encode(schema)) == schema
+
+
 def test_none():
     assert msgspec.json.schema(None) == {"type": "null"}
 
