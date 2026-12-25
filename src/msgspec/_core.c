@@ -8507,11 +8507,91 @@ Struct_richcompare(PyObject *self, PyObject *other, int op) {
     return PyObject_RichCompare(left, right, op);
 }
 
+static bool Struct_dict_has_tracked_value(PyObject *dict);
+
+static PyObject *
+Struct_setstate(PyObject *self, PyObject *state)
+{
+    PyObject *dict_state = NULL, *slot_state = NULL;
+    if (PyDict_Check(state)) {
+        dict_state = state;
+    }
+    else if (PyTuple_Check(state) && PyTuple_GET_SIZE(state) == 2) {
+        dict_state = PyTuple_GET_ITEM(state, 0);
+        slot_state = PyTuple_GET_ITEM(state, 1);
+        if (dict_state != Py_None && !PyDict_Check(dict_state)) {
+            PyErr_SetString(PyExc_TypeError, "Struct dict state must be a dict");
+            return NULL;
+        }
+        if (slot_state != Py_None && !PyDict_Check(slot_state)) {
+            PyErr_SetString(PyExc_TypeError, "Struct slot state must be a dict");
+            return NULL;
+        }
+    }
+    else {
+        PyErr_SetString(
+            PyExc_TypeError,
+            "Struct state must be a dict or a (dict, dict) tuple"
+        );
+        return NULL;
+    }
+
+    if (dict_state != NULL && dict_state != Py_None) {
+        PyObject *dict = PyObject_GenericGetDict(self, NULL);
+        if (dict == NULL) return NULL;
+        if (PyDict_Update(dict, dict_state) < 0) {
+            Py_DECREF(dict);
+            return NULL;
+        }
+        Py_DECREF(dict);
+        if (
+            MS_OBJECT_IS_GC(self) &&
+            !MS_IS_TRACKED(self) &&
+            Struct_dict_has_tracked_value(dict_state)
+        )
+            PyObject_GC_Track(self);
+    }
+
+    if (slot_state != NULL && slot_state != Py_None) {
+        PyObject *items = PyDict_Items(slot_state);
+        if (items == NULL) return NULL;
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(items); i++) {
+            PyObject *pair = PyList_GET_ITEM(items, i);
+            PyObject *key = PyTuple_GET_ITEM(pair, 0);
+            PyObject *value = PyTuple_GET_ITEM(pair, 1);
+            if (PyObject_SetAttr(self, key, value) < 0) {
+                Py_DECREF(items);
+                return NULL;
+            }
+        }
+        Py_DECREF(items);
+    }
+
+    Py_RETURN_NONE;
+}
+
+static bool
+Struct_dict_has_tracked_value(PyObject *dict)
+{
+    Py_ssize_t pos = 0;
+    PyObject *key, *value;
+    bool has_tracked_value = false;
+    Py_BEGIN_CRITICAL_SECTION(dict);
+    while (PyDict_Next(dict, &pos, &key, &value)) {
+        if (MS_MAYBE_TRACKED(value)) {
+            has_tracked_value = true;
+            break;
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+    return has_tracked_value;
+}
+
 static PyObject *
 Struct_copy(PyObject *self, PyObject *args)
 {
     Py_ssize_t i, nfields;
-    PyObject *val, *res = NULL;
+    PyObject *val, *state = NULL, *res = NULL;
 
     res = Struct_alloc(Py_TYPE(self));
     if (res == NULL)
@@ -8525,11 +8605,30 @@ Struct_copy(PyObject *self, PyObject *args)
         Py_INCREF(val);
         Struct_set_index(res, i, val);
     }
+
+    if (((PyTypeObject *)Py_TYPE(self))->tp_dictoffset) {
+        state = PyObject_GenericGetDict(self, NULL);
+        if (state == NULL) goto error;
+        if (PyDict_GET_SIZE(state) > 0) {
+            PyObject *res_dict = PyObject_GenericGetDict(res, NULL);
+            if (res_dict == NULL) goto error;
+            int status = PyDict_Update(res_dict, state);
+            Py_DECREF(res_dict);
+            if (status < 0) goto error;
+        }
+    }
+
     /* If self is tracked, then copy is tracked */
-    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self))
+    if (
+        MS_OBJECT_IS_GC(self) &&
+        !MS_IS_TRACKED(self) &&
+        (state == NULL || !Struct_dict_has_tracked_value(state))
+    )
         PyObject_GC_UnTrack(res);
+    Py_XDECREF(state);
     return res;
 error:
+    Py_XDECREF(state);
     Py_DECREF(res);
     return NULL;
 }
@@ -8883,35 +8982,56 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
 static PyObject *
 Struct_reduce(PyObject *self, PyObject *args)
 {
-    PyObject *values = NULL, *out = NULL;
+    PyObject *values = NULL, *state = NULL, *out = NULL;
     StructMetaObject *st_type = (StructMetaObject *)(Py_TYPE(self));
     Py_ssize_t nfields = PyTuple_GET_SIZE(st_type->struct_fields);
+
+    if (((PyTypeObject *)st_type)->tp_dictoffset) {
+        state = PyObject_GenericGetDict(self, NULL);
+        if (state == NULL) goto cleanup;
+        if (PyDict_GET_SIZE(state) == 0) {
+            Py_CLEAR(state);
+        }
+    }
 
     if (st_type->nkwonly) {
         MsgspecState *mod = msgspec_get_global_state();
         values = PyDict_New();
-        if (values == NULL) return NULL;
+        if (values == NULL) goto cleanup;
         for (Py_ssize_t i = 0; i < nfields; i++) {
             PyObject *field = PyTuple_GET_ITEM(st_type->struct_fields, i);
             PyObject *val = Struct_get_index(self, i);
             if (val == NULL) goto cleanup;
             if (PyDict_SetItem(values, field, val) < 0) goto cleanup;
         }
-        out = Py_BuildValue("O(OO)", mod->rebuild, Py_TYPE(self), values);
+        if (state == NULL) {
+            out = Py_BuildValue("O(OO)", mod->rebuild, Py_TYPE(self), values);
+        }
+        else {
+            out = Py_BuildValue(
+                "O(OO)O", mod->rebuild, Py_TYPE(self), values, state
+            );
+        }
     }
     else {
         values = PyTuple_New(nfields);
-        if (values == NULL) return NULL;
+        if (values == NULL) goto cleanup;
         for (Py_ssize_t i = 0; i < nfields; i++) {
             PyObject *val = Struct_get_index(self, i);
             if (val == NULL) goto cleanup;
             Py_INCREF(val);
             PyTuple_SET_ITEM(values, i, val);
         }
-        out = PyTuple_Pack(2, Py_TYPE(self), values);
+        if (state == NULL) {
+            out = PyTuple_Pack(2, Py_TYPE(self), values);
+        }
+        else {
+            out = PyTuple_Pack(3, Py_TYPE(self), values, state);
+        }
     }
 cleanup:
-    Py_DECREF(values);
+    Py_XDECREF(state);
+    Py_XDECREF(values);
     return out;
 }
 
@@ -8985,6 +9105,7 @@ static PyMethodDef Struct_methods[] = {
     {"__copy__", Struct_copy, METH_NOARGS, "copy a struct"},
     {"__replace__", (PyCFunction) Struct_replace, METH_FASTCALL | METH_KEYWORDS, "create a new struct with replacements" },
     {"__reduce__", Struct_reduce, METH_NOARGS, "reduce a struct"},
+    {"__setstate__", Struct_setstate, METH_O, "restore a struct state"},
     {"__rich_repr__", Struct_rich_repr, METH_NOARGS, "rich repr"},
     {NULL, NULL},
 };

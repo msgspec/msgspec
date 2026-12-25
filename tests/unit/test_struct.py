@@ -830,6 +830,51 @@ def test_struct_copy():
     assert x.a == 2
 
 
+def test_struct_copy_dict_attrs():
+    x = PointDict(1, 2)
+    x.extra = []
+
+    y = copy.copy(x)
+    assert type(y) is PointDict
+    assert y.x == 1
+    assert y.y == 2
+    assert y.__dict__ == x.__dict__
+    assert y.__dict__ is not x.__dict__
+    assert y.extra is x.extra
+
+    y.other = "copy only"
+    assert "other" not in x.__dict__
+
+    z = copy.copy(PointDict(3, 4))
+    assert type(z) is PointDict
+    assert z.__dict__ == {}
+
+
+def test_struct_deepcopy_dict_attrs():
+    x = PointDict(1, 2)
+    x.extra = {"nested": [1, 2]}
+
+    y = copy.deepcopy(x)
+    assert y == x
+    assert y.__dict__ == x.__dict__
+    y.extra["nested"].append(3)
+    assert x.extra == {"nested": [1, 2]}
+
+
+@pytest.mark.parametrize("operation", ["pickle", "deepcopy"])
+def test_struct_custom_slot_state(operation):
+    x = PointWithSlotState(1)
+    x._state = {"nested": [1, 2]}
+
+    if operation == "pickle":
+        y = pickle.loads(pickle.dumps(x))
+    else:
+        y = copy.deepcopy(x)
+    assert y.x == 1
+    assert y._state == x._state
+    assert y._state is not x._state
+
+
 class FrozenPoint(Struct, frozen=True):
     x: int
     y: int
@@ -883,6 +928,31 @@ class Point(Struct):
 class PointKWOnly(Struct, kw_only=True):
     x: int
     y: int
+
+
+class PointDict(Struct, dict=True):
+    x: int
+    y: int
+
+
+class PointDictKWOnly(Struct, kw_only=True, dict=True):
+    x: int
+    y: int
+
+
+class PointDictWeakRef(Struct, dict=True, weakref=True):
+    x: int
+
+
+class SlotStateMixin:
+    __slots__ = ("_state",)
+
+
+class PointWithSlotState(Struct, SlotStateMixin):
+    x: int
+
+    def __reduce__(self):
+        return (type(self), (self.x,), (None, {"_state": self._state}))
 
 
 @pytest.mark.parametrize("default", [[], {}, set(), bytearray()])
@@ -1448,6 +1518,41 @@ def test_struct_pickle(kw_only, protocol):
     del a.x
     with pytest.raises(AttributeError, match="Struct field 'x' is unset"):
         pickle.dumps(a, protocol=protocol)
+
+
+@pytest.mark.parametrize("kw_only", [False, True])
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_struct_pickle_dict_attrs(kw_only, protocol):
+    cls = PointDictKWOnly if kw_only else PointDict
+    a = cls(x=1, y=2)
+    a.extra = {"runtime": "state"}
+
+    b = pickle.loads(pickle.dumps(a, protocol=protocol))
+    assert b == a
+    assert b.__dict__ == a.__dict__
+    assert b.extra == a.extra
+
+    c = cls(x=3, y=4)
+    assert len(c.__reduce__()) == 2
+    assert pickle.loads(pickle.dumps(c, protocol=protocol)) == c
+
+
+@pytest.mark.parametrize("operation", ["pickle", "copy", "deepcopy"])
+def test_struct_dict_attrs_cycles_are_collected(operation):
+    x = PointDictWeakRef(1)
+    x.extra = []
+    if operation == "pickle":
+        y = pickle.loads(pickle.dumps(x))
+    elif operation == "copy":
+        y = copy.copy(x)
+    else:
+        y = copy.deepcopy(x)
+
+    ref = weakref.ref(y)
+    y.extra.append(y)
+    del x, y
+    gc.collect()
+    assert ref() is None
 
 
 def test_struct_handles_missing_attributes():

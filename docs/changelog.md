@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve undeclared instance attributes (structs configured with `dict=True`)
+  in `pickle`, `copy.copy` and `copy.deepcopy` of `Struct` instances, instead
+  of silently dropping them.
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
   `float` or `Decimal` ({pr}`1420`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
