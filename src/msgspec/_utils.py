@@ -18,6 +18,17 @@ except Exception:
     except Exception:
         Required = NotRequired = None
 
+# `ReadOnly` (PEP 705) only marks a TypedDict key as read-only for type
+# checkers, it doesn't change how the value is decoded or encoded.
+try:
+    import typing_extensions as _typing_extensions
+except Exception:
+    _typing_extensions = None
+
+_READONLY = tuple(
+    {getattr(m, "ReadOnly", None) for m in (typing, _typing_extensions)} - {None}
+)
+
 
 def get_type_hints(obj):
     return _get_type_hints(obj, include_extras=True)
@@ -322,12 +333,12 @@ def get_typeddict_info(obj):
     else:
         cls = obj.__origin__
 
-    raw_hints = get_class_annotations(obj)
+    hints = get_class_annotations(obj)
 
     if hasattr(cls, "__required_keys__"):
         required = set(cls.__required_keys__)
     elif cls.__total__:
-        required = set(raw_hints)
+        required = set(hints)
     else:
         required = set()
 
@@ -336,27 +347,31 @@ def get_typeddict_info(obj):
     # `__future__.annotations` is enabled, meaning the `__required_keys__`
     # isn't correct. This code block works around this issue by amending the
     # set of required keys as needed, while also stripping off any
-    # `Required`/`NotRequired` wrappers.
-    hints = {}
-    for k, v in raw_hints.items():
-        annotation = v
-        if isinstance(v, _AnnotatedAlias):
-            v = v.__origin__
-        origin = getattr(v, "__origin__", False)
-        if origin is Required:
-            required.add(k)
-            v = v.__args__[0]
-        elif origin is NotRequired:
-            required.discard(k)
-            v = v.__args__[0]
-        else:
-            hints[k] = annotation
-            continue
-        # PEP 655 allows Annotated outside Required/NotRequired. Preserve its
-        # metadata, including any Annotated nested inside the qualifier.
-        if isinstance(annotation, _AnnotatedAlias):
-            v = typing.Annotated[(v, *annotation.__metadata__)]
-        hints[k] = v
+    # `Required`/`NotRequired`/`ReadOnly` wrappers. These qualifiers may be
+    # nested in each other (`ReadOnly[NotRequired[int]]`).
+    for k, annotation in hints.items():
+        v = annotation
+        metadata = ()
+        while isinstance(v, _GenericAlias):
+            qualifier = v
+            if isinstance(v, _AnnotatedAlias):
+                qualifier = v.__origin__
+                if not isinstance(qualifier, _GenericAlias):
+                    break
+            origin = qualifier.__origin__
+            if origin is Required:
+                required.add(k)
+            elif origin is NotRequired:
+                required.discard(k)
+            elif origin not in _READONLY:
+                break
+            if qualifier is not v:
+                # Inner Annotated metadata comes before outer metadata.
+                metadata = v.__metadata__ + metadata
+            v = qualifier.__args__[0]
+
+        if v is not annotation:
+            hints[k] = typing.Annotated[(v, *metadata)] if metadata else v
 
     # This can happen if there is a bug in the TypedDict implementation;
     # such a bug was present in Python 3.14.
