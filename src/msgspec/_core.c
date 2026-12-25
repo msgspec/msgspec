@@ -12364,12 +12364,25 @@ ms_uuid_from_16_bytes(const unsigned char *buf) {
 
     MsgspecState *mod = msgspec_get_global_state();
     PyTypeObject *uuid_type = (PyTypeObject *)(mod->UUIDType);
-    PyObject *out = uuid_type->tp_alloc(uuid_type, 0);
+    /* Use the UUID(int=...) constructor: on Python 3.16+ UUID is a C type
+     * with read-only attributes, so tp_alloc + GenericSetAttr fails. */
+    PyObject *out = NULL;
+    PyObject *args = PyTuple_New(0);
+    if (args == NULL) goto error;
+    PyObject *kwargs = PyDict_New();
+    if (kwargs == NULL) {
+        Py_DECREF(args);
+        goto error;
+    }
+    if (PyDict_SetItem(kwargs, mod->str_int, int128) < 0) {
+        Py_DECREF(kwargs);
+        Py_DECREF(args);
+        goto error;
+    }
+    out = PyObject_Call((PyObject *)uuid_type, args, kwargs);
+    Py_DECREF(args);
+    Py_DECREF(kwargs);
     if (out == NULL) goto error;
-
-    /* UUID objects are immutable, use GenericSetAttr instead of SetAttr */
-    if (PyObject_GenericSetAttr(out, mod->str_int, int128) < 0) goto error;
-    if (PyObject_GenericSetAttr(out, mod->str_is_safe, mod->uuid_safeuuid_unknown) < 0) goto error;
 
     Py_DECREF(int128);
     return out;

@@ -5088,6 +5088,10 @@ class TestUUID:
         s = "4184defa-4d1a-4497-a140-fd1ec0b22383"
         assert proto.encode(Ex(s)) == proto.encode(s)
 
+    @pytest.mark.skipif(
+        sys.version_info >= (3, 16),
+        reason="UUID objects are immutable on Python 3.16+",
+    )
     def test_encode_uuid_malformed_internals(self, proto):
         """Ensure that if some other code mutates the uuid object, we error
         nicely rather than segfaulting"""
