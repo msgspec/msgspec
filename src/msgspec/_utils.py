@@ -149,7 +149,9 @@ def _get_class_mro_and_typevar_mappings(obj):
             mapping[cls] = new_scope
 
         if issubclass(cls, typing.Generic):
-            bases = getattr(cls, "__orig_bases__", cls.__bases__)
+            # Look in the class's own namespace. `getattr` could return the
+            # `__orig_bases__` of the first parent, and skip the other parents.
+            bases = vars(cls).get("__orig_bases__", cls.__bases__)
             for b in bases:
                 inner(b, new_scope)
 
