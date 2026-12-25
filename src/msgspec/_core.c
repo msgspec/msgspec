@@ -590,6 +590,24 @@ ms_decode_utf8(const char *buf, Py_ssize_t size) {
     return out;
 }
 
+/* Like ms_get_buffer, but converts a lone-surrogate UnicodeEncodeError
+ * (from encoding a str input to UTF-8 bytes for parsing) into a
+ * DecodeError. */
+static int
+ms_get_buffer_decode(PyObject *obj, Py_buffer *view) {
+    if (ms_get_buffer(obj, view) < 0) {
+        if (PyUnicode_CheckExact(obj) && PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            PyErr_SetString(
+                msgspec_get_global_state()->DecodeError,
+                "String contains lone surrogates"
+            );
+        }
+        return -1;
+    }
+    return 0;
+}
+
 static int
 ms_decimal_format_error(void)
 {
@@ -2727,7 +2745,16 @@ static int
 AssocList_Append(AssocList *list, PyObject *key, PyObject *val) {
     Py_ssize_t key_size;
     const char* key_buf = unicode_str_and_size(key, &key_size);
-    if (key_buf == NULL) return -1;
+    if (key_buf == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            PyErr_SetString(
+                msgspec_get_global_state()->EncodeError,
+                "String contains lone surrogates"
+            );
+        }
+        return -1;
+    }
 
     list->items[list->size].key = key_buf;
     list->items[list->size].key_size = key_size;
@@ -10059,6 +10086,13 @@ AssocList_FromObject(PyObject *obj) {
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+                        PyErr_Clear();
+                        PyErr_SetString(
+                            msgspec_get_global_state()->EncodeError,
+                            "String contains lone surrogates"
+                        );
+                    }
                     err = 1;
                     break;
                 }
@@ -13484,7 +13518,15 @@ mpack_encode_str(EncoderState *self, PyObject *obj)
 {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
-    if (buf == NULL) return -1;
+    if (buf == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            PyErr_SetString(
+                self->mod->EncodeError, "String contains lone surrogates"
+            );
+        }
+        return -1;
+    }
     return mpack_encode_cstr(self, buf, len);
 }
 
@@ -13889,6 +13931,13 @@ mpack_encode_object(EncoderState *self, PyObject *obj)
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+                        PyErr_Clear();
+                        PyErr_SetString(
+                            self->mod->EncodeError,
+                            "String contains lone surrogates"
+                        );
+                    }
                     err = 1;
                     break;
                 }
@@ -14732,7 +14781,15 @@ static MS_NOINLINE int
 json_encode_str(EncoderState *self, PyObject *obj) {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
-    if (buf == NULL) return -1;
+    if (buf == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            PyErr_SetString(
+                self->mod->EncodeError, "String contains lone surrogates"
+            );
+        }
+        return -1;
+    }
     return json_encode_cstr_inline(self, buf, len);
 }
 
@@ -15291,6 +15348,13 @@ json_encode_object(EncoderState *self, PyObject *obj)
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+                        PyErr_Clear();
+                        PyErr_SetString(
+                            self->mod->EncodeError,
+                            "String contains lone surrogates"
+                        );
+                    }
                     err = 1;
                     break;
                 }
@@ -20442,7 +20506,7 @@ msgspec_json_format(PyObject *self, PyObject *args, PyObject *kwargs)
     }
 
     buffer.buf = NULL;
-    if (ms_get_buffer(buf, &buffer) >= 0) {
+    if (ms_get_buffer_decode(buf, &buffer) >= 0) {
         JSONDecoderState dec;
         EncoderState enc;
 
@@ -20538,7 +20602,7 @@ JSONDecoder_decode(JSONDecoder *self, PyObject *const *args, Py_ssize_t nargs)
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(args[0], &buffer) >= 0) {
+    if (ms_get_buffer_decode(args[0], &buffer) >= 0) {
 
         state.buffer_obj = args[0];
         state.input_start = buffer.buf;
@@ -20605,7 +20669,7 @@ JSONDecoder_decode_lines(JSONDecoder *self, PyObject *const *args, Py_ssize_t na
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(args[0], &buffer) >= 0) {
+    if (ms_get_buffer_decode(args[0], &buffer) >= 0) {
 
         state.buffer_obj = args[0];
         state.input_start = buffer.buf;
@@ -20798,7 +20862,7 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(buf, &buffer) >= 0) {
+    if (ms_get_buffer_decode(buf, &buffer) >= 0) {
         state.buffer_obj = buf;
         state.input_start = buffer.buf;
         state.input_pos = buffer.buf;
