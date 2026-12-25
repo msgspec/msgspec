@@ -323,6 +323,14 @@ class TestToBuiltins:
         res = to_builtins(in_type())
         assert res == out_type()
 
+    def test_empty_list_results_are_independent(self):
+        msg = []
+        first = to_builtins(msg)
+        second = to_builtins(msg)
+        assert first is not msg and second is not msg and first is not second
+        first.append(1)
+        assert msg == [] and second == []
+
     @pytest.mark.parametrize("in_type", [list, tuple, set, frozenset])
     def test_sequence_unsupported_item(self, in_type):
         msg = in_type([1, Bad(), 3])
@@ -363,6 +371,14 @@ class TestToBuiltins:
         msg = to_builtins({mystr("test"): 1})
         assert msg == {"test": 1}
         assert type(list(msg.keys())[0]) is str
+
+    def test_dict_str_key_refcount(self):
+        # Unlike a literal, a str built at runtime is not immortal
+        key = "".join(["k", "ey"])
+        data = {key: 1}
+        count = sys.getrefcount(key)
+        assert to_builtins(data) == {"key": 1}
+        assert sys.getrefcount(key) == count
 
     def test_dict_unsupported_key(self):
         msg = {Bad(): 1}

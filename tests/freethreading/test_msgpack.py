@@ -1,3 +1,5 @@
+import pytest
+
 import msgspec
 
 
@@ -37,3 +39,33 @@ def test_encode_list_while_nested_list_changes_and_outer_shrinks(race):
             msgspec.msgpack.decode(encoded)
 
     race(mutate, check, mutators=3)
+
+
+@pytest.mark.parametrize(
+    "operation, decoder",
+    [
+        (msgspec.json.encode, msgspec.json.decode),
+        (msgspec.msgpack.encode, msgspec.msgpack.decode),
+        (msgspec.to_builtins, None),
+    ],
+)
+def test_empty_nested_lists_while_outer_changes(race, operation, decoder):
+    inner = []
+    outer = [inner] * 64
+
+    def mutate():
+        outer.clear()
+        outer.extend([inner] * 64)
+
+    def check():
+        try:
+            result = operation(outer)
+        except RuntimeError as exc:
+            assert "changed size during encoding" in str(exc)
+        else:
+            if decoder is not None:
+                result = decoder(result)
+            assert len(result) in (0, 64)
+            assert all(item == [] for item in result)
+
+    race(mutate, check)
