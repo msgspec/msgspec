@@ -8051,7 +8051,7 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
  * which is all nfields minus any UNSET fields at the end. A decoder fills the
  * fields missing from the end of an array with their defaults, so only those
  * can be left out. An UNSET field before a set field is counted, and
- * Struct_array_like_get_index raises an error for it. */
+ * Struct_array_like_unset_error reports it. */
 static inline Py_ssize_t
 Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
     while (nfields > 0 && MS_UNLIKELY(Struct_get_index_noerror(obj, nfields - 1) == UNSET)) {
@@ -8060,24 +8060,18 @@ Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
     return nfields;
 }
 
-/* Get the value of field index of obj for an array_like encoding, for an index
- * below Struct_array_like_len. An UNSET value there raises a TypeError, so it
- * never reaches the encoder, where an enc_hook could encode a value in the
- * field's place. */
-static PyObject *
-Struct_array_like_get_index(PyObject *obj, Py_ssize_t index) {
-    PyObject *val = Struct_get_index(obj, index);
-    if (MS_UNLIKELY(val == UNSET)) {
-        StructMetaObject *cls = (StructMetaObject *)Py_TYPE(obj);
-        PyErr_Format(
-            PyExc_TypeError,
-            "Struct field %R is UNSET, but array_like structs can omit only "
-            "trailing UNSET fields",
-            PyTuple_GET_ITEM(cls->struct_fields, index)
-        );
-        return NULL;
-    }
-    return val;
+/* Raise a TypeError for an UNSET value at field index of an array_like struct
+ * of type cls, below Struct_array_like_len. The JSON and MessagePack encoders
+ * raise a TypeError for UNSET without calling enc_hook, so their loops call
+ * this only after a field fails to encode, to name the field in the error. */
+static MS_NOINLINE void
+Struct_array_like_unset_error(StructMetaObject *cls, Py_ssize_t index) {
+    PyErr_Format(
+        PyExc_TypeError,
+        "Struct field %R is UNSET, but array_like structs can omit only "
+        "trailing UNSET fields",
+        PyTuple_GET_ITEM(cls->struct_fields, index)
+    );
 }
 
 static MS_INLINE int
@@ -13968,8 +13962,11 @@ mpack_encode_struct_array(
         if (mpack_encode(self, tag_value) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_array_like_get_index(obj, i);
-        if (val == NULL || mpack_encode_inline(self, val) < 0) goto cleanup;
+        PyObject *val = Struct_get_index(obj, i);
+        if (val == NULL || mpack_encode_inline(self, val) < 0) {
+            if (val == UNSET) Struct_array_like_unset_error(struct_type, i);
+            goto cleanup;
+        }
     }
     status = 0;
 cleanup:
@@ -15450,9 +15447,12 @@ json_encode_struct_array(
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_array_like_get_index(obj, i);
+        PyObject *val = Struct_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (json_encode_inline(self, val) < 0) goto cleanup;
+        if (json_encode_inline(self, val) < 0) {
+            if (val == UNSET) Struct_array_like_unset_error(struct_type, i);
+            goto cleanup;
+        }
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
@@ -21125,8 +21125,13 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
             }
         }
         for (Py_ssize_t i = 0; i < nfields; i++) {
-            PyObject *val = Struct_array_like_get_index(obj, i);
+            PyObject *val = Struct_get_index(obj, i);
             if (val == NULL) goto cleanup;
+            /* Checked first, because builtin_types can pass UNSET through. */
+            if (MS_UNLIKELY(val == UNSET)) {
+                Struct_array_like_unset_error(struct_type, i);
+                goto cleanup;
+            }
             PyObject *val2 = to_builtins(self, val, is_key);
             if (val2 == NULL) goto cleanup;
             if (is_key) {
