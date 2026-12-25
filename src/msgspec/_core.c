@@ -4096,23 +4096,10 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
         if (temp == NULL) goto error;
         out->details[e_ind++].pointer = temp;
     }
-    if (state->array_el_obj != NULL) {
-        if (has_fixtuple) {
-            out->details[e_ind++].py_ssize_t = fixtuple_size;
-
-            for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
-                TypeNode *temp = TypeNode_Convert_inner(
-                    PyTuple_GET_ITEM(state->array_el_obj, i), state->build
-                );
-                if (temp == NULL) goto error;
-                out->details[e_ind++].pointer = temp;
-            }
-        }
-        else {
-            TypeNode *temp = TypeNode_Convert_inner(state->array_el_obj, state->build);
-            if (temp == NULL) goto error;
-            out->details[e_ind++].pointer = temp;
-        }
+    if (state->array_el_obj != NULL && !has_fixtuple) {
+        TypeNode *temp = TypeNode_Convert_inner(state->array_el_obj, state->build);
+        if (temp == NULL) goto error;
+        out->details[e_ind++].pointer = temp;
     }
     if (state->types & MS_CONSTR_INT_MIN) {
         out->details[e_ind++].i64 = state->c_int_min;
@@ -4155,6 +4142,17 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
     }
     if (state->types & MS_CONSTR_MAP_MAX_LENGTH) {
         out->details[e_ind++].py_ssize_t = state->c_map_max_length;
+    }
+    if (has_fixtuple) {
+        out->details[e_ind++].py_ssize_t = fixtuple_size;
+
+        for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
+            TypeNode *temp = TypeNode_Convert_inner(
+                PyTuple_GET_ITEM(state->array_el_obj, i), state->build
+            );
+            if (temp == NULL) goto error;
+            out->details[e_ind++].pointer = temp;
+        }
     }
     return (TypeNode *)out;
 

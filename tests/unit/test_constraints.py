@@ -843,3 +843,21 @@ class TestUnionConstraints:
         for x in [{}, [1], "x"]:
             with pytest.raises(msgspec.ValidationError):
                 dec.decode(proto.encode(Ex(x)))
+
+    def test_mix_fixed_length_tuple(self, proto):
+        class Ex(msgspec.Struct):
+            x: (
+                tuple[int, str]
+                | Annotated[int, Meta(ge=5)]
+                | Annotated[str, Meta(min_length=2)]
+                | Annotated[dict[str, int], Meta(max_length=1)]
+            )
+
+        dec = proto.Decoder(Ex)
+
+        for x in [(1, "a"), 5, "ab", {"x": 1}]:
+            assert dec.decode(proto.encode(Ex(x))).x == x
+
+        for x in [(1,), 4, "a", {"x": 1, "y": 2}]:
+            with pytest.raises(msgspec.ValidationError):
+                dec.decode(proto.encode(Ex(x)))
