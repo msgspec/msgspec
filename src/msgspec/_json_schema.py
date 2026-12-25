@@ -18,6 +18,7 @@ def schema(
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
     enc_hook: Callable[[Any], Any] | None = None,
     ref_template: str = _REF_TEMPLATE,
+    validate_for_decode: bool = True,
 ) -> dict[str, Any]:
     """Generate a JSON Schema for a given type.
 
@@ -46,6 +47,13 @@ def schema(
         somewhere other than a top-level ``"$defs"`` field. For example, you
         might use ``ref_template="#/components/{name}"`` if generating an
         OpenAPI schema.
+    validate_for_decode : bool, optional
+        Whether to validate that ``type`` is supported by the JSON decoder.
+        Raise :exc:`TypeError` otherwise. Defaults to ``True``. Set to
+        ``False`` to generate a schema for a type that can be encoded but not
+        decoded (e.g. ``str | bytes``). Note that this only validates support
+        statically, so false negatives are possible; ``dec_hook`` and other
+        runtime behaviour can change whether a type actually decodes.
 
     Returns
     -------
@@ -61,6 +69,7 @@ def schema(
         schema_hook=schema_hook,
         enc_hook=enc_hook,
         ref_template=ref_template,
+        validate_for_decode=validate_for_decode,
     )
     if components:
         out["$defs"] = components
@@ -73,6 +82,7 @@ def schema_components(
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
     enc_hook: Callable[[Any], Any] | None = None,
     ref_template: str = _REF_TEMPLATE,
+    validate_for_decode: bool = True,
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
     """Generate JSON Schemas for one or more types.
 
@@ -98,6 +108,13 @@ def schema_components(
         somewhere other than a top-level ``"$defs"`` field. For example, you
         might use ``ref_template="#/components/{name}"`` if generating an
         OpenAPI schema.
+    validate_for_decode : bool, optional
+        Whether to validate that ``types`` are supported by the JSON decoder.
+        Raise :exc:`TypeError` otherwise. Defaults to ``True``. Set to
+        ``False`` to generate schemas for types that can be encoded but not
+        decoded (e.g. ``str | bytes``). Note that this only validates support
+        statically, so false negatives are possible; ``dec_hook`` and other
+        runtime behaviour can change whether a type actually decodes.
 
     Returns
     -------
@@ -111,7 +128,9 @@ def schema_components(
     --------
     schema
     """
-    type_infos = mi.multi_type_info(types)
+    type_infos = mi.multi_type_info(
+        types, validate_for_decode="json" if validate_for_decode is True else False
+    )
 
     component_types = _collect_component_types(type_infos)
 
@@ -274,6 +293,29 @@ def _unwrap_metadata(t: mi.Type) -> mi.Type:
     return t
 
 
+def _get_union_tag_field(structs: list[mi.StructType]) -> str | None:
+    """The field that tells the object-like structs of a union apart, if any.
+
+    Mirrors the rules decoders enforce for unions of multiple structs:
+    all of them must be tagged, share one ``tag_field``, and have unique tags of
+    a single type. Unions that break these rules can only be reached when
+    decoder validation is disabled via ``validate_for_decode=False``. a
+    ``discriminator`` would misdescribe these
+    """
+    if len(structs) < 2:
+        return None
+    tags = {s.tag for s in structs}
+    tag_fields = {s.tag_field for s in structs}
+    if (
+        None in tags
+        or len(tags) != len(structs)
+        or len(tag_fields) != 1
+        or len({isinstance(tag, str) for tag in tags}) != 1
+    ):
+        return None
+    return tag_fields.pop()
+
+
 def _is_string_key_type(t: mi.Type) -> bool:
     while isinstance(t, mi.Metadata):
         t = t.type
@@ -432,31 +474,31 @@ class _SchemaGenerator:
             if t.min_length is not None:
                 schema["minProperties"] = t.min_length
         elif isinstance(t, mi.UnionType):
-            structs = {}
+            # keyed by class, so a struct that's repeated with different
+            # metadata is listed only once
+            structs_by_cls: dict[Any, mi.StructType] = {}
             other = []
             none_member = None
-            tag_field = None
             for subtype in t.types:
-                real_type = subtype
-                while isinstance(real_type, mi.Metadata):
-                    real_type = real_type.type
+                real_type = _unwrap_metadata(subtype)
                 if isinstance(real_type, mi.StructType) and not real_type.array_like:
-                    tag_field = real_type.tag_field
-                    structs[real_type.tag] = real_type
+                    structs_by_cls.setdefault(real_type.cls, real_type)
                 elif isinstance(real_type, mi.NoneType):
                     none_member = subtype
                 else:
                     other.append(subtype)
+            structs = list(structs_by_cls.values())
 
             options = [self.to_schema(a) for a in other]
+            struct_options = [self.to_schema(v) for v in structs]
 
-            if len(structs) >= 2:
+            if (tag_field := _get_union_tag_field(structs)) is not None:
                 mapping = {
-                    k: self.ref_template.format(name=self.name_map[v.cls])
-                    for k, v in structs.items()
+                    v.tag: self.ref_template.format(name=self.name_map[v.cls])
+                    for v in structs
                 }
                 struct_schema = {
-                    "anyOf": [self.to_schema(v) for v in structs.values()],
+                    "anyOf": struct_options,
                     "discriminator": {"propertyName": tag_field, "mapping": mapping},
                 }
                 if options:
@@ -468,13 +510,10 @@ class _SchemaGenerator:
                     schema["anyOf"] = [struct_schema, self.to_schema(none_member)]
                 else:
                     schema.update(struct_schema)
-            elif len(structs) == 1:
-                _, subtype = structs.popitem()
-                options.append(self.to_schema(subtype))
-                if none_member is not None:
-                    options.append(self.to_schema(none_member))
-                schema["anyOf"] = options
             else:
+                # without a common tag there's nothing to discriminate on, so we must
+                # list every struct
+                options.extend(struct_options)
                 if none_member is not None:
                     options.append(self.to_schema(none_member))
                 schema["anyOf"] = options
@@ -492,7 +531,14 @@ class _SchemaGenerator:
             # Enum member identity: aliases share a member even when their values
             # are large or unhashable.
             members = {id(member): member for member in t.cls.__members__.values()}
-            schema["enum"] = sorted(member.value for member in members.values())
+            values = [member.value for member in members.values()]
+            try:
+                schema["enum"] = sorted(values)
+            except TypeError:
+                # enums that can only be encoded may mix value types (e.g. `1`
+                # and `"b"`), which a plain 'sorted' can't order. Fall back to
+                # the same type-aware sort as used for 'Literal'.
+                schema["enum"] = list(mi._sort_literal_args(values))
         elif isinstance(t, mi.StructType):
             schema.setdefault("title", _get_class_name(t.cls))
             if doc := _get_doc(t):
