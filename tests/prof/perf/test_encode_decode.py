@@ -24,6 +24,23 @@ def test_decode_small_floats(benchmark: BenchmarkFixture, value):
     assert result == values
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1e289",
+        "1e308",
+        "1.7976931348623157e308",
+        "9.999999999999999999e307",
+        "9999999999999999999e289",
+        "1.7976931348623157e100",
+    ],
+)
+def test_decode_large_floats(benchmark: BenchmarkFixture, text):
+    data = ("[" + ",".join([text] * 65_536) + "]").encode()
+    result = benchmark(msgspec.json.decode, data)
+    assert result == [float(text)] * 65_536
+
+
 @pytest.fixture()
 def file_system_data():
     return make_filesystem_data(1000)
