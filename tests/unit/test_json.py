@@ -550,10 +550,15 @@ class TestDecoderMisc:
         "buf",
         [
             b'{"y": "\xff", "x": 1}',
+            b'{"x": 1, "y": "\xff"}',
+            b'{"y": "' + b"a" * 64 + b"\xff" + b"a" * 64 + b'", "x": 1}',
             b'{"k\xff": 1, "x": 1}',
             b'{"y": {"k": "\xff"}, "x": 1}',
             b'{"y": ["\xff"], "x": 1}',
             b'{"y": "\xc0\x80", "x": 1}',  # overlong encoding of NUL
+            b'{"y": "\xe0\x80\x80", "x": 1}',  # overlong 3-byte encoding
+            b'{"y": "\xf0\x80\x80\x80", "x": 1}',  # overlong 4-byte encoding
+            b'{"y": "\xc3a", "x": 1}',  # invalid continuation byte
             b'{"y": "\xed\xa0\x80", "x": 1}',  # surrogate code point
             b'{"y": "\xf4\x90\x80\x80", "x": 1}',  # above U+10FFFF
             b'{"y": "\xc3", "x": 1}',  # truncated multi-byte sequence
@@ -575,7 +580,7 @@ class TestDecoderMisc:
         class S(msgspec.Struct):
             x: int
 
-        buf = b'{"y": "caf\xc3\xa9", "x": 1}'
+        buf = '{"y": "é漢😀", "x": 1}'.encode()
         assert msgspec.json.decode(buf, type=S).x == 1
 
     @pytest.mark.parametrize("kind", ["typeddict", "dataclass"])
@@ -594,7 +599,11 @@ class TestDecoderMisc:
             with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
                 msgspec.json.decode(buf, type=Obj)
 
-    def test_decode_invalid_utf8_in_skipped_union_key(self):
+    @pytest.mark.parametrize(
+        "buf",
+        [b'{"k\xff": 1, "type": "A", "x": 1}', b'{"k\xff": 1, "x": 1}'],
+    )
+    def test_decode_invalid_utf8_in_skipped_union_key(self, buf):
         class A(msgspec.Struct, tag=True):
             x: int
 
@@ -602,7 +611,7 @@ class TestDecoderMisc:
             x: int
 
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
-            msgspec.json.decode(b'{"k\xff": 1, "type": "A", "x": 1}', type=Union[A, B])
+            msgspec.json.decode(buf, type=Union[A, B])
 
     def test_decode_invalid_utf8_in_forbidden_unknown_key(self):
         class S(msgspec.Struct, forbid_unknown_fields=True):
@@ -3365,6 +3374,10 @@ class TestRaw:
         with pytest.raises(msgspec.DecodeError, match="malformed"):
             msgspec.json.decode(s, type=Test)
 
+    def test_decode_raw_invalid_utf8(self):
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(b'"\xff"', type=msgspec.Raw)
+
     def test_decode_raw_is_view(self):
         s = b'   {"x": 1}   '
         r = msgspec.json.decode(s, type=msgspec.Raw)
@@ -3453,6 +3466,10 @@ class TestFormat:
 
     def test_format_str(self):
         assert msgspec.json.format("[1,     2]", indent=0) == "[1, 2]"
+
+    def test_format_invalid_utf8(self):
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.format(b'{"a": ["\xff"]}')
 
     def test_format_bad_calls(self):
         with pytest.raises(TypeError):
