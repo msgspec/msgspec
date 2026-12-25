@@ -8541,8 +8541,16 @@ Struct_copy(PyObject *self, PyObject *args)
         Struct_set_index(res, i, val);
     }
     /* If self is tracked, then copy is tracked */
-    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self))
+    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self)) {
+#ifdef Py_GIL_DISABLED
+        /* Another thread may have stored a container in self but not started
+         * tracking self yet, so check the copied values as well. */
+        for (i = 0; i < nfields; i++) {
+            if (MS_MAYBE_TRACKED(Struct_get_index_noerror(res, i))) return res;
+        }
+#endif
         PyObject_GC_UnTrack(res);
+    }
     return res;
 error:
     Py_DECREF(res);
