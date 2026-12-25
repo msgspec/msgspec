@@ -17496,7 +17496,7 @@ static PyObject *
 mpack_decode(
     DecoderState *self, TypeNode *type, PathNode *path, bool is_key
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return mpack_decode_raw(self);
     }
     PyObject *obj = mpack_decode_nocustom(self, type, path, is_key);
@@ -20012,7 +20012,7 @@ static PyObject *
 json_decode(
     JSONDecoderState *self, TypeNode *type, PathNode *path
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return json_decode_raw(self);
     }
     PyObject *obj = json_decode_nocustom(self, type, path);
@@ -22085,7 +22085,7 @@ static PyObject *
 convert_raw(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
 ) {
-    if (type->types == 0) {
+    if ((type->types & ~MS_EXTRA_FLAG) == 0) {
         Py_INCREF(obj);
         return obj;
     }
