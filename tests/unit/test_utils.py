@@ -228,6 +228,23 @@ class TestGetClassAnnotations:
 
         assert get_class_annotations(Sub2) == {"x": int, "y": float, "z": str}
 
+    def test_generic_sub12(self):
+        class Sub(Base[int]):
+            pass
+
+        class Sub2(Base2[float, str]):
+            pass
+
+        class Sub3(Sub, Sub2):
+            y: bytes
+
+        class Sub4(Sub3):
+            pass
+
+        expected = {"x": int, "a": float, "b": str, "y": bytes}
+        assert get_class_annotations(Sub3) == expected
+        assert get_class_annotations(Sub4) == expected
+
     def test_generic_invalid_parameters(self):
         class Invalid:
             @property
