@@ -511,6 +511,8 @@ typedef struct {
     PyObject *str__field_defaults;
     PyObject *str___post_init__;
     PyObject *str___dataclass_fields__;
+    PyObject *str__field_type;
+    PyObject *str_name;
     PyObject *str___attrs_attrs__;
     PyObject *str___supertype__;
 #if PY312_PLUS
@@ -9833,6 +9835,8 @@ typedef struct {
     PyObject *obj;
     PyObject *fields;
     PyObject *dict;
+    MsgspecState *mod;
+    PyObject *field_kind;
     Py_ssize_t fields_pos;
     Py_ssize_t dict_pos;
     bool fastpath;
@@ -9849,6 +9853,12 @@ ms_type_lookup_ref(PyTypeObject *type, PyObject *name) {
     return out;
 #endif
 }
+
+#if PY313_PLUS
+#define ms_get_optional_attr PyObject_GetOptionalAttr
+#else
+#define ms_get_optional_attr _PyObject_LookupAttr
+#endif
 
 static PyObject *
 ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
@@ -9869,6 +9879,7 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
 static bool
 dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
     iter->dict = NULL;
+    iter->field_kind = NULL;
 
     if (MS_UNLIKELY(!PyDict_CheckExact(fields))) {
         PyErr_Format(PyExc_RuntimeError, "%R.__dataclass_fields__ is not a dict", obj);
@@ -9895,12 +9906,47 @@ dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
             iter->fastpath = true;
         }
     }
+    else {
+        iter->mod = msgspec_get_global_state();
+    }
     return true;
 }
 
 static void
 dataclass_iter_cleanup(DataclassIter *iter) {
     Py_XDECREF(iter->dict);
+    Py_XDECREF(iter->field_kind);
+}
+
+/* Returns 1 if an entry in `__dataclass_fields__` is a `ClassVar` or `InitVar`
+ * rather than a field, 0 if not, or -1 with an exception set. */
+static int
+dataclass_is_pseudo_field(DataclassIter *iter, PyObject *field) {
+    MsgspecState *mod = iter->mod;
+    PyObject *kind, *name;
+    /* Entries of dataclass-like objects may lack these attributes */
+    int out = ms_get_optional_attr(field, mod->str__field_type, &kind);
+    if (out <= 0) return out;
+    /* Regular fields share one kind, its name is only checked once */
+    if (kind == iter->field_kind) {
+        Py_DECREF(kind);
+        return 0;
+    }
+    out = ms_get_optional_attr(kind, mod->str_name, &name);
+    if (out > 0) {
+        out = PyUnicode_Check(name) && (
+            PyUnicode_CompareWithASCIIString(name, "_FIELD_CLASSVAR") == 0 ||
+            PyUnicode_CompareWithASCIIString(name, "_FIELD_INITVAR") == 0
+        );
+        Py_DECREF(name);
+    }
+    if (out == 0) {
+        Py_XSETREF(iter->field_kind, kind);
+    }
+    else {
+        Py_DECREF(kind);
+    }
+    return out;
 }
 
 /* Returns 1 with `field_name` and `field_val` (new reference) set if a field
@@ -9911,10 +9957,10 @@ dataclass_iter_next(
     PyObject **field_name,
     PyObject **field_val
 ) {
-    PyObject *name, *key, *val;
+    PyObject *name, *field, *key, *val;
 
 next_field:
-    if (!PyDict_Next(iter->fields, &(iter->fields_pos), &name, NULL)) {
+    if (!PyDict_Next(iter->fields, &(iter->fields_pos), &name, &field)) {
         return 0;
     }
     if (MS_UNLIKELY(!PyUnicode_CheckExact(name))) goto next_field;
@@ -9965,6 +10011,10 @@ next_field:
         goto next_field;
     }
     else {
+        int is_pseudo_field = dataclass_is_pseudo_field(iter, field);
+        if (is_pseudo_field < 0) return -1;
+        if (is_pseudo_field) goto next_field;
+
         val = type->tp_getattro(iter->obj, name);
         if (val == NULL) {
             /* Preserve KeyError omission for existing dataclass-like objects. */
@@ -23647,6 +23697,8 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str__field_defaults);
     Py_CLEAR(st->str___post_init__);
     Py_CLEAR(st->str___dataclass_fields__);
+    Py_CLEAR(st->str__field_type);
+    Py_CLEAR(st->str_name);
     Py_CLEAR(st->str___attrs_attrs__);
     Py_CLEAR(st->str___supertype__);
 #if PY312_PLUS
@@ -24026,6 +24078,8 @@ PyInit__core(void)
     CACHED_STRING(str__field_defaults, "_field_defaults");
     CACHED_STRING(str___post_init__, "__post_init__");
     CACHED_STRING(str___dataclass_fields__, "__dataclass_fields__");
+    CACHED_STRING(str__field_type, "_field_type");
+    CACHED_STRING(str_name, "name");
     CACHED_STRING(str___attrs_attrs__, "__attrs_attrs__");
     CACHED_STRING(str___supertype__, "__supertype__");
 #if PY312_PLUS
