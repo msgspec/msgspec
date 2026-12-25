@@ -591,66 +591,74 @@ ms_decode_utf8(const char *buf, Py_ssize_t size) {
     return out;
 }
 
-/* Validate UTF-8 without decoding/allocating. Returns 0 if valid, -1
- * (with a DecodeError set) otherwise. */
-static int
-ms_check_valid_utf8(const unsigned char *buf, Py_ssize_t size) {
-    Py_ssize_t i = 0;
-    while (i < size) {
-        unsigned char c = buf[i];
-        if (c < 0x80) {
-            i++;
-            while (i + 8 <= size) {
-                uint64_t word;
-                memcpy(&word, buf + i, 8);
-                if (word & 0x8080808080808080ULL) break;
-                i += 8;
-            }
-            continue;
-        }
-        else if (c < 0xE0) {
-            /* 2-byte sequence: 0xC2..0xDF, 0x80..0xBF */
-            if (c < 0xC2 || i + 1 >= size ||
-                (buf[i + 1] & 0xC0) != 0x80) {
-                goto invalid;
-            }
-            i += 2;
-        }
-        else if (c < 0xF0) {
-            /* 3-byte sequence: 0xE0..0xEF, 0x80..0xBF, 0x80..0xBF */
-            if (i + 2 >= size) goto invalid;
-            unsigned char c1 = buf[i + 1];
-            unsigned char c2 = buf[i + 2];
-            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) goto invalid;
-            if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) {
-                goto invalid;
-            }
-            i += 3;
-        }
-        else {
-            /* 4-byte sequence: 0xF0..0xF4, 0x80..0xBF x3 */
-            if (c > 0xF4 || i + 3 >= size) goto invalid;
-            unsigned char c1 = buf[i + 1];
-            unsigned char c2 = buf[i + 2];
-            unsigned char c3 = buf[i + 3];
-            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 ||
-                (c3 & 0xC0) != 0x80) {
-                goto invalid;
-            }
-            if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) {
-                goto invalid;
-            }
-            i += 4;
-        }
-    }
-    return 0;
+/* UTF-8 validation as a shift-based DFA: `utf8_dfa[byte] >> state` holds the
+ * next state in its low 6 bits. States are bit offsets. Transitions that are not
+ * listed are 0, which is the reject state and is never left. */
+enum {
+    UTF8_REJECT = 0,
+    UTF8_ACCEPT = 6,
+    UTF8_NEED1 = 12, /* N more continuation bytes are expected */
+    UTF8_NEED2 = 18,
+    UTF8_NEED3 = 24,
+    UTF8_E0 = 30, /* after these bytes the range of the next one is limited */
+    UTF8_ED = 36,
+    UTF8_F0 = 42,
+    UTF8_F4 = 48
+};
+#define T(from, to) ((uint64_t)UTF8_##to << UTF8_##from)
+#define CONT (T(NEED1, ACCEPT) | T(NEED2, NEED1) | T(NEED3, NEED2))
+#define X4(x) x, x, x, x
+#define X16(x) X4(x), X4(x), X4(x), X4(x)
+static const uint64_t utf8_dfa[256] = {
+    /* 00..7F */ X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+    /* 80..8F */ X16(CONT | T(ED, NEED1) | T(F4, NEED2)),
+    /* 90..9F */ X16(CONT | T(ED, NEED1) | T(F0, NEED2)),
+    /* A0..BF */ X16(CONT | T(E0, NEED1) | T(F0, NEED2)),
+                 X16(CONT | T(E0, NEED1) | T(F0, NEED2)),
+    /* C0..C3 */ 0, 0, T(ACCEPT, NEED1), T(ACCEPT, NEED1),
+    /* C4..DF */ X4(T(ACCEPT, NEED1)), X4(T(ACCEPT, NEED1)), X4(T(ACCEPT, NEED1)),
+                 X16(T(ACCEPT, NEED1)),
+    /* E0..EF */ T(ACCEPT, E0), X4(T(ACCEPT, NEED2)), X4(T(ACCEPT, NEED2)),
+                 X4(T(ACCEPT, NEED2)), T(ACCEPT, ED), T(ACCEPT, NEED2), T(ACCEPT, NEED2),
+    /* F0..FF */ T(ACCEPT, F0), T(ACCEPT, NEED3), T(ACCEPT, NEED3), T(ACCEPT, NEED3),
+                 T(ACCEPT, F4), 0, 0, 0, X4(0), X4(0)
+};
+#undef T
+#undef CONT
+#undef X4
+#undef X16
 
-invalid:
+static int
+ms_err_invalid_utf8(void) {
     PyErr_SetString(
         msgspec_get_global_state()->DecodeError,
         "Invalid UTF-8 encoded string"
     );
     return -1;
+}
+
+/* Validate UTF-8 without decoding/allocating. Returns 0 if valid, -1
+ * (with a DecodeError set) otherwise. */
+static int
+ms_check_valid_utf8(const unsigned char *buf, Py_ssize_t size) {
+    uint64_t state = UTF8_ACCEPT;
+    Py_ssize_t i = 0;
+    while (i < size) {
+        /* Skip ASCII a word at a time */
+        if ((state & 63) == UTF8_ACCEPT && size - i >= 8) {
+            uint64_t word;
+            memcpy(&word, buf + i, 8);
+            if (!(word & 0x8080808080808080ULL)) {
+                i += 8;
+                continue;
+            }
+        }
+        state = utf8_dfa[buf[i++]] >> (state & 63);
+    }
+    return MS_LIKELY((state & 63) == UTF8_ACCEPT) ? 0 : ms_err_invalid_utf8();
 }
 
 /* Unknown object keys and keys only compared against field names are raw
@@ -18095,19 +18103,42 @@ parse_unicode_end:
     return json_decode_string_view_copy(self, out, is_ascii, start);
 }
 
+/* Validate 8-byte words that have non-ASCII bytes, up to a special character or
+ * an ASCII word. Kept out of line so that the ASCII loop stays small. */
+static MS_NOINLINE uint64_t
+json_skip_non_ascii(JSONDecoderState *self, uint64_t state) {
+    const unsigned char *p = self->input_pos;
+    while (self->input_end - p >= 8) {
+        uint64_t word;
+        memcpy(&word, p, 8);
+        if (!(word & 0x8080808080808080ULL)) break;
+        for (int j = 0; j < 8; j++) {
+            if (MS_UNLIKELY(char_is_special(*p))) goto done;
+            state = utf8_dfa[*p++] >> (state & 63);
+        }
+    }
+done:
+    self->input_pos = (unsigned char *)p;
+    return state;
+}
+
 static int
 json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
-    const unsigned char *start = self->input_pos;
-
-    bool non_ascii = false;
+    uint64_t state = UTF8_ACCEPT; /* UTF-8 DFA state, see utf8_dfa */
 
 scan_fragment:
-    /* Loop until `"` or `\`, recording whether any byte is non-ASCII. */
+    /* Loop until `"` or `\`, validating non-ASCII bytes on the way. */
     while (self->input_end - self->input_pos >= 8) {
         uint64_t word;
         memcpy(&word, self->input_pos, 8);
-        if (MS_UNLIKELY(word & 0x8080808080808080ULL)) non_ascii = true;
+        if (MS_UNLIKELY(word & 0x8080808080808080ULL)) {
+            state = json_skip_non_ascii(self, state);
+            if (self->input_end - self->input_pos < 8) break;
+            if (char_is_special(*self->input_pos)) goto parse_unicode_end;
+            /* A sequence cut short by an ASCII byte */
+            if (MS_UNLIKELY((state & 63) != UTF8_ACCEPT)) state = UTF8_REJECT;
+        }
         repeat8(parse_unicode_pre);
         self->input_pos += 8;
         continue;
@@ -18117,20 +18148,18 @@ scan_fragment:
         if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
         unsigned char c = *self->input_pos;
         if (MS_UNLIKELY(char_is_special(c))) break;
-        if (MS_UNLIKELY(c & 0x80)) non_ascii = true;
+        state = utf8_dfa[c] >> (state & 63);
         self->input_pos++;
     }
 
 parse_unicode_end:
     OPT_FORCE_RELOAD(*self->input_pos);
+    if (MS_UNLIKELY((state & 63) != UTF8_ACCEPT)) state = UTF8_REJECT;
 
     if (MS_LIKELY(*self->input_pos == '"')) {
-        /* JSON escapes consist of ASCII bytes; validate the original span. */
-        const unsigned char *end = self->input_pos;
         self->input_pos++;
-        if (MS_UNLIKELY(non_ascii)) {
-            return ms_check_valid_utf8(start, end - start);
-        }
+        /* Reported last, so that malformed JSON keeps its own error */
+        if (MS_UNLIKELY(state == UTF8_REJECT)) return ms_err_invalid_utf8();
         return 0;
     }
     else if (*self->input_pos == '\\') {

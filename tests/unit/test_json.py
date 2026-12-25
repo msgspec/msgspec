@@ -562,6 +562,8 @@ class TestDecoderMisc:
             b'{"y": "\xed\xa0\x80", "x": 1}',  # surrogate code point
             b'{"y": "\xf4\x90\x80\x80", "x": 1}',  # above U+10FFFF
             b'{"y": "\xc3", "x": 1}',  # truncated multi-byte sequence
+            b'{"y": "aaaaaaa\xc3aaaaaaaa\xa9", "x": 1}',
+            b'{"y": "\xc3\\n\xa9", "x": 1}',
             # Invalid byte after an escape (exercises the copy path that
             # decodes escapes into the scratch buffer).
             b'{"k\\n\xff": 1, "x": 1}',
@@ -576,11 +578,12 @@ class TestDecoderMisc:
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
             msgspec.json.decode(buf, type=S)
 
-    def test_decode_valid_utf8_in_skipped_field(self):
+    @pytest.mark.parametrize("offset", range(8))
+    def test_decode_valid_utf8_in_skipped_field(self, offset):
         class S(msgspec.Struct):
             x: int
 
-        buf = '{"y": "é漢😀", "x": 1}'.encode()
+        buf = b'{"y": "' + b"a" * offset + "é漢😀\\né漢😀".encode() + b'", "x": 1}'
         assert msgspec.json.decode(buf, type=S).x == 1
 
     @pytest.mark.parametrize("kind", ["typeddict", "dataclass"])
