@@ -1,14 +1,16 @@
+import array
 import datetime
 import decimal
 import enum
 import gc
+import itertools
 import math
 import sys
 import uuid
 import weakref
 from base64 import b64encode
 from collections import UserDict
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, make_dataclass
 from threading import Event
@@ -2363,6 +2365,372 @@ class TestStruct:
         res = convert(msg, self.Account, from_attributes=from_attributes)
         assert res == self.Account(first="alice", last="munro", age=91)
 
+    @pytest.mark.parametrize("mapcls", [dict, SubDict, GetItemObj])
+    def test_struct_int_keys(self, mapcls):
+        class Ex(Struct, int_keys={"x": 1, "y": 2}, rename={"z": "zed"}):
+            x: int
+            y: int = 0
+            z: int = 0
+
+        sol = Ex(1, 2, 3)
+        # Integer keys, as produced by `to_builtins` / a msgpack-like protocol
+        assert convert(mapcls({1: 1, 2: 2, "zed": 3}), Ex) == sol
+        # Field names are still accepted as an alias
+        assert convert(mapcls({"x": 1, "y": 2, "zed": 3}), Ex) == sol
+        # Mixed
+        assert convert(mapcls({1: 1, "y": 2, "zed": 3}), Ex) == sol
+        # Round trips through `to_builtins`, with both int and decimal-string keys
+        assert convert(mapcls(to_builtins(sol)), Ex) == sol
+        assert convert(mapcls(to_builtins(sol, str_keys=True)), Ex) == sol
+
+    def test_struct_int_keys_decimal_strings(self):
+        """Canonical decimal strings ("1") resolve to the int-keyed field, as
+        emitted by `to_builtins(..., str_keys=True)` / `json.encode`. Any other
+        string is matched as a field name."""
+
+        class Ex(Struct, int_keys={"x": 1, "y": -2}):
+            x: int
+            y: int = 0
+
+        assert convert({"1": 1, "-2": 2}, Ex) == Ex(1, 2)
+        # Non-canonical spellings are unknown field names, not int keys
+        assert convert({"01": 5, "x": 1}, Ex) == Ex(1)
+        assert convert({"-0": 5, "x": 1}, Ex) == Ex(1)
+        assert convert({"9223372036854775808": 5, "x": 1}, Ex) == Ex(1)
+
+    @pytest.mark.parametrize("forbid_unknown_fields", [False, True])
+    @pytest.mark.parametrize("key", [99, -1, 2**63, 2**70, -(2**70)])
+    def test_struct_int_keys_unknown_int_key(self, forbid_unknown_fields, key):
+        class Ex(
+            Struct, int_keys={"x": 1}, forbid_unknown_fields=forbid_unknown_fields
+        ):
+            x: int
+
+        msg = {1: 1, key: 2}
+        if forbid_unknown_fields:
+            with pytest.raises(ValidationError, match=f"unknown field `{key}`"):
+                convert(msg, Ex)
+        else:
+            assert convert(msg, Ex) == Ex(1)
+
+    def test_struct_int_keys_bool_key_rejected(self):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int
+
+        with pytest.raises(ValidationError, match="Expected `str` - at `key` in `\\$`"):
+            convert({True: 1}, Ex)
+
+    def test_struct_without_int_keys_rejects_int_key(self):
+        class Ex(Struct):
+            x: int
+
+        with pytest.raises(ValidationError, match="Expected `str` - at `key` in `\\$`"):
+            convert({1: 1}, Ex)
+
+    def test_struct_int_keys_from_attributes_uses_names(self):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int
+
+        assert convert(GetAttrObj(x=1), Ex, from_attributes=True) == Ex(1)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    @pytest.mark.parametrize("mapcls", [UserDict, GetItemObj])
+    def test_struct_int_keys_mapping_falls_back_to_name(self, mapcls, from_attributes):
+        class Ex(Struct, int_keys={"x": 1, "y": -2}):
+            x: int
+            y: int = 0
+
+        def conv(msg):
+            return convert(mapcls(msg), Ex, from_attributes=from_attributes)
+
+        # Non-dict mappings: the integer key is tried first, then its canonical
+        # decimal string, then the field name. `from_attributes` doesn't change
+        # this, a mapping is still a mapping.
+        assert conv({1: 1, "y": 2}) == Ex(1, 2)
+        assert conv({1: 1, -2: 2}) == Ex(1, 2)
+        assert conv({"1": 1, "-2": 2}) == Ex(1, 2)
+        assert conv({"x": 1}) == Ex(1)
+        with pytest.raises(ValidationError, match="missing required field `x`"):
+            conv({"y": 2})
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    @pytest.mark.parametrize("mapcls", [dict, SubDict, UserDict, GetItemObj])
+    def test_struct_int_keys_mapping_decimal_string_precedence(
+        self, mapcls, from_attributes
+    ):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+            y: int = 0
+
+        def conv(msg, type=Ex):
+            return convert(mapcls(msg), type, from_attributes=from_attributes)
+
+        # Neither the integer key nor its decimal string is silently ignored in
+        # favor of a default (regression test)
+        assert conv({1: 5}) == Ex(5)
+        assert conv({"1": 5}) == Ex(5)
+        # The decimal string is preferred over the field name
+        assert conv({"1": 5, "x": 6}) == Ex(5)
+        # The integer key wins over the decimal string
+        assert conv({1: 4, "1": 5, "x": 6}) == Ex(4)
+        # The order of the items doesn't matter
+        for items in itertools.permutations([(1, 4), ("1", 5), ("x", 6)]):
+            assert conv(dict(items)) == Ex(4)
+            assert conv(dict(i for i in items if i[0] != 1)) == Ex(5)
+            assert conv(dict(i for i in items if i[0] != "1")) == Ex(4)
+        # Non-canonical spellings are not int keys
+        assert conv({"01": 5}) == Ex(0)
+
+        # A required field supplied only as its integer key or decimal string
+        # is not missing
+        class Req(Struct, int_keys={"x": 1}):
+            x: int
+
+        assert conv({1: 5}, Req) == Req(5)
+        assert conv({"1": 5}, Req) == Req(5)
+
+    @pytest.mark.parametrize("key", [1, "1", "x"])
+    def test_struct_int_keys_hook_clears_input_dict(self, key):
+        class Item:
+            pass
+
+        class Ex(Struct, int_keys={"x": 1}):
+            x: list[complex]
+
+        msg = {key: [Item(), Item()]}
+        items = [weakref.ref(x) for x in msg[key]]
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert all(item() is not None for item in items)
+            return complex()
+
+        assert convert(msg, Ex, dec_hook=dec_hook) == Ex([0j, 0j])
+        assert all(item() is None for item in items)
+
+    @pytest.mark.parametrize("key", ["x", "1"])
+    def test_struct_int_keys_dict_mutated_during_priority_check(self, key):
+        """Checking a dict for a higher priority spelling of a field may call
+        the `__eq__` of another key on a hash collision, which may mutate the
+        dict. The value being converted must stay alive (regression test)."""
+
+        class Ex(Struct, int_keys={"x": 1}):
+            x: Any = None
+
+        msg = {}
+
+        class Collides:
+            def __hash__(self):
+                return hash(1)
+
+            def __eq__(self, other):
+                # Drop the only reference to the value being converted
+                msg.clear()
+                gc.collect()
+                return False
+
+        def new_list():
+            return [str(i) * 50 for i in range(200)]
+
+        msg[key] = new_list()
+        msg[Collides()] = 0
+
+        assert convert(msg, Ex) == Ex(new_list())
+        assert msg == {}
+
+    @pytest.mark.parametrize("key", [1, "1"])
+    @pytest.mark.parametrize("mapcls", [dict, UserDict, GetItemObj])
+    def test_struct_int_keys_nested_mapping_from_attributes(self, mapcls, key):
+        class Inner(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class Req(Struct, int_keys={"x": 1}):
+            x: int
+
+        class Outer(Struct):
+            inner: Inner
+            req: Req
+
+        # A mapping nested in an attribute-only object is still read by its
+        # integer keys
+        msg = GetAttrObj(inner=mapcls({key: 5}), req=mapcls({key: 6}))
+        res = convert(msg, Outer, from_attributes=True)
+        assert res == Outer(Inner(5), Req(6))
+
+    def test_struct_int_keys_from_attributes_attribute_and_item_access(self):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class Req(Struct, int_keys={"x": 1}):
+            x: int
+
+        class Row:
+            """Offers both attribute and positional item access"""
+
+            def __init__(self, **attrs):
+                self.__dict__.update(attrs)
+
+            def __getitem__(self, index):
+                return [10, 20][index]
+
+        # `Row` isn't a `collections.abc.Mapping`, so it's read by field name
+        assert convert(Row(x=7), Ex, from_attributes=True) == Ex(7)
+        assert convert(Row(x=7), Req, from_attributes=True) == Req(7)
+        # Without such an attribute the field is looked up by name alone:
+        # `Row` isn't a `collections.abc.Mapping`, so the integer key isn't
+        # read as a position. The error raised by `Row()["x"]` propagates, as
+        # it does for a struct without `int_keys`.
+        for type in (Ex, Req):
+            with pytest.raises(TypeError, match="list indices must be integers"):
+                convert(Row(), type, from_attributes=True)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    @pytest.mark.parametrize("key", [1, "1"])
+    @pytest.mark.parametrize("name", ["items", "keys", "get", "data"])
+    def test_struct_int_keys_mapping_attribute_named_like_field(
+        self, name, key, from_attributes
+    ):
+        """A mapping is read in the same order with or without
+        `from_attributes`: integer key, decimal string, field name. A method
+        or attribute of the mapping that shares a field's name (regression
+        test) doesn't shadow the field's integer key."""
+        Ex = msgspec.defstruct("Ex", [(name, int, 0)], int_keys={name: 1})
+        Req = msgspec.defstruct("Req", [(name, int)], int_keys={name: 1})
+
+        # `UserDict` has `items`, `keys`, `get` and `data` attributes
+        msg = UserDict({key: 5})
+        assert hasattr(msg, name)
+        assert convert(msg, Ex, from_attributes=from_attributes) == Ex(5)
+        assert convert(msg, Req, from_attributes=from_attributes) == Req(5)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    def test_struct_int_keys_mapping_int_key_wins_over_attribute(
+        self, from_attributes
+    ):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class AttrDict(UserDict):
+            x = 7
+
+        def conv(msg):
+            return convert(AttrDict(msg), Ex, from_attributes=from_attributes)
+
+        assert conv({1: 5}) == Ex(5)
+        assert conv({"1": 5}) == Ex(5)
+        # The field name falls back to the usual attribute-then-item lookup
+        assert conv({}) == Ex(7)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    def test_struct_int_keys_positional_getitem_uses_names(self, from_attributes):
+        """Integer keys are only looked up in `collections.abc.Mapping`
+        instances. For anything else with a `__getitem__` an integer is a
+        position, so the fields are read by name alone."""
+
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class Req(Struct, int_keys={"x": 1}):
+            x: int
+
+        def conv(obj, type=Ex):
+            return convert(obj, type, from_attributes=from_attributes)
+
+        sqlite3 = pytest.importorskip("sqlite3")
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        try:
+            row = con.execute("select 22 as x, 11 as y").fetchone()
+            other = con.execute("select 5 as a, 6 as b").fetchone()
+        finally:
+            con.close()
+
+        # Column `x` is used, not `row[1]` (column `y`)
+        assert conv(row) == Ex(22)
+        assert conv(row, Req) == Req(22)
+        # Without an `x` column `row[1]` isn't used. The error raised by the
+        # lookup by name propagates, as it does for a struct without `int_keys`.
+        arr = array.array("i", [10, 20])
+        for type in (Ex, Req):
+            with pytest.raises(IndexError):
+                conv(other, type)
+            with pytest.raises(TypeError, match="array indices must be integers"):
+                conv(arr, type)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    @pytest.mark.parametrize("bad_key", [1, "1"])
+    def test_struct_int_keys_mapping_lookup_error_propagates(
+        self, from_attributes, bad_key
+    ):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class Source(UserDict):
+            def __getitem__(self, key):
+                if key == bad_key and type(key) is type(bad_key):
+                    raise RuntimeError("could not read value")
+                return super().__getitem__(key)
+
+        # Only a missing key falls through to the next spelling, any other
+        # error raised by the lookup is propagated
+        with pytest.raises(RuntimeError, match="could not read value"):
+            convert(Source({"x": 5}), Ex, from_attributes=from_attributes)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    def test_struct_int_keys_str_only_mapping(self, from_attributes):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class StrOnly(UserDict):
+            """Rejects non-`str` keys with a `TypeError`, like `os.environ`"""
+
+            def __getitem__(self, key):
+                if not isinstance(key, str):
+                    raise TypeError(f"str expected, not {type(key).__name__}")
+                return super().__getitem__(key)
+
+        def conv(msg):
+            return convert(StrOnly(msg), Ex, from_attributes=from_attributes)
+
+        # The integer key is absent, the decimal string and name still work
+        assert conv({"x": 5}) == Ex(5)
+        assert conv({"1": 5}) == Ex(5)
+        assert conv({}) == Ex(0)
+
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    def test_struct_int_keys_unregistered_mapping_uses_names(self, from_attributes):
+        class Ex(Struct, int_keys={"x": 1}):
+            x: int = 0
+
+        class Unregistered:
+            """Mapping-like, but not a `collections.abc.Mapping`"""
+
+            def __init__(self, data):
+                self._data = data
+
+            def __getitem__(self, key):
+                return self._data[key]
+
+            def __len__(self):
+                return len(self._data)
+
+            def keys(self):
+                return self._data.keys()
+
+        def conv(msg):
+            return convert(Unregistered(msg), Ex, from_attributes=from_attributes)
+
+        assert conv({"x": 5}) == Ex(5)
+        assert conv({1: 5}) == Ex(0)
+        assert conv({"1": 5}) == Ex(0)
+        assert conv({1: 4, "1": 5, "x": 6}) == Ex(6)
+
+        # Registering the class with the ABC opts in to integer keys
+        Mapping.register(Unregistered)
+        assert conv({1: 5}) == Ex(5)
+        assert conv({"1": 5}) == Ex(5)
+
     @mapcls_from_attributes_and_array_like
     def test_struct_gc_maybe_untracked_on_decode(
         self, mapcls, from_attributes, array_like
@@ -2628,6 +2996,23 @@ class TestStructArray:
 
 
 class TestStructUnion:
+    @pytest.mark.parametrize("from_attributes", [False, True])
+    @pytest.mark.parametrize("mapcls", [dict, UserDict, GetItemObj])
+    def test_struct_union_int_keys(self, mapcls, from_attributes):
+        class A(Struct, tag=True, int_keys={"a": 1}):
+            a: int
+
+        class B(Struct, tag=True, int_keys={"b": 1}):
+            b: int
+
+        def conv(msg):
+            return convert(mapcls(msg), A | B, from_attributes=from_attributes)
+
+        assert conv({"type": "A", 1: 1}) == A(1)
+        assert conv({"type": "B", 1: 2}) == B(2)
+        assert conv({"type": "B", "1": 2}) == B(2)
+        assert conv(to_builtins(B(3))) == B(3)
+
     @pytest.mark.parametrize(
         "tag1, tag2, unknown",
         [
