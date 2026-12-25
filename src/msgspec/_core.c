@@ -3087,6 +3087,7 @@ typedef struct {
     int8_t gc;
     int8_t omit_defaults;
     int8_t forbid_unknown_fields;
+    PyGetSetDef dict_getset;  /* only set if this type overrides `__dict__` */
 } StructMetaObject;
 
 typedef struct StructInfo {
@@ -5793,6 +5794,20 @@ Struct_setattro_frozen(PyObject *self, PyObject *key, PyObject *value) {
     return -1;
 }
 
+/* Start tracking an untracked GC struct */
+static MS_INLINE void
+Struct_track(PyObject *self) {
+#ifdef Py_GIL_DISABLED
+    /* `PyObject_GC_Track` aborts if the object is already tracked, so check
+     * again with the lock held: another thread may have tracked it. */
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (!MS_IS_TRACKED(self)) PyObject_GC_Track(self);
+    Py_END_CRITICAL_SECTION();
+#else
+    PyObject_GC_Track(self);
+#endif
+}
+
 /* A struct holding only scalars may be untracked, so start tracking it once a
  * container is stored in one of its fields. */
 static MS_INLINE void
@@ -5801,17 +5816,18 @@ Struct_maybe_track(PyObject *self, PyObject *value) {
         MS_OBJECT_IS_GC(self) &&
         !MS_IS_TRACKED(self) &&
         MS_MAYBE_TRACKED(value)
-    ) {
-#ifdef Py_GIL_DISABLED
-        /* `PyObject_GC_Track` aborts if the object is already tracked, so check
-         * again with the lock held: another thread may have tracked it. */
-        Py_BEGIN_CRITICAL_SECTION(self);
-        if (!MS_IS_TRACKED(self)) PyObject_GC_Track(self);
-        Py_END_CRITICAL_SECTION();
-#else
-        PyObject_GC_Track(self);
-#endif
-    }
+    )
+        Struct_track(self);
+}
+
+/* Getter for `__dict__`. Writes to the returned dict (by `cached_property`, for
+ * example) bypass `Struct.__setattr__`, so start tracking the struct here. */
+static PyObject *
+Struct_get_dict(PyObject *self, void *closure) {
+    PyObject *out = PyObject_GenericGetDict(self, closure);
+    if (out != NULL && MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self))
+        Struct_track(self);
+    return out;
 }
 
 /* setattr for frozen=False types */
@@ -6807,6 +6823,49 @@ structmeta_construct_offsets(
 }
 
 
+static MS_INLINE PyObject *
+ms_type_lookup_ref(PyTypeObject *type, PyObject *name) {
+#if PY313_PLUS
+    return _PyType_LookupRef(type, name);
+#else
+    PyObject *out = _PyType_Lookup(type, name);
+    Py_XINCREF(out);
+    return out;
+#endif
+}
+
+/* Replace the default `__dict__` descriptor with one using `Struct_get_dict`.
+ * Descriptors defined in Python, such as properties, are left alone. */
+static int
+structmeta_override_dict_descr(StructMetaObject *cls, MsgspecState *mod) {
+    PyTypeObject *type = (PyTypeObject *)cls;
+    if (type->tp_dictoffset == 0) return 0;
+
+    int status = 0;
+    PyObject *new_descr = NULL;
+    PyObject *descr = ms_type_lookup_ref(type, mod->str___dict__);
+    if (descr == NULL || Py_TYPE(descr) != &PyGetSetDescr_Type) goto done;
+
+    PyGetSetDef *getset = ((PyGetSetDescrObject *)descr)->d_getset;
+    if (getset->get == Struct_get_dict) goto done;
+
+    status = -1;
+    cls->dict_getset = *getset;
+    cls->dict_getset.get = Struct_get_dict;
+    new_descr = PyDescr_NewGetSet(type, &cls->dict_getset);
+    if (new_descr == NULL) goto done;
+    PyObject *tp_dict = MS_GET_TYPE_DICT(type);
+    if (tp_dict == NULL) goto done;
+    status = PyDict_SetItem(tp_dict, mod->str___dict__, new_descr);
+    MS_RELEASE_TYPE_DICT(tp_dict);
+    PyType_Modified(type);
+
+done:
+    Py_XDECREF(new_descr);
+    Py_XDECREF(descr);
+    return status;
+}
+
 static PyObject *
 StructMeta_new_inner(
     PyTypeObject *type, PyObject *name, PyObject *bases, PyObject *namespace,
@@ -6961,6 +7020,8 @@ StructMeta_new_inner(
             Py_DECREF(res);
         }
     }
+
+    if (structmeta_override_dict_descr(cls, mod) < 0) goto cleanup;
 
     /* Fill in type methods */
     ((PyTypeObject *)cls)->tp_vectorcall = (vectorcallfunc)Struct_vectorcall;
@@ -9843,17 +9904,6 @@ typedef struct {
     bool fastpath;
     bool standard_getattr;
 } DataclassIter;
-
-static MS_INLINE PyObject *
-ms_type_lookup_ref(PyTypeObject *type, PyObject *name) {
-#if PY313_PLUS
-    return _PyType_LookupRef(type, name);
-#else
-    PyObject *out = _PyType_Lookup(type, name);
-    Py_XINCREF(out);
-    return out;
-#endif
-}
 
 static PyObject *
 ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {

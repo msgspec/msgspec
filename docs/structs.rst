@@ -1093,6 +1093,9 @@ reference cycles created with it may never be collected. Use
 ``super().__setattr__`` in a custom ``__setattr__`` method, and
 `msgspec.structs.force_setattr` for frozen structs.
 
+Structs with a ``__dict__`` also become tracked when it is accessed, for example
+by `functools.cached_property`.
+
 If you *are certain* that your struct types can *never* participate in a
 reference cycle, you *may* find a :ref:`performance boost
 <struct-gc-benchmark>` from setting ``gc=False`` on a struct definition. This
