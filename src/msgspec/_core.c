@@ -6961,7 +6961,7 @@ StructMeta_new_inner(
     }
     else if (
         ((PyTypeObject *)cls)->tp_setattro == Struct_setattro_frozen ||
-        ((PyTypeObject *)cls)->tp_setattro == PyObject_GenericSetAttr
+        ((PyTypeObject *)cls)->tp_setattro == PyBaseObject_Type.tp_setattro
     ) {
         /* Only set non-frozen __setattr__ if it hasn't been defined by the
          * user. All structs will inherit `Struct_setattro_default` from the
@@ -9842,7 +9842,7 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
     if (fields == NULL) return NULL;
     if (MS_LIKELY(
         PyDict_CheckExact(fields) &&
-        type->tp_getattro == PyObject_GenericGetAttr
+        type->tp_getattro == PyBaseObject_Type.tp_getattro
     )) {
         return fields;
     }
@@ -9866,8 +9866,11 @@ dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
     iter->fields_pos = 0;
     iter->dict_pos = 0;
     iter->fastpath = false;
+    /* Compare against the slots of PyBaseObject_Type rather than PyAPI_FUNC
+     * addresses: on MinGW those are linker import thunks, not the real
+     * functions in libpython. */
     iter->standard_getattr = (
-        Py_TYPE(obj)->tp_getattro == PyObject_GenericGetAttr
+        Py_TYPE(obj)->tp_getattro == PyBaseObject_Type.tp_getattro
     );
     if (iter->standard_getattr) {
         iter->dict = PyObject_GenericGetDict(obj, NULL);
