@@ -3975,6 +3975,26 @@ class TestDataclass:
         assert res == proto.encode(["hook"])
         assert calls == []
 
+    def test_encode_dataclass_fields_lookup_error_propagates(self, proto):
+        class Raises:
+            @property
+            def __dataclass_fields__(self):
+                raise ZeroDivisionError("oops")
+
+        class Missing:
+            @property
+            def __dataclass_fields__(self):
+                raise AttributeError("missing")
+
+        with pytest.raises(ZeroDivisionError, match="oops"):
+            proto.encode(Raises())
+
+        with pytest.raises(TypeError, match="unsupported"):
+            proto.encode(Missing())
+
+        res = proto.encode([Missing()], enc_hook=lambda x: "hook")
+        assert res == proto.encode(["hook"])
+
     @pytest.mark.parametrize("field", "xyz")
     def test_encode_dataclass_invalid_field_errors(self, proto, field):
         @dataclass
