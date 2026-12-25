@@ -5790,17 +5790,32 @@ Struct_setattro_frozen(PyObject *self, PyObject *key, PyObject *value) {
     return -1;
 }
 
+/* A struct holding only scalars may be untracked, so start tracking it once a
+ * container is stored in one of its fields. */
+static MS_INLINE void
+Struct_maybe_track(PyObject *self, PyObject *value) {
+    if (
+        MS_OBJECT_IS_GC(self) &&
+        !MS_IS_TRACKED(self) &&
+        MS_MAYBE_TRACKED(value)
+    ) {
+#ifdef Py_GIL_DISABLED
+        /* `PyObject_GC_Track` aborts if the object is already tracked, so check
+         * again with the lock held: another thread may have tracked it. */
+        Py_BEGIN_CRITICAL_SECTION(self);
+        if (!MS_IS_TRACKED(self)) PyObject_GC_Track(self);
+        Py_END_CRITICAL_SECTION();
+#else
+        PyObject_GC_Track(self);
+#endif
+    }
+}
+
 /* setattr for frozen=False types */
 static int
 Struct_setattro_default(PyObject *self, PyObject *key, PyObject *value) {
     if (PyObject_GenericSetAttr(self, key, value) < 0) return -1;
-    if (
-        value != NULL &&
-        MS_OBJECT_IS_GC(self) &&
-        !MS_IS_TRACKED(self) &&
-        MS_MAYBE_TRACKED(value)
-    )
-        PyObject_GC_Track(self);
+    if (value != NULL) Struct_maybe_track(self, value);
     return 0;
 }
 
@@ -8869,14 +8884,7 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     if (PyObject_GenericSetAttr(obj, name, value) < 0) {
         return NULL;
     }
-    /* Same as `Struct_setattro_default`: a struct holding only scalars may be
-     * untracked, so start tracking it once it holds a container. */
-    if (
-        MS_OBJECT_IS_GC(obj) &&
-        !MS_IS_TRACKED(obj) &&
-        MS_MAYBE_TRACKED(value)
-    )
-        PyObject_GC_Track(obj);
+    Struct_maybe_track(obj, value);
     Py_RETURN_NONE;
 }
 
