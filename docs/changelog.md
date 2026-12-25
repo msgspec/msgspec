@@ -6,6 +6,10 @@
   `float` or `Decimal` ({pr}`1420`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
   with a `propertyNames` pattern ({issue}`1340`).
+- Raise `DecodeError` for invalid UTF-8 in skipped JSON strings and in
+  object keys that are only compared against field names. JSON values decoded
+  as `msgspec.Raw` or passed to `msgspec.json.format` now reject invalid UTF-8
+  instead of preserving it ({pr}`1418`).
 - Fix structs being left untracked by the garbage collector when `__post_init__`
   stores a container in them, which kept reference cycles through the struct
   from ever being freed. This affected `msgspec.structs.force_setattr`, and
