@@ -15263,10 +15263,10 @@ cleanup:
  * followed by all `__slots__` in the class hierarchy. Any unset slots are
  * ignored, and `__weakref__` is not included. */
 static int
-json_encode_object(EncoderState *self, PyObject *obj)
+json_encode_object(EncoderState *self, PyObject *obj, bool escape)
 {
     if (MS_UNLIKELY(self->order == ORDER_SORTED)) {
-        return json_encode_and_free_assoclist(self, AssocList_FromObject(obj), false);
+        return json_encode_and_free_assoclist(self, AssocList_FromObject(obj), escape);
     }
 
     int status = -1;
@@ -15295,7 +15295,10 @@ json_encode_object(EncoderState *self, PyObject *obj)
                     break;
                 }
                 if (MS_UNLIKELY(*key_buf == '_')) continue;
-                if (MS_UNLIKELY(json_encode_cstr_noescape(self, key_buf, key_len) < 0)) {
+                int key_status = escape
+                    ? json_encode_cstr(self, key_buf, key_len)
+                    : json_encode_cstr_noescape(self, key_buf, key_len);
+                if (MS_UNLIKELY(key_status < 0)) {
                     err = 1;
                     break;
                 }
@@ -15535,7 +15538,7 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
             return status;
         }
         if (PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)) {
-            return json_encode_object(self, obj);
+            return json_encode_object(self, obj, true);
         }
     }
 
