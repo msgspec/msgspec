@@ -2259,3 +2259,22 @@ def test_docstring_schema_does_not_import_inspect():
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_generic_with_args():
+    class MyGeneric(Generic[T]):
+        value: T
+
+    def _hook(cls):
+        if cls is MyGeneric:
+            return {"type": "array", "uniqueItems": True}
+        raise NotImplementedError
+
+    assert msgspec.json.schema(MyGeneric[set], schema_hook=_hook) == {
+        "type": "array",
+        "uniqueItems": True,
+    }
+
+    assert msgspec.json.schema(
+        Annotated[MyGeneric[int], Meta(extra_json_schema={"type": "integer"})]
+    ) == {"type": "integer"}
