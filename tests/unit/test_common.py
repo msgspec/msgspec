@@ -2783,6 +2783,18 @@ class TestStructForbidUnknownFields:
         ):
             proto.decode(bad, type=Test)
 
+    def test_forbid_unknown_fields_array_like_error_path(self, proto):
+        class Row(Struct, forbid_unknown_fields=True, array_like=True):
+            x: int
+            y: int
+
+        bad = proto.encode([[1, 2, 3]])
+        with pytest.raises(
+            ValidationError,
+            match=r"Expected `array` of at most length 2(, got 3)? - at `\$\[0\]`",
+        ):
+            proto.decode(bad, type=list[Row])
+
 
 class PointUpper(Struct, rename="upper"):
     x: int
