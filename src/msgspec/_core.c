@@ -3850,19 +3850,24 @@ typenode_collect_constraints(
         }
     }
     else if (kind == CK_FLOAT) {
+        /* gt/ge and lt/le share a slot, so only one bit of each pair may be set */
         if (constraints->gt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GE;
             state->types |= MS_CONSTR_FLOAT_GT;
             if (!_constr_as_f64(constraints->gt, &(state->c_float_min), 1)) return -1;
         }
         else if (constraints->ge != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GT;
             state->types |= MS_CONSTR_FLOAT_GE;
             if (!_constr_as_f64(constraints->ge, &(state->c_float_min), 0)) return -1;
         }
         if (constraints->lt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LE;
             state->types |= MS_CONSTR_FLOAT_LT;
             if (!_constr_as_f64(constraints->lt, &(state->c_float_max), -1)) return -1;
         }
         else if (constraints->le != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LT;
             state->types |= MS_CONSTR_FLOAT_LE;
             if (!_constr_as_f64(constraints->le, &(state->c_float_max), 0)) return -1;
         }

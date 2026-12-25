@@ -827,6 +827,30 @@ class TestUnionConstraints:
             with pytest.raises(msgspec.ValidationError):
                 dec.decode(proto.encode(Ex(x)))
 
+    @pytest.mark.parametrize(
+        "first, last, bad, error",
+        [
+            ("gt", "ge", 1.5, ">= 2.0"),
+            ("ge", "gt", 2.0, "> 2.0"),
+            ("lt", "le", 2.5, "<= 2.0"),
+            ("le", "lt", 2.0, "< 2.0"),
+        ],
+    )
+    def test_mix_exclusive_and_inclusive_float_bounds(
+        self, proto, first, last, bad, error
+    ):
+        dec = proto.Decoder(
+            Annotated[float, Meta(**{first: 1})]
+            | Annotated[float, Meta(**{last: 2})]
+            | Annotated[str, Meta(min_length=2)]
+        )
+
+        with pytest.raises(msgspec.ValidationError, match=error):
+            dec.decode(proto.encode(bad))
+
+        with pytest.raises(msgspec.ValidationError, match="length >= 2"):
+            dec.decode(proto.encode("a"))
+
     def test_mix_length_constraints(self, proto):
         class Ex(msgspec.Struct):
             x: (
