@@ -381,7 +381,7 @@ blocks. Replicating an example from `PEP 636`_:
     ...             print("Not a point")
 
     >>> where_is(Point(0, 6))
-    "Y=6"
+    Y=6
 
 
 Equality and Order
@@ -447,7 +447,7 @@ adds a ``__hash__`` method to the class definition. Note that for the
     >>> p = Point(1.0, 2.0)
 
     >>> {p: 1}  # frozen structs are hashable, and can be keys in dicts
-    {Point(1.0, 2.0): 1}
+    {Point(x=1.0, y=2.0): 1}
 
     >>> p.x = 2.0  # frozen structs cannot be modified after creation
     Traceback (most recent call last):
@@ -796,6 +796,7 @@ take a few different values:
 - ``"upper"``: uppercase all fields (``EXAMPLE_FIELD``)
 - ``"camel"``: camelCase all fields (``exampleField``)
 - ``"pascal"``: PascalCase all fields (``ExampleField``)
+- ``"kebab"``: kebab-case all fields (``example-field``)
 - A mapping from field names to the renamed names. Field names missing from the
   mapping will not be renamed.
 - A callable (signature ``rename(name: str) -> str | None``) to use to
