@@ -1,6 +1,7 @@
 import copy
 import datetime
 import enum
+import functools
 import gc
 import operator
 import pickle
@@ -1870,6 +1871,59 @@ class TestSetAttr:
         del obj
         gc.collect()
         assert ref() is None
+
+    @pytest.mark.parametrize("dict_from", ["option", "struct_base", "mixin"])
+    def test_cached_property_cycle_collected(self, dict_from):
+        class Mixin:
+            pass
+
+        class DictBase(Struct, dict=True):
+            pass
+
+        bases, options = {
+            "option": ((Struct,), {"dict": True}),
+            "struct_base": ((Mixin, DictBase), {}),
+            "mixin": ((Mixin, Struct), {}),
+        }[dict_from]
+
+        class Ex(*bases, weakref=True, **options):
+            x: int
+
+            @functools.cached_property
+            def cached(self):
+                return [self]
+
+        obj = Ex(1)
+        assert not gc.is_tracked(obj)
+        assert obj.cached == [obj]
+        assert gc.is_tracked(obj)
+        ref = weakref.ref(obj)
+        del obj
+        gc.collect()
+        assert ref() is None
+
+    def test_dict_descriptor(self):
+        class Ex(Struct, dict=True):
+            x: int
+
+        obj = Ex(1)
+        obj.__dict__["y"] = 2
+        assert obj.y == 2
+        obj.__dict__ = {"y": 3}
+        assert obj.y == 3
+        del obj.__dict__
+        assert obj.__dict__ == {}
+        with pytest.raises(TypeError):
+            obj.__dict__ = 1
+
+    @pytest.mark.parametrize("in_mixin", [True, False])
+    def test_custom_dict_descriptor_is_kept(self, in_mixin):
+        prop = property(lambda self: "custom")
+        Mixin = type("Mixin", (), {"__dict__": prop} if in_mixin else {})
+        namespace = {} if in_mixin else {"__dict__": prop}
+        Ex = defstruct("Ex", ["x"], bases=(Mixin, Struct), namespace=namespace)
+
+        assert Ex(1).__dict__ == "custom"
 
 
 class TestOrderAndEq:
