@@ -22008,13 +22008,29 @@ convert_memoryview(
     return ms_validation_error("bytes", type, path);
 }
 
+static bool
+convert_passes_tz_constraint(
+    ConvertState *self, PyObject *obj, PyObject *tz, TypeNode *type, PathNode *path
+) {
+    if (!(type->types & MS_TIME_CONSTRS)) return true;
+    /* A tzinfo without an offset (e.g. a regional zone on a time
+     * without a date) still represents a naive value. */
+    if (tz != Py_None && tz != PyDateTime_TimeZone_UTC) {
+        PyObject *offset = PyObject_CallMethodNoArgs(obj, self->mod->str_utcoffset);
+        if (offset == NULL) return false;
+        if (offset == Py_None) tz = Py_None;
+        Py_DECREF(offset);
+    }
+    return ms_passes_tz_constraint(tz, type, path);
+}
+
 static PyObject *
 convert_datetime(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
 ) {
     if (type->types & MS_TYPE_DATETIME) {
         PyObject *tz = MS_DATE_GET_TZINFO(obj);
-        if (!ms_passes_tz_constraint(tz, type, path)) return NULL;
+        if (!convert_passes_tz_constraint(self, obj, tz, type, path)) return NULL;
         Py_INCREF(obj);
         return obj;
     }
@@ -22027,7 +22043,7 @@ convert_time(
 ) {
     if (type->types & MS_TYPE_TIME) {
         PyObject *tz = MS_TIME_GET_TZINFO(obj);
-        if (!ms_passes_tz_constraint(tz, type, path)) return NULL;
+        if (!convert_passes_tz_constraint(self, obj, tz, type, path)) return NULL;
         Py_INCREF(obj);
         return obj;
     }
