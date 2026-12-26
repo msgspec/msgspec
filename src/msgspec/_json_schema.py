@@ -573,9 +573,10 @@ class _SchemaGenerator:
         elif isinstance(t, mi.ExtType):
             raise TypeError("json-schema doesn't support msgpack Ext types")
         elif isinstance(t, mi.CustomType):
-            if self.schema_hook:
+            if self.schema_hook is not None:
                 try:
-                    schema = mi._merge_json(self.schema_hook(t.cls).copy(), schema)
+                    # An empty schema accepts any value.
+                    return mi._merge_json(self.schema_hook(t.cls).copy(), schema)
                 except NotImplementedError:
                     pass
             if not schema:
