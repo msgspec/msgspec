@@ -891,7 +891,7 @@ def test_struct_empty_mutable_defaults_work(default):
         value: object = default
 
     x = Test().value
-    x == default
+    assert x == default
     assert x is not default
 
 

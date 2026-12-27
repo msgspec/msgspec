@@ -528,7 +528,7 @@ class TestIntEnum:
 
         dec = proto.Decoder(Test)
 
-        dec.decode(proto.encode({"fruit": 1})) == Test(FruitInt.APPLE)
+        assert dec.decode(proto.encode({"fruit": 1})) == Test(FruitInt.APPLE)
 
         with pytest.raises(
             ValidationError, match=r"Invalid enum value 3 - at `\$.fruit`"
@@ -790,7 +790,7 @@ class TestEnum:
 
         dec = proto.Decoder(Test)
 
-        dec.decode(proto.encode({"fruit": "apple"})) == Test(FruitStr.APPLE)
+        assert dec.decode(proto.encode({"fruit": "apple"})) == Test(FruitStr.APPLE)
 
         with pytest.raises(
             ValidationError,
