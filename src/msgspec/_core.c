@@ -22013,9 +22013,9 @@ convert_passes_tz_constraint(
     ConvertState *self, PyObject *obj, PyObject *tz, TypeNode *type, PathNode *path
 ) {
     if (!(type->types & MS_TIME_CONSTRS)) return true;
-    /* A tzinfo without an offset (e.g. a regional zone on a time
-     * without a date) still represents a naive value. */
-    if (tz != Py_None && tz != PyDateTime_TimeZone_UTC) {
+    /* datetime.timezone always has an offset. Other tzinfo objects may
+     * return None (e.g. a regional zone on a time without a date). */
+    if (tz != Py_None && Py_TYPE(tz) != Py_TYPE(PyDateTime_TimeZone_UTC)) {
         PyObject *offset = PyObject_CallMethodNoArgs(obj, self->mod->str_utcoffset);
         if (offset == NULL) return false;
         if (offset == Py_None) tz = Py_None;
