@@ -119,7 +119,9 @@ class TestEncodeFunction:
 
         obj = Record(3)
         obj.__dict__["x\ud800"] = msgspec.UNSET
-        assert msgspec.json.decode(msgspec.json.encode(obj, order=order)) == {"field": 3}
+        assert msgspec.json.decode(msgspec.json.encode(obj, order=order)) == {
+            "field": 3
+        }
 
         obj.__dict__["x\ud800"] = 1
         with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
