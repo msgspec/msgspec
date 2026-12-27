@@ -9837,7 +9837,9 @@ ms_type_lookup_ref(PyTypeObject *type, PyObject *name) {
 }
 
 static PyObject *
-ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
+ms_get_dataclass_fields(
+    MsgspecState *mod, PyTypeObject *type, PyObject *obj, bool *error
+) {
     PyObject *fields = ms_type_lookup_ref(type, mod->str___dataclass_fields__);
     if (fields == NULL) return NULL;
     if (MS_LIKELY(
@@ -9849,7 +9851,10 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
     Py_DECREF(fields);
     fields = PyObject_GetAttr(obj, mod->str___dataclass_fields__);
     if (fields == NULL) {
-        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return NULL;
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            *error = true;
+            return NULL;
+        }
         PyErr_Clear();
     }
     return fields;
@@ -14308,13 +14313,16 @@ mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
         return mpack_encode_set(self, obj);
     }
     else if (!PyType_Check(obj) && type->tp_dict != NULL) {
-        PyObject *fields = ms_get_dataclass_fields(self->mod, type, obj);
+        bool fields_error = false;
+        PyObject *fields = ms_get_dataclass_fields(
+            self->mod, type, obj, &fields_error
+        );
         if (fields != NULL) {
             int status = mpack_encode_dataclass(self, obj, fields);
             Py_DECREF(fields);
             return status;
         }
-        if (MS_UNLIKELY(PyErr_Occurred())) return -1;
+        if (MS_UNLIKELY(fields_error)) return -1;
         if (PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)) {
             return mpack_encode_object(self, obj);
         }
@@ -15497,13 +15505,16 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
         return json_encode_set(self, obj);
     }
     else if (!PyType_Check(obj) && type->tp_dict != NULL) {
-        PyObject *fields = ms_get_dataclass_fields(self->mod, type, obj);
+        bool fields_error = false;
+        PyObject *fields = ms_get_dataclass_fields(
+            self->mod, type, obj, &fields_error
+        );
         if (fields != NULL) {
             int status = json_encode_dataclass(self, obj, fields);
             Py_DECREF(fields);
             return status;
         }
-        if (MS_UNLIKELY(PyErr_Occurred())) return -1;
+        if (MS_UNLIKELY(fields_error)) return -1;
         if (PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)) {
             return json_encode_object(self, obj);
         }
@@ -21264,6 +21275,7 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     uint32_t builtin_types = (
         (is_key && self->str_keys) ? 0 : self->builtin_types
     );
+    bool fields_error = false;
 
     if (
         obj == Py_None ||
@@ -21346,14 +21358,16 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         return to_builtins_set(self, obj, is_key);
     }
     else if (!PyType_Check(obj) && type->tp_dict != NULL) {
-        PyObject *fields = ms_get_dataclass_fields(self->mod, type, obj);
+        PyObject *fields = ms_get_dataclass_fields(
+            self->mod, type, obj, &fields_error
+        );
         if (fields != NULL) {
             PyObject *out = to_builtins_dataclass(self, obj, fields);
             Py_DECREF(fields);
             return out;
         }
         if (
-            !PyErr_Occurred() &&
+            !fields_error &&
             PyDict_Contains(type->tp_dict, self->mod->str___attrs_attrs__)
         ) {
             return to_builtins_object(self, obj);
@@ -21366,13 +21380,13 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         for (Py_ssize_t i = 0; i < size; i++) {
             if (((PyObject *)type) == *(items + i)) {
                 /* A listed type wins over a failed __dataclass_fields__ lookup */
-                PyErr_Clear();
+                if (MS_UNLIKELY(fields_error)) PyErr_Clear();
                 goto builtin;
             }
         }
     }
 
-    if (MS_UNLIKELY(PyErr_Occurred())) return NULL;
+    if (MS_UNLIKELY(fields_error)) return NULL;
 
     if (self->enc_hook != NULL && obj != UNSET) {
         PyObject *out = NULL;
