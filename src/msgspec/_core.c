@@ -7649,6 +7649,16 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
             );
             goto cleanup;
         }
+        int contains = PyDict_Contains(annotations, name);
+        if (contains < 0) goto cleanup;
+        if (contains) {
+            PyErr_Format(
+                PyExc_TypeError,
+                "duplicate field name %R in `fields`",
+                name
+            );
+            goto cleanup;
+        }
         if (PyDict_SetItem(annotations, name, type) < 0) goto cleanup;
         if (default_val != NULL) {
             if (PyDict_SetItem(namespace, name, default_val) < 0) goto cleanup;
@@ -18062,7 +18072,7 @@ static PyObject *
 mpack_decode(
     DecoderState *self, TypeNode *type, PathNode *path, bool is_key
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return mpack_decode_raw(self);
     }
     PyObject *obj = mpack_decode_nocustom(self, type, path, is_key);
@@ -20632,7 +20642,7 @@ static PyObject *
 json_decode(
     JSONDecoderState *self, TypeNode *type, PathNode *path
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return json_decode_raw(self);
     }
     PyObject *obj = json_decode_nocustom(self, type, path);
@@ -22785,7 +22795,7 @@ static PyObject *
 convert_raw(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
 ) {
-    if (type->types == 0) {
+    if ((type->types & ~MS_EXTRA_FLAG) == 0) {
         Py_INCREF(obj);
         return obj;
     }
