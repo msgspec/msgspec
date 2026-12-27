@@ -110,6 +110,7 @@ def decode(
     *,
     type: type[_T],
     strict: bool = True,
+    forbid_unknown_fields: bool = False,
     dec_hook: Callable[[type[Any], Any], Any] | None = None,
 ) -> _T: ...
 
@@ -120,6 +121,7 @@ def decode(
     *,
     type: Any = ...,
     strict: bool = True,
+    forbid_unknown_fields: bool = False,
     dec_hook: Callable[[type[Any], Any], Any] | None = None,
 ) -> Any: ...
 
@@ -129,6 +131,7 @@ def decode(
     *,
     type: Any = Any,
     strict: bool = True,
+    forbid_unknown_fields: bool = False,
     dec_hook: Callable[[type[Any], Any], Any] | None = None,
 ) -> Any:
     """Deserialize an object from YAML.
@@ -146,6 +149,11 @@ def decode(
         Whether type coercion rules should be strict. Setting to False enables
         a wider set of coercion rules from string to non-string types for all
         values. Default is True.
+    forbid_unknown_fields : bool, optional
+        If True, an error is raised if an unknown field is encountered at any point
+        in the decoding process. If False (the default), no error is raised and the
+        unknown field is skipped, unless the unknown field is for a Struct with
+        ``forbid_unknown_fields=True``.
     dec_hook : callable, optional
         An optional callback for handling decoding custom types. Should have
         the signature ``dec_hook(type: Type, obj: Any) -> Any``, where ``type``
@@ -185,5 +193,6 @@ def decode(
         type,
         builtin_types=(_datetime.datetime, _datetime.date),
         strict=strict,
+        forbid_unknown_fields=forbid_unknown_fields,
         dec_hook=dec_hook,
     )

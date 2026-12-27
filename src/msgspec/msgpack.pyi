@@ -32,6 +32,7 @@ class Ext:
 @final
 class Decoder(Generic[_T]):
     strict: Final[bool]
+    forbid_unknown_fields: bool
     dec_hook: Final[_DecHookSig]
     ext_hook: Final[_ExtHookSig]
 
@@ -41,6 +42,7 @@ class Decoder(Generic[_T]):
         type: TypeForm[_T],
         *,
         strict: bool = True,
+        forbid_unknown_fields: bool = False,
         dec_hook: _DecHookSig = None,
         ext_hook: _ExtHookSig = None,
     ) -> None: ...
@@ -50,6 +52,7 @@ class Decoder(Generic[_T]):
         type: Any = Any,
         *,
         strict: bool = True,
+        forbid_unknown_fields: bool = False,
         dec_hook: _DecHookSig = None,
         ext_hook: _ExtHookSig = None,
     ) -> None: ...
@@ -83,6 +86,7 @@ def decode(
     *,
     type: TypeForm[_T],
     strict: bool = True,
+    forbid_unknown_fields: bool = False,
     dec_hook: _DecHookSig = None,
     ext_hook: _ExtHookSig = None,
 ) -> _T: ...
@@ -93,6 +97,7 @@ def decode(
     *,
     type: Any = Any,
     strict: bool = True,
+    forbid_unknown_fields: bool = False,
     dec_hook: _DecHookSig = None,
     ext_hook: _ExtHookSig = None,
 ) -> Any: ...
