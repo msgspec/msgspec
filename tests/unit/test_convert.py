@@ -1478,7 +1478,7 @@ class TestDict:
             )
 
     def test_non_str_keys(self, dictcls):
-        convert(dictcls({1.5: 1}), dict[float, int]) == {1.5: 1}
+        assert convert(dictcls({1.5: 1}), dict[float, int]) == {1.5: 1}
 
         with pytest.raises(ValidationError):
             convert(dictcls({"x": 1}), dict[tuple[int, int], int], str_keys=True)

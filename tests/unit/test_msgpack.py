@@ -266,7 +266,7 @@ class TestDecodeFunction:
             x: dict[int, str]
 
         msg = msgspec.msgpack.encode(Test({1: "two"}))
-        msgspec.msgpack.decode(msg, type=Test) == Test({1, "two"})
+        assert msgspec.msgpack.decode(msg, type=Test) == Test({1: "two"})
 
     def test_decode_type_struct_invalid_type(self):
         class Test(msgspec.Struct):
