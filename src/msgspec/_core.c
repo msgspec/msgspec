@@ -15276,8 +15276,8 @@ json_encode_object(EncoderState *self, PyObject *obj)
         while (PyDict_Next(dict, &pos, &key, &val)) {
             if (MS_LIKELY(PyUnicode_CheckExact(key))) {
                 Py_ssize_t key_len;
-                const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(val == UNSET)) continue;
+                const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
                     if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
                         PyErr_Clear();

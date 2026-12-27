@@ -109,6 +109,22 @@ class TestEncodeFunction:
         with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
             msgspec.json.encode({"a\ud800b": 1}, order="sorted")
 
+    @pytest.mark.parametrize("order", [None, "deterministic", "sorted"])
+    def test_encode_attrs_lone_surrogate_unset_key(self, order):
+        attrs = pytest.importorskip("attrs")
+
+        @attrs.define(slots=False)
+        class Record:
+            field: int
+
+        obj = Record(3)
+        obj.__dict__["x\ud800"] = msgspec.UNSET
+        assert msgspec.json.decode(msgspec.json.encode(obj, order=order)) == {"field": 3}
+
+        obj.__dict__["x\ud800"] = 1
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode(obj, order=order)
+
     def test_encode_large_object(self):
         """Check that buffer resize works"""
         data = "x" * 4097
