@@ -18535,6 +18535,14 @@ static const unsigned char json_short_escape[256] = {
     ['n'] = 1, ['r'] = 1, ['t'] = 1
 };
 
+/* Leave surrogates and invalid escapes to the scalar parser. */
+static MS_INLINE bool
+json_plain_hex_escape(const unsigned char *p, const unsigned char *end) {
+    return end - p >= 6 && (p[2] | 0x20) != 'd' &&
+           Py_ISXDIGIT(p[2]) && Py_ISXDIGIT(p[3]) &&
+           Py_ISXDIGIT(p[4]) && Py_ISXDIGIT(p[5]);
+}
+
 /* Signed values below 32 include both control and non-ASCII bytes. */
 static MS_INLINE unsigned
 json_ascii_stop_mask(__m128i x) {
@@ -18600,10 +18608,7 @@ json_skip_utf8_blocks(JSONDecoderState *self) {
                     stop &= ~(3u << (i + 2));
                 }
             }
-            else if (c == 'u' && self->input_end - (p + i) >= 6 &&
-                     (p[i + 2] | 0x20) != 'd' &&
-                     Py_ISXDIGIT(p[i + 2]) && Py_ISXDIGIT(p[i + 3]) &&
-                     Py_ISXDIGIT(p[i + 4]) && Py_ISXDIGIT(p[i + 5])) {
+            else if (c == 'u' && json_plain_hex_escape(p + i, self->input_end)) {
                 stop &= stop - 1;
             }
             else break;
@@ -18628,14 +18633,6 @@ json_skip_utf8_blocks(JSONDecoderState *self) {
 static MS_NOINLINE uint64_t
 json_skip_non_ascii(JSONDecoderState *self, uint64_t state) {
 #if defined(__SSE2__) && defined(__GNUC__)
-    /* The first non-ASCII byte may belong to the next string. */
-    __m128i x = _mm_loadl_epi64((const __m128i *)self->input_pos);
-    unsigned stop = json_ascii_stop_mask(x);
-    unsigned i = __builtin_ctz(stop);
-    if (self->input_pos[i] < 128) {
-        self->input_pos += i;
-        return state;
-    }
     if (json_skip_utf8_blocks(self)) return state;
 #endif
     const unsigned char *p = self->input_pos;
@@ -18658,20 +18655,24 @@ json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
     uint64_t state = UTF8_ACCEPT; /* UTF-8 DFA state, see utf8_dfa */
 
-#if defined(__SSE2__) && defined(__GNUC__)
-    const unsigned char *last_unicode = NULL;
-#endif
-
 scan_fragment:
     /* Loop until `"` or `\`, validating non-ASCII bytes on the way. */
     while (self->input_end - self->input_pos >= 8) {
         uint64_t word;
         memcpy(&word, self->input_pos, 8);
         if (MS_UNLIKELY(word & 0x8080808080808080ULL)) {
-            state = json_skip_non_ascii(self, state);
 #if defined(__SSE2__) && defined(__GNUC__)
-            last_unicode = self->input_pos;
+            if (char_is_special(*self->input_pos)) goto parse_unicode_end;
+            /* A quote not preceded by a backslash ends the string.
+             * Leave short tails and any preceding escapes to the scalar loop. */
+            __m128i x = _mm_loadl_epi64((const __m128i *)self->input_pos);
+            __m128i quote = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+            __m128i slash = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+            if (_mm_movemask_epi8(quote) & ~(_mm_movemask_epi8(slash) << 1)) {
+                break;
+            }
 #endif
+            state = json_skip_non_ascii(self, state);
             if (self->input_end - self->input_pos < 8) break;
             if (char_is_special(*self->input_pos)) goto parse_unicode_end;
             /* A sequence cut short by an ASCII byte */
@@ -18740,10 +18741,7 @@ parse_unicode_end:
                     }
                     cp = 0x10000 + (((cp - 0xD800) << 10) | (cp2 - 0xDC00));
                 }
-#if defined(__SSE2__) && defined(__GNUC__)
-                last_unicode = self->input_pos;
-#endif
-                goto scan_fragment;
+                break;
             }
             default: {
                 json_err_invalid(self, "invalid escaped character");
@@ -18751,9 +18749,10 @@ parse_unicode_end:
             }
         }
 #if defined(__SSE2__) && defined(__GNUC__)
-        /* Avoid switching scans on every escape in mixed strings. */
-        if (last_unicode && self->input_pos - last_unicode < 64) goto scan_fragment;
-        /* Skip ASCII and further simple escapes. */
+        if (self->input_pos < self->input_end && *self->input_pos == '"') {
+            goto parse_unicode_end;
+        }
+        /* Skip ASCII and complete escapes. */
         while (self->input_end - self->input_pos >= 17) {
             __m128i x = _mm_loadu_si128((const __m128i *)self->input_pos);
             unsigned stop = json_ascii_stop_mask(x);
@@ -18761,10 +18760,14 @@ parse_unicode_end:
                 unsigned i = __builtin_ctz(stop);
                 if (self->input_pos[i] == '\\') {
                     unsigned char c = self->input_pos[i + 1];
-                    if (json_short_escape[c]) {
+                    if (MS_LIKELY(json_short_escape[c])) {
                         stop &= ~(3u << i);
                         /* An escape starting at byte 15 consumes one extra byte. */
                         if (i == 15) self->input_pos++;
+                        continue;
+                    }
+                    if (c == 'u' && json_plain_hex_escape(self->input_pos + i, self->input_end)) {
+                        stop &= stop - 1;
                         continue;
                     }
                 }

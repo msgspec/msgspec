@@ -626,6 +626,34 @@ class TestDecoderMisc:
         buf = b'{"y": "' + b"a" * offset + "é漢😀\\né漢😀".encode() + b'", "x": 1}'
         assert msgspec.json.decode(buf, type=S).x == 1
 
+    @pytest.mark.parametrize("offset", [0, 11, 15, 16])
+    def test_skip_hex_after_simple_escape(self, offset):
+        class S(msgspec.Struct):
+            x: int
+
+        decode = msgspec.json.Decoder(S).decode
+        prefix = rb'{"y":"\n' + b"a" * offset
+        suffix = b"b" * 20 + b'","x":1}'
+        assert decode(prefix + rb"\u00e9\n\uD83D\uDE42" + suffix) == S(1)
+        with pytest.raises(msgspec.DecodeError, match="invalid character in unicode"):
+            decode(prefix + rb"\u00xz" + b"\x80" + suffix)
+        with pytest.raises(msgspec.DecodeError, match="invalid utf-16 surrogate pair"):
+            decode(prefix + rb"\udc00" + suffix)
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            decode(prefix + rb"\u00e9" + b"\x80" + suffix)
+
+    @pytest.mark.parametrize("escape", [rb"\"", rb"\\", rb"\u00e9"])
+    def test_skip_short_string_ending_in_escape(self, escape):
+        class S(msgspec.Struct):
+            x: int
+
+        decode = msgspec.json.Decoder(S).decode
+        prefix = b'{"y":"' + "界".encode()
+        suffix = b'","x":1}' + b" " * 16
+        assert decode(prefix + escape + suffix) == S(1)
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            decode(prefix + b"\x80" + escape + suffix)
+
     @pytest.mark.parametrize("offset", [5, 12, 14, 15, 16])
     @pytest.mark.parametrize("escape", [rb"\n", rb"\"", rb"\\"])
     def test_skip_utf8_two_escapes(self, offset, escape):
