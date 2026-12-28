@@ -528,7 +528,7 @@ class TestIntEnum:
 
         dec = proto.Decoder(Test)
 
-        dec.decode(proto.encode({"fruit": 1})) == Test(FruitInt.APPLE)
+        assert dec.decode(proto.encode({"fruit": 1})) == Test(FruitInt.APPLE)
 
         with pytest.raises(
             ValidationError, match=r"Invalid enum value 3 - at `\$.fruit`"
@@ -790,7 +790,7 @@ class TestEnum:
 
         dec = proto.Decoder(Test)
 
-        dec.decode(proto.encode({"fruit": "apple"})) == Test(FruitStr.APPLE)
+        assert dec.decode(proto.encode({"fruit": "apple"})) == Test(FruitStr.APPLE)
 
         with pytest.raises(
             ValidationError,
@@ -2782,6 +2782,18 @@ class TestStructForbidUnknownFields:
             ValidationError, match="Expected `array` of at most length 2"
         ):
             proto.decode(bad, type=Test)
+
+    def test_forbid_unknown_fields_array_like_error_path(self, proto):
+        class Row(Struct, forbid_unknown_fields=True, array_like=True):
+            x: int
+            y: int
+
+        bad = proto.encode([[1, 2, 3]])
+        with pytest.raises(
+            ValidationError,
+            match=r"Expected `array` of at most length 2(, got 3)? - at `\$\[0\]`",
+        ):
+            proto.decode(bad, type=list[Row])
 
 
 class PointUpper(Struct, rename="upper"):
