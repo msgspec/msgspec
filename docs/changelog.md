@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Declare `ValueError` as a base of `DecodeError` in the type stubs, matching
+  the runtime base class hierarchy added in {pr}`790`. Type checkers now
+  accept `DecodeError` and `ValidationError` instances where a `ValueError` is
+  expected ({pr}`1406`).
 - Accept `ReadOnly` (PEP 705) on `TypedDict` fields, alone or combined with
   `Required`, `NotRequired` and `Annotated`, instead of raising `TypeError`
   when building a decoder, converting, inspecting or generating a JSON Schema.
