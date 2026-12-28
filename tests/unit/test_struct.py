@@ -891,7 +891,7 @@ def test_struct_empty_mutable_defaults_work(default):
         value: object = default
 
     x = Test().value
-    x == default
+    assert x == default
     assert x is not default
 
 
@@ -2450,6 +2450,12 @@ class TestDefStruct:
 
         with pytest.raises(TypeError, match="items in `fields` must be one of"):
             defstruct("Test", ["x", (1, 2)])
+
+        with pytest.raises(TypeError, match="duplicate field name 'x'"):
+            defstruct("Test", [("x", int), ("x", str)])
+
+        with pytest.raises(TypeError, match="duplicate field name 'x'"):
+            defstruct("Test", ["x", "x"])
 
         with pytest.raises(TypeError, match="must be a tuple or None"):
             defstruct("Test", [], bases=[])

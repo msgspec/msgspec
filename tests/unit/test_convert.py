@@ -1478,7 +1478,7 @@ class TestDict:
             )
 
     def test_non_str_keys(self, dictcls):
-        convert(dictcls({1.5: 1}), dict[float, int]) == {1.5: 1}
+        assert convert(dictcls({1.5: 1}), dict[float, int]) == {1.5: 1}
 
         with pytest.raises(ValidationError):
             convert(dictcls({"x": 1}), dict[tuple[int, int], int], str_keys=True)
@@ -3473,6 +3473,27 @@ class TestRaw:
 
         with pytest.raises(ValidationError, match=r"^Expected `raw`, got `\w+`"):
             convert({"x": value}, type=Ex)
+
+    @pytest.mark.parametrize("total", [False, True])
+    def test_raw_typeddict_field(self, total):
+        class Ex(TypedDict, total=total):
+            x: msgspec.Raw
+
+        raw = msgspec.Raw(b"[1, 2]")
+        res = convert({"x": raw}, type=Ex)
+        assert res["x"] is raw
+
+    @pytest.mark.parametrize("default_factory", [False, True])
+    def test_raw_dataclass_field(self, default_factory):
+        @dataclass
+        class Ex:
+            x: msgspec.Raw = (
+                field(default_factory=msgspec.Raw) if default_factory else field()
+            )
+
+        raw = msgspec.Raw(b"[1, 2]")
+        res = convert({"x": raw}, type=Ex)
+        assert res.x is raw
 
     @pytest.mark.parametrize("total", [False, True])
     @pytest.mark.parametrize("value, kind", [(None, "null"), (1, "int")])

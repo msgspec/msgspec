@@ -591,6 +591,118 @@ ms_decode_utf8(const char *buf, Py_ssize_t size) {
     return out;
 }
 
+/* UTF-8 validation as a shift-based DFA: `utf8_dfa[byte] >> state` holds the
+ * next state in its low 6 bits. States are bit offsets. Transitions that are not
+ * listed are 0, which is the reject state and is never left. */
+enum {
+    UTF8_REJECT = 0,
+    UTF8_ACCEPT = 6,
+    UTF8_NEED1 = 12, /* N more continuation bytes are expected */
+    UTF8_NEED2 = 18,
+    UTF8_NEED3 = 24,
+    UTF8_E0 = 30, /* after these bytes the range of the next one is limited */
+    UTF8_ED = 36,
+    UTF8_F0 = 42,
+    UTF8_F4 = 48
+};
+#define T(from, to) ((uint64_t)UTF8_##to << UTF8_##from)
+#define CONT (T(NEED1, ACCEPT) | T(NEED2, NEED1) | T(NEED3, NEED2))
+#define X4(x) x, x, x, x
+#define X16(x) X4(x), X4(x), X4(x), X4(x)
+static const uint64_t utf8_dfa[256] = {
+    /* 00..7F */ X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+    /* 80..8F */ X16(CONT | T(ED, NEED1) | T(F4, NEED2)),
+    /* 90..9F */ X16(CONT | T(ED, NEED1) | T(F0, NEED2)),
+    /* A0..BF */ X16(CONT | T(E0, NEED1) | T(F0, NEED2)),
+                 X16(CONT | T(E0, NEED1) | T(F0, NEED2)),
+    /* C0..C3 */ 0, 0, T(ACCEPT, NEED1), T(ACCEPT, NEED1),
+    /* C4..DF */ X4(T(ACCEPT, NEED1)), X4(T(ACCEPT, NEED1)), X4(T(ACCEPT, NEED1)),
+                 X16(T(ACCEPT, NEED1)),
+    /* E0..EF */ T(ACCEPT, E0), X4(T(ACCEPT, NEED2)), X4(T(ACCEPT, NEED2)),
+                 X4(T(ACCEPT, NEED2)), T(ACCEPT, ED), T(ACCEPT, NEED2), T(ACCEPT, NEED2),
+    /* F0..FF */ T(ACCEPT, F0), T(ACCEPT, NEED3), T(ACCEPT, NEED3), T(ACCEPT, NEED3),
+                 T(ACCEPT, F4), 0, 0, 0, X4(0), X4(0)
+};
+#undef T
+#undef CONT
+#undef X4
+#undef X16
+
+static int
+ms_err_invalid_utf8(void) {
+    PyErr_SetString(
+        msgspec_get_global_state()->DecodeError,
+        "Invalid UTF-8 encoded string"
+    );
+    return -1;
+}
+
+/* Validate UTF-8 without decoding/allocating. Returns 0 if valid, -1
+ * (with a DecodeError set) otherwise. */
+static int
+ms_check_valid_utf8(const unsigned char *buf, Py_ssize_t size) {
+    uint64_t state = UTF8_ACCEPT;
+    Py_ssize_t i = 0;
+    while (i < size) {
+        /* Skip ASCII a word at a time */
+        if ((state & 63) == UTF8_ACCEPT && size - i >= 8) {
+            uint64_t word;
+            memcpy(&word, buf + i, 8);
+            if (!(word & 0x8080808080808080ULL)) {
+                i += 8;
+                continue;
+            }
+        }
+        state = utf8_dfa[buf[i++]] >> (state & 63);
+    }
+    return MS_LIKELY((state & 63) == UTF8_ACCEPT) ? 0 : ms_err_invalid_utf8();
+}
+
+/* Unknown object keys and keys only compared against field names are raw
+ * views; validate them when skipped. Matched field names are already valid
+ * UTF-8, and decoded values validate their own input. */
+static MS_INLINE int
+json_check_skipped_key_utf8(const char *key, Py_ssize_t size, bool is_ascii) {
+    if (MS_UNLIKELY(!is_ascii)) {
+        return ms_check_valid_utf8((const unsigned char *)key, size);
+    }
+    return 0;
+}
+
+static MS_NOINLINE void
+ms_encode_utf8_error(MsgspecState *mod) {
+    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+        if (mod == NULL) mod = msgspec_get_global_state();
+        if (mod == NULL || mod->EncodeError == NULL) return;
+        PyErr_Clear();
+        PyErr_SetString(
+            mod->EncodeError,
+            "String contains lone surrogates"
+        );
+    }
+}
+
+/* Like ms_get_buffer, but converts a lone-surrogate UnicodeEncodeError
+ * (from encoding a str input to UTF-8 bytes for parsing) into a
+ * DecodeError. */
+static int
+ms_get_buffer_decode(PyObject *obj, Py_buffer *view) {
+    if (ms_get_buffer(obj, view) < 0) {
+        if (PyUnicode_CheckExact(obj) && PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            PyErr_SetString(
+                msgspec_get_global_state()->DecodeError,
+                "String contains lone surrogates"
+            );
+        }
+        return -1;
+    }
+    return 0;
+}
+
 static int
 ms_decimal_format_error(void)
 {
@@ -2732,7 +2844,10 @@ static int
 AssocList_Append(AssocList *list, PyObject *key, PyObject *val) {
     Py_ssize_t key_size;
     const char* key_buf = unicode_str_and_size(key, &key_size);
-    if (key_buf == NULL) return -1;
+    if (key_buf == NULL) {
+        ms_encode_utf8_error(NULL);
+        return -1;
+    }
 
     list->items[list->size].key = key_buf;
     list->items[list->size].key_size = key_size;
@@ -3856,19 +3971,24 @@ typenode_collect_constraints(
         }
     }
     else if (kind == CK_FLOAT) {
+        /* gt/ge and lt/le share a slot, so only one bit of each pair may be set */
         if (constraints->gt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GE;
             state->types |= MS_CONSTR_FLOAT_GT;
             if (!_constr_as_f64(constraints->gt, &(state->c_float_min), 1)) return -1;
         }
         else if (constraints->ge != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GT;
             state->types |= MS_CONSTR_FLOAT_GE;
             if (!_constr_as_f64(constraints->ge, &(state->c_float_min), 0)) return -1;
         }
         if (constraints->lt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LE;
             state->types |= MS_CONSTR_FLOAT_LT;
             if (!_constr_as_f64(constraints->lt, &(state->c_float_max), -1)) return -1;
         }
         else if (constraints->le != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LT;
             state->types |= MS_CONSTR_FLOAT_LE;
             if (!_constr_as_f64(constraints->le, &(state->c_float_max), 0)) return -1;
         }
@@ -4102,23 +4222,10 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
         if (temp == NULL) goto error;
         out->details[e_ind++].pointer = temp;
     }
-    if (state->array_el_obj != NULL) {
-        if (has_fixtuple) {
-            out->details[e_ind++].py_ssize_t = fixtuple_size;
-
-            for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
-                TypeNode *temp = TypeNode_Convert_inner(
-                    PyTuple_GET_ITEM(state->array_el_obj, i), state->build
-                );
-                if (temp == NULL) goto error;
-                out->details[e_ind++].pointer = temp;
-            }
-        }
-        else {
-            TypeNode *temp = TypeNode_Convert_inner(state->array_el_obj, state->build);
-            if (temp == NULL) goto error;
-            out->details[e_ind++].pointer = temp;
-        }
+    if (state->array_el_obj != NULL && !has_fixtuple) {
+        TypeNode *temp = TypeNode_Convert_inner(state->array_el_obj, state->build);
+        if (temp == NULL) goto error;
+        out->details[e_ind++].pointer = temp;
     }
     if (state->types & MS_CONSTR_INT_MIN) {
         out->details[e_ind++].i64 = state->c_int_min;
@@ -4161,6 +4268,17 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
     }
     if (state->types & MS_CONSTR_MAP_MAX_LENGTH) {
         out->details[e_ind++].py_ssize_t = state->c_map_max_length;
+    }
+    if (has_fixtuple) {
+        out->details[e_ind++].py_ssize_t = fixtuple_size;
+
+        for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
+            TypeNode *temp = TypeNode_Convert_inner(
+                PyTuple_GET_ITEM(state->array_el_obj, i), state->build
+            );
+            if (temp == NULL) goto error;
+            out->details[e_ind++].pointer = temp;
+        }
     }
     return (TypeNode *)out;
 
@@ -5808,17 +5926,32 @@ Struct_setattro_frozen(PyObject *self, PyObject *key, PyObject *value) {
     return -1;
 }
 
+/* A struct holding only scalars may be untracked, so start tracking it once a
+ * container is stored in one of its fields. */
+static MS_INLINE void
+Struct_maybe_track(PyObject *self, PyObject *value) {
+    if (
+        MS_OBJECT_IS_GC(self) &&
+        !MS_IS_TRACKED(self) &&
+        MS_MAYBE_TRACKED(value)
+    ) {
+#ifdef Py_GIL_DISABLED
+        /* `PyObject_GC_Track` aborts if the object is already tracked, so check
+         * again with the lock held: another thread may have tracked it. */
+        Py_BEGIN_CRITICAL_SECTION(self);
+        if (!MS_IS_TRACKED(self)) PyObject_GC_Track(self);
+        Py_END_CRITICAL_SECTION();
+#else
+        PyObject_GC_Track(self);
+#endif
+    }
+}
+
 /* setattr for frozen=False types */
 static int
 Struct_setattro_default(PyObject *self, PyObject *key, PyObject *value) {
     if (PyObject_GenericSetAttr(self, key, value) < 0) return -1;
-    if (
-        value != NULL &&
-        MS_OBJECT_IS_GC(self) &&
-        !MS_IS_TRACKED(self) &&
-        MS_MAYBE_TRACKED(value)
-    )
-        PyObject_GC_Track(self);
+    if (value != NULL) Struct_maybe_track(self, value);
     return 0;
 }
 
@@ -7163,7 +7296,7 @@ StructMeta_new_inner(
     }
     else if (
         ((PyTypeObject *)cls)->tp_setattro == Struct_setattro_frozen ||
-        ((PyTypeObject *)cls)->tp_setattro == PyObject_GenericSetAttr
+        ((PyTypeObject *)cls)->tp_setattro == PyBaseObject_Type.tp_setattro
     ) {
         /* Only set non-frozen __setattr__ if it hasn't been defined by the
          * user. All structs will inherit `Struct_setattro_default` from the
@@ -7587,6 +7720,16 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
             PyErr_SetString(
                 PyExc_TypeError,
                 "items in `fields` must be one of `str`, `tuple[str, type]`, or `tuple[str, type, Any]`"
+            );
+            goto cleanup;
+        }
+        int contains = PyDict_Contains(annotations, name);
+        if (contains < 0) goto cleanup;
+        if (contains) {
+            PyErr_Format(
+                PyExc_TypeError,
+                "duplicate field name %R in `fields`",
+                name
             );
             goto cleanup;
         }
@@ -8248,7 +8391,7 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
  * which is all nfields minus any UNSET fields at the end. A decoder fills the
  * fields missing from the end of an array with their defaults, so only those
  * can be left out. An UNSET field before a set field is counted, and
- * Struct_array_like_get_index raises an error for it. */
+ * Struct_array_like_unset_error reports it. */
 static inline Py_ssize_t
 Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
     while (nfields > 0 && MS_UNLIKELY(Struct_get_index_noerror(obj, nfields - 1) == UNSET)) {
@@ -8257,24 +8400,18 @@ Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
     return nfields;
 }
 
-/* Get the value of field index of obj for an array_like encoding, for an index
- * below Struct_array_like_len. An UNSET value there raises a TypeError, so it
- * never reaches the encoder, where an enc_hook could encode a value in the
- * field's place. */
-static PyObject *
-Struct_array_like_get_index(PyObject *obj, Py_ssize_t index) {
-    PyObject *val = Struct_get_index(obj, index);
-    if (MS_UNLIKELY(val == UNSET)) {
-        StructMetaObject *cls = (StructMetaObject *)Py_TYPE(obj);
-        PyErr_Format(
-            PyExc_TypeError,
-            "Struct field %R is UNSET, but array_like structs can omit only "
-            "trailing UNSET fields",
-            PyTuple_GET_ITEM(cls->struct_fields, index)
-        );
-        return NULL;
-    }
-    return val;
+/* Raise a TypeError for an UNSET value at field index of an array_like struct
+ * of type cls, below Struct_array_like_len. The JSON and MessagePack encoders
+ * raise a TypeError for UNSET without calling enc_hook, so their loops call
+ * this only after a field fails to encode, to name the field in the error. */
+static MS_NOINLINE void
+Struct_array_like_unset_error(StructMetaObject *cls, Py_ssize_t index) {
+    PyErr_Format(
+        PyExc_TypeError,
+        "Struct field %R is UNSET, but array_like structs can omit only "
+        "trailing UNSET fields",
+        PyTuple_GET_ITEM(cls->struct_fields, index)
+    );
 }
 
 static MS_INLINE int
@@ -8736,8 +8873,16 @@ Struct_copy(PyObject *self, PyObject *args)
         Struct_set_index(res, i, val);
     }
     /* If self is tracked, then copy is tracked */
-    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self))
+    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self)) {
+#ifdef Py_GIL_DISABLED
+        /* Another thread may have stored a container in self but not started
+         * tracking self yet, so check the copied values as well. */
+        for (i = 0; i < nfields; i++) {
+            if (MS_MAYBE_TRACKED(Struct_get_index_noerror(res, i))) return res;
+        }
+#endif
         PyObject_GC_UnTrack(res);
+    }
     return res;
 error:
     Py_DECREF(res);
@@ -9107,14 +9252,7 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     if (PyObject_GenericSetAttr(obj, name, value) < 0) {
         return NULL;
     }
-    /* Same as `Struct_setattro_default`: a struct holding only scalars may be
-     * untracked, so start tracking it once it holds a container. */
-    if (
-        MS_OBJECT_IS_GC(obj) &&
-        !MS_IS_TRACKED(obj) &&
-        MS_MAYBE_TRACKED(value)
-    )
-        PyObject_GC_Track(obj);
+    Struct_maybe_track(obj, value);
     Py_RETURN_NONE;
 }
 
@@ -10080,7 +10218,7 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
     if (fields == NULL) return NULL;
     if (MS_LIKELY(
         PyDict_CheckExact(fields) &&
-        type->tp_getattro == PyObject_GenericGetAttr
+        type->tp_getattro == PyBaseObject_Type.tp_getattro
     )) {
         return fields;
     }
@@ -10104,8 +10242,11 @@ dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
     iter->fields_pos = 0;
     iter->dict_pos = 0;
     iter->fastpath = false;
+    /* Compare against the slots of PyBaseObject_Type rather than PyAPI_FUNC
+     * addresses: on MinGW those are linker import thunks, not the real
+     * functions in libpython. */
     iter->standard_getattr = (
-        Py_TYPE(obj)->tp_getattro == PyObject_GenericGetAttr
+        Py_TYPE(obj)->tp_getattro == PyBaseObject_Type.tp_getattro
     );
     if (iter->standard_getattr) {
         iter->dict = PyObject_GenericGetDict(obj, NULL);
@@ -10280,6 +10421,7 @@ AssocList_FromObject(PyObject *obj) {
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    ms_encode_utf8_error(NULL);
                     err = 1;
                     break;
                 }
@@ -13705,7 +13847,10 @@ mpack_encode_str(EncoderState *self, PyObject *obj)
 {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
-    if (buf == NULL) return -1;
+    if (buf == NULL) {
+        ms_encode_utf8_error(self->mod);
+        return -1;
+    }
     return mpack_encode_cstr(self, buf, len);
 }
 
@@ -14110,6 +14255,7 @@ mpack_encode_object(EncoderState *self, PyObject *obj)
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    ms_encode_utf8_error(self->mod);
                     err = 1;
                     break;
                 }
@@ -14189,8 +14335,11 @@ mpack_encode_struct_array(
         if (mpack_encode(self, tag_value) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_array_like_get_index(obj, i);
-        if (val == NULL || mpack_encode_inline(self, val) < 0) goto cleanup;
+        PyObject *val = Struct_get_index(obj, i);
+        if (val == NULL || mpack_encode_inline(self, val) < 0) {
+            if (val == UNSET) Struct_array_like_unset_error(struct_type, i);
+            goto cleanup;
+        }
     }
     status = 0;
 cleanup:
@@ -14991,7 +15140,10 @@ static MS_NOINLINE int
 json_encode_str(EncoderState *self, PyObject *obj) {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
-    if (buf == NULL) return -1;
+    if (buf == NULL) {
+        ms_encode_utf8_error(self->mod);
+        return -1;
+    }
     return json_encode_cstr_inline(self, buf, len);
 }
 
@@ -15547,9 +15699,10 @@ json_encode_object(EncoderState *self, PyObject *obj)
         while (PyDict_Next(dict, &pos, &key, &val)) {
             if (MS_LIKELY(PyUnicode_CheckExact(key))) {
                 Py_ssize_t key_len;
-                const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(val == UNSET)) continue;
+                const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    ms_encode_utf8_error(self->mod);
                     err = 1;
                     break;
                 }
@@ -15709,9 +15862,12 @@ json_encode_struct_array(
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
-        PyObject *val = Struct_array_like_get_index(obj, i);
+        PyObject *val = Struct_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (json_encode_inline(self, val) < 0) goto cleanup;
+        if (json_encode_inline(self, val) < 0) {
+            if (val == UNSET) Struct_array_like_unset_error(struct_type, i);
+            goto cleanup;
+        }
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
@@ -17820,7 +17976,7 @@ static PyObject *
 mpack_decode(
     DecoderState *self, TypeNode *type, PathNode *path, bool is_key
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return mpack_decode_raw(self);
     }
     PyObject *obj = mpack_decode_nocustom(self, type, path, is_key);
@@ -18712,13 +18868,42 @@ parse_unicode_end:
     return json_decode_string_view_copy(self, out, is_ascii, start);
 }
 
+/* Validate 8-byte words that have non-ASCII bytes, up to a special character or
+ * an ASCII word. Kept out of line so that the ASCII loop stays small. */
+static MS_NOINLINE uint64_t
+json_skip_non_ascii(JSONDecoderState *self, uint64_t state) {
+    const unsigned char *p = self->input_pos;
+    while (self->input_end - p >= 8) {
+        uint64_t word;
+        memcpy(&word, p, 8);
+        if (!(word & 0x8080808080808080ULL)) break;
+        for (int j = 0; j < 8; j++) {
+            if (MS_UNLIKELY(char_is_special(*p))) goto done;
+            state = utf8_dfa[*p++] >> (state & 63);
+        }
+    }
+done:
+    self->input_pos = (unsigned char *)p;
+    return state;
+}
+
 static int
 json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
+    uint64_t state = UTF8_ACCEPT; /* UTF-8 DFA state, see utf8_dfa */
 
-parse_unicode:
-    /* Loop until `"` or `\` */
+scan_fragment:
+    /* Loop until `"` or `\`, validating non-ASCII bytes on the way. */
     while (self->input_end - self->input_pos >= 8) {
+        uint64_t word;
+        memcpy(&word, self->input_pos, 8);
+        if (MS_UNLIKELY(word & 0x8080808080808080ULL)) {
+            state = json_skip_non_ascii(self, state);
+            if (self->input_end - self->input_pos < 8) break;
+            if (char_is_special(*self->input_pos)) goto parse_unicode_end;
+            /* A sequence cut short by an ASCII byte */
+            if (MS_UNLIKELY((state & 63) != UTF8_ACCEPT)) state = UTF8_REJECT;
+        }
         repeat8(parse_unicode_pre);
         self->input_pos += 8;
         continue;
@@ -18726,15 +18911,20 @@ parse_unicode:
     }
     while (true) {
         if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
-        if (MS_UNLIKELY(char_is_special(*self->input_pos))) break;
+        unsigned char c = *self->input_pos;
+        if (MS_UNLIKELY(char_is_special(c))) break;
+        state = utf8_dfa[c] >> (state & 63);
         self->input_pos++;
     }
 
 parse_unicode_end:
     OPT_FORCE_RELOAD(*self->input_pos);
+    if (MS_UNLIKELY((state & 63) != UTF8_ACCEPT)) state = UTF8_REJECT;
 
     if (MS_LIKELY(*self->input_pos == '"')) {
         self->input_pos++;
+        /* Reported last, so that malformed JSON keeps its own error */
+        if (MS_UNLIKELY(state == UTF8_REJECT)) return ms_err_invalid_utf8();
         return 0;
     }
     else if (*self->input_pos == '\\') {
@@ -18784,7 +18974,7 @@ parse_unicode_end:
                 return -1;
             }
         }
-        goto parse_unicode;
+        goto scan_fragment;
     }
     else {
         json_err_invalid(self, "invalid character");
@@ -19442,7 +19632,7 @@ json_decode_struct_array_inner(
             if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
                 ms_raise_validation_error(
                     path,
-                    "Expected `array` of at most length %zd",
+                    "Expected `array` of at most length %zd%U",
                     nfields
                 );
                 goto error;
@@ -19869,6 +20059,7 @@ json_decode_typeddict(
     unsigned char c;
     char *key = NULL;
     bool first = true;
+    bool is_ascii = true;
     Py_ssize_t key_size, nrequired = 0, pos = 0;
     TypedDictInfo *info = TypeNode_get_typeddict_info(type);
     if (TypedDictInfo_check_initialized(info) < 0) return NULL;
@@ -19902,7 +20093,7 @@ json_decode_typeddict(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -19947,6 +20138,7 @@ json_decode_typeddict(
         }
         else {
             /* Skip unknown fields */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (json_skip(self) < 0) goto error;
         }
     }
@@ -19971,6 +20163,7 @@ json_decode_dataclass(
     unsigned char c;
     char *key = NULL;
     bool first = true;
+    bool is_ascii = true;
     Py_ssize_t key_size, pos = 0;
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
 
@@ -20009,7 +20202,7 @@ json_decode_dataclass(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -20044,6 +20237,7 @@ json_decode_dataclass(
         }
         else {
             /* Skip unknown fields */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (json_skip(self) < 0) goto error;
         }
     }
@@ -20067,6 +20261,7 @@ json_decode_struct_map_inner(
     unsigned char c;
     char *key = NULL;
     bool first = starting_index == 0;
+    bool is_ascii = true;
     StructMetaObject *st_type = info->class;
     PathNode field_path = {path, 0, (PyObject *)st_type};
 
@@ -20099,7 +20294,7 @@ json_decode_struct_map_inner(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -20139,6 +20334,7 @@ json_decode_struct_map_inner(
         }
         else {
             /* Unknown field */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (
                 MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE) &&
                 !StructMeta_is_computed_field(st_type, key, key_size)
@@ -20209,8 +20405,8 @@ json_decode_struct_union(
         /* Parse a string key */
         Py_ssize_t key_size;
         char *key = NULL;
+        bool is_ascii = true;
         if (c == '"') {
-            bool is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) return NULL;
         }
@@ -20246,6 +20442,7 @@ json_decode_struct_union(
             return json_decode_struct_map_inner(self, info, path, i == 0 ? 1 : 0);
         }
         else {
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) return NULL;
             if (json_skip(self) < 0) return NULL;
         }
     }
@@ -20339,7 +20536,7 @@ static PyObject *
 json_decode(
     JSONDecoderState *self, TypeNode *type, PathNode *path
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return json_decode_raw(self);
     }
     PyObject *obj = json_decode_nocustom(self, type, path);
@@ -20771,7 +20968,7 @@ msgspec_json_format(PyObject *self, PyObject *args, PyObject *kwargs)
     }
 
     buffer.buf = NULL;
-    if (ms_get_buffer(buf, &buffer) >= 0) {
+    if (ms_get_buffer_decode(buf, &buffer) >= 0) {
         JSONDecoderState dec;
         EncoderState enc;
 
@@ -20867,7 +21064,7 @@ JSONDecoder_decode(JSONDecoder *self, PyObject *const *args, Py_ssize_t nargs)
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(args[0], &buffer) >= 0) {
+    if (ms_get_buffer_decode(args[0], &buffer) >= 0) {
 
         state.buffer_obj = args[0];
         state.input_start = buffer.buf;
@@ -20934,7 +21131,7 @@ JSONDecoder_decode_lines(JSONDecoder *self, PyObject *const *args, Py_ssize_t na
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(args[0], &buffer) >= 0) {
+    if (ms_get_buffer_decode(args[0], &buffer) >= 0) {
 
         state.buffer_obj = args[0];
         state.input_start = buffer.buf;
@@ -21127,7 +21324,7 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(buf, &buffer) >= 0) {
+    if (ms_get_buffer_decode(buf, &buffer) >= 0) {
         state.buffer_obj = buf;
         state.input_start = buffer.buf;
         state.input_pos = buffer.buf;
@@ -21480,8 +21677,13 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
             }
         }
         for (Py_ssize_t i = 0; i < nfields; i++) {
-            PyObject *val = Struct_array_like_get_index(obj, i);
+            PyObject *val = Struct_get_index(obj, i);
             if (val == NULL) goto cleanup;
+            /* Checked first, because builtin_types can pass UNSET through. */
+            if (MS_UNLIKELY(val == UNSET)) {
+                Struct_array_like_unset_error(struct_type, i);
+                goto cleanup;
+            }
             PyObject *val2 = to_builtins(self, val, is_key);
             if (val2 == NULL) goto cleanup;
             if (is_key) {
@@ -22445,7 +22647,7 @@ static PyObject *
 convert_raw(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
 ) {
-    if (type->types == 0) {
+    if ((type->types & ~MS_EXTRA_FLAG) == 0) {
         Py_INCREF(obj);
         return obj;
     }
