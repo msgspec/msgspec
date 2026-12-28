@@ -594,6 +594,19 @@ ms_decode_utf8(const char *buf, Py_ssize_t size) {
     return out;
 }
 
+static MS_NOINLINE void
+ms_encode_utf8_error(MsgspecState *mod) {
+    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+        if (mod == NULL) mod = msgspec_get_global_state();
+        if (mod == NULL || mod->EncodeError == NULL) return;
+        PyErr_Clear();
+        PyErr_SetString(
+            mod->EncodeError,
+            "String contains lone surrogates"
+        );
+    }
+}
+
 /* Like ms_get_buffer, but converts a lone-surrogate UnicodeEncodeError
  * (from encoding a str input to UTF-8 bytes for parsing) into a
  * DecodeError. */
@@ -2750,13 +2763,7 @@ AssocList_Append(AssocList *list, PyObject *key, PyObject *val) {
     Py_ssize_t key_size;
     const char* key_buf = unicode_str_and_size(key, &key_size);
     if (key_buf == NULL) {
-        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-            PyErr_Clear();
-            PyErr_SetString(
-                msgspec_get_global_state()->EncodeError,
-                "String contains lone surrogates"
-            );
-        }
+        ms_encode_utf8_error(NULL);
         return -1;
     }
 
@@ -10040,13 +10047,7 @@ AssocList_FromObject(PyObject *obj) {
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
-                    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-                        PyErr_Clear();
-                        PyErr_SetString(
-                            msgspec_get_global_state()->EncodeError,
-                            "String contains lone surrogates"
-                        );
-                    }
+                    ms_encode_utf8_error(NULL);
                     err = 1;
                     break;
                 }
@@ -13450,12 +13451,7 @@ mpack_encode_str(EncoderState *self, PyObject *obj)
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
     if (buf == NULL) {
-        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-            PyErr_Clear();
-            PyErr_SetString(
-                self->mod->EncodeError, "String contains lone surrogates"
-            );
-        }
+        ms_encode_utf8_error(self->mod);
         return -1;
     }
     return mpack_encode_cstr(self, buf, len);
@@ -13862,13 +13858,7 @@ mpack_encode_object(EncoderState *self, PyObject *obj)
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
-                    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-                        PyErr_Clear();
-                        PyErr_SetString(
-                            self->mod->EncodeError,
-                            "String contains lone surrogates"
-                        );
-                    }
+                    ms_encode_utf8_error(self->mod);
                     err = 1;
                     break;
                 }
@@ -14713,12 +14703,7 @@ json_encode_str(EncoderState *self, PyObject *obj) {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
     if (buf == NULL) {
-        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-            PyErr_Clear();
-            PyErr_SetString(
-                self->mod->EncodeError, "String contains lone surrogates"
-            );
-        }
+        ms_encode_utf8_error(self->mod);
         return -1;
     }
     return json_encode_cstr_inline(self, buf, len);
@@ -15279,13 +15264,7 @@ json_encode_object(EncoderState *self, PyObject *obj)
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
-                    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-                        PyErr_Clear();
-                        PyErr_SetString(
-                            self->mod->EncodeError,
-                            "String contains lone surrogates"
-                        );
-                    }
+                    ms_encode_utf8_error(self->mod);
                     err = 1;
                     break;
                 }
