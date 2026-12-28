@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Raise `DecodeError`/`EncodeError` instead of `UnicodeEncodeError` for
+  strings containing lone surrogates ({pr}`1419`).
+- Preserve the sign of integer-token negative zero (`-0`) when decoding as
+  `float` or `Decimal` ({pr}`1420`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
   with a `propertyNames` pattern ({issue}`1340`).
 - Raise `DecodeError` for invalid UTF-8 in skipped JSON strings and in

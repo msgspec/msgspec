@@ -98,6 +98,35 @@ class TestEncodeFunction:
         with pytest.raises(TypeError):
             msgspec.json.encode(object())
 
+    @pytest.mark.parametrize(
+        "obj", ["\ud800", "a\ud800b", ["a\ud800b"], {"a\ud800b": 1}]
+    )
+    def test_encode_lone_surrogate(self, obj):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode(obj)
+
+    def test_encode_lone_surrogate_sorted_dict_key(self):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode({"a\ud800b": 1}, order="sorted")
+
+    @pytest.mark.parametrize("order", [None, "deterministic", "sorted"])
+    def test_encode_attrs_lone_surrogate_unset_key(self, order):
+        attrs = pytest.importorskip("attrs")
+
+        @attrs.define(slots=False)
+        class Record:
+            field: int
+
+        obj = Record(3)
+        obj.__dict__["x\ud800"] = msgspec.UNSET
+        assert msgspec.json.decode(msgspec.json.encode(obj, order=order)) == {
+            "field": 3
+        }
+
+        obj.__dict__["x\ud800"] = 1
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode(obj, order=order)
+
     def test_encode_large_object(self):
         """Check that buffer resize works"""
         data = "x" * 4097
@@ -335,6 +364,17 @@ class TestEncoderMisc:
             enc.encode_into(msg, buf, 20)
         assert buf.startswith(prefix + bytes(20 - len(prefix)))
         assert b"Z" not in buf
+
+    @pytest.mark.parametrize(
+        "offset",
+        [sys.maxsize, (sys.maxsize // 3) * 2 + 10, (sys.maxsize // 3) * 2 + 1],
+    )
+    def test_encode_into_large_offset_overflow(self, offset):
+        enc = msgspec.json.Encoder()
+        buf = bytearray(b"abc")
+        with pytest.raises(MemoryError):
+            enc.encode_into(1, buf, offset)
+        assert buf == b"abc"
 
     @pytest.mark.parametrize("n", range(3))
     @pytest.mark.parametrize("iterable", [False, True])
@@ -653,6 +693,42 @@ class TestDecoderMisc:
         # An escaped key containing valid non-ASCII UTF-8 (copy path).
         buf = b'{"k\\ncaf\xc3\xa9": 1, "x": 1}'
         assert msgspec.json.decode(buf, type=S).x == 1
+
+    def test_decode_lone_surrogate_str_input(self):
+        # A str input containing lone surrogates cannot be encoded to UTF-8
+        # for parsing; this must surface as DecodeError, not a bare
+        # UnicodeEncodeError.
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.decode('"\ud800"')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode('"\ud800"')
+
+    def test_decode_lone_surrogate_str_input_lines_and_format(self):
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode_lines('"\ud800"\n')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.format('"\ud800"')
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="requires Python __buffer__")
+    @pytest.mark.parametrize(
+        "decode",
+        [
+            msgspec.json.decode,
+            msgspec.json.Decoder().decode,
+            msgspec.json.Decoder().decode_lines,
+            msgspec.json.format,
+        ],
+    )
+    def test_decode_buffer_unicode_encode_error_preserved(self, decode):
+        error = UnicodeEncodeError("ascii", "é", 0, 1, "buffer exporter error")
+
+        class Buffer:
+            def __buffer__(self, flags):
+                raise error
+
+        with pytest.raises(UnicodeEncodeError) as exc:
+            decode(Buffer())
+        assert exc.value is error
 
     def test_decode_lines_invalid_utf8(self):
         decoder = msgspec.json.Decoder()
@@ -1529,6 +1605,37 @@ class TestFloat:
         x2 = msgspec.json.decode(s)
         assert x == x2
         assert math.copysign(1.0, x) == math.copysign(1.0, x2)
+
+    def test_decode_negative_zero_int_token_as_float(self):
+        x = msgspec.json.decode(b"-0", type=float)
+        assert x == 0.0
+        assert math.copysign(1.0, x) == -1.0
+
+    def test_decode_negative_zero_int_token_as_decimal(self):
+        x = msgspec.json.decode(b"-0", type=decimal.Decimal)
+        assert x == 0
+        assert x.is_signed()
+
+    def test_decode_negative_zero_int_token_as_dict_key(self):
+        x = msgspec.json.decode(b'{"-0": 1}', type=dict[float, int])
+        (key,) = x.keys()
+        assert math.copysign(1.0, key) == -1.0
+
+    def test_decode_negative_zero_int_token_untyped_is_int_zero(self):
+        x = msgspec.json.decode(b"-0")
+        assert x == 0
+        assert isinstance(x, int)
+
+    def test_decode_negative_zero_int_token_prefers_int_in_union(self):
+        x = msgspec.json.decode(b"-0", type=float | int)
+        assert type(x) is int
+        assert x == 0
+
+    def test_decode_negative_zero_int_token_prefers_signed_float_in_union(self):
+        x = msgspec.json.decode(b"-0", type=Decimal | float)
+        assert type(x) is float
+        assert x == 0.0
+        assert math.copysign(1.0, x) == -1.0
 
     @pytest.mark.parametrize("n", range(-15, 15))
     def test_roundtrip_float_powers_10(self, n):
@@ -3467,6 +3574,10 @@ class TestFormat:
 
         assert res == sol
 
+    def test_format_escaped_key(self):
+        msg = rb'{ "a\u0062\"" : 1 }'
+        assert msgspec.json.format(msg, indent=-1) == rb'{"a\u0062\"":1}'
+
     def test_format_str(self):
         assert msgspec.json.format("[1,     2]", indent=0) == "[1, 2]"
 
@@ -3517,3 +3628,14 @@ class TestFormat:
     def test_format_malformed(self, msg, err):
         with pytest.raises(msgspec.DecodeError, match=err):
             msgspec.json.format(msg)
+
+    @pytest.mark.parametrize("msg", [b"[1]", b'{"a":1}', b"[[1]]"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, sys.maxsize - 1, sys.maxsize - 2])
+    def test_format_large_indent_overflow(self, msg, indent):
+        with pytest.raises((MemoryError, OverflowError)):
+            msgspec.json.format(msg, indent=indent)
+
+    @pytest.mark.parametrize("msg", [b"[]", b"{}"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, -sys.maxsize - 1])
+    def test_format_extreme_indent_empty_containers(self, msg, indent):
+        assert msgspec.json.format(msg, indent=indent) == msg
