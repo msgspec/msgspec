@@ -798,6 +798,8 @@ class _Translator:
                     constrs[attr] = val
 
         out = self._translate_inner(t, args, **constrs)
+        if not metadata:
+            return out
 
         # A union that collapses to one member (``X | UnsetType``) or a bound
         # TypeVar can carry its own metadata. It is the inner layer, so start
