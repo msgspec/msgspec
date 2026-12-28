@@ -626,6 +626,65 @@ class TestDecoderMisc:
         buf = b'{"y": "' + b"a" * offset + "é漢😀\\né漢😀".encode() + b'", "x": 1}'
         assert msgspec.json.decode(buf, type=S).x == 1
 
+    @pytest.mark.parametrize("offset", [5, 12, 14, 15, 16])
+    @pytest.mark.parametrize("escape", [rb"\n", rb"\"", rb"\\"])
+    def test_skip_utf8_two_escapes(self, offset, escape):
+        class S(msgspec.Struct):
+            x: int
+
+        decode = msgspec.json.Decoder(S).decode
+        prefix = b'{"y":"' + "界".encode() + rb"\n" + b"a" * (offset - 5)
+        suffix = b"b" * 20 + b'","x":1}'
+        assert decode(prefix + escape + suffix) == S(1)
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            decode(prefix + escape + b"\x80" + suffix)
+        with pytest.raises(msgspec.DecodeError, match="invalid escaped character"):
+            decode(prefix + escape + rb"\q" + suffix)
+
+    @pytest.mark.parametrize("offset", [13, 14, 15, 16])
+    def test_skip_utf8_across_blocks(self, offset):
+        class S(msgspec.Struct):
+            x: int
+
+        decode = msgspec.json.Decoder(S).decode
+        prefix = b'{"x":1,"y":"' + "é".encode() + b"a" * (offset - 2)
+        suffix = rb"\n\u00e9" + b"b" * 24 + b'"}'
+        assert decode(prefix + "🙂".encode() + suffix) == S(1)
+        assert decode(prefix + rb"\"" + suffix) == S(1)
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            decode(prefix + rb"\n" + b"\x80" + suffix)
+        with pytest.raises(msgspec.DecodeError, match="invalid character in unicode"):
+            decode(prefix + rb"\u00xz" + b"\x80" + suffix)
+        for invalid in (b"\xf0\x8f\xbf\xbf", b"\xed\xa0\x80", b"\xc3"):
+            with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+                decode(prefix + invalid + suffix)
+
+    @pytest.mark.parametrize("length", [15, 16, 17, 32, 64])
+    @pytest.mark.parametrize("start", ["é".encode(), rb"\n"])
+    def test_skip_utf8_after_ascii(self, length, start):
+        class S(msgspec.Struct):
+            x: int
+
+        decode = msgspec.json.Decoder(S).decode
+        prefix = b'{"y":"' + start + (b"a" * length + rb"\n") * 4
+        suffix = b"b" * 24 + b'","x":1}'
+        assert decode(prefix + rb"\"" + "界".encode() + suffix) == S(1)
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            decode(prefix + b"\x80" + suffix)
+        with pytest.raises(msgspec.DecodeError, match="invalid escaped character"):
+            decode(prefix + rb"\q" + suffix)
+
+    @pytest.mark.parametrize("padding", [5, 6])
+    def test_skip_short_utf8(self, padding):
+        class S(msgspec.Struct):
+            x: int
+
+        decode = msgspec.json.Decoder(S).decode
+        suffix = b'","x":1}' + b" " * padding
+        assert decode(b'{"y":"' + "界".encode() + suffix) == S(1)
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            decode(b'{"y":"\xe7\x95x' + suffix)
+
     @pytest.mark.parametrize("kind", ["typeddict", "dataclass"])
     def test_decode_invalid_utf8_in_skipped_key(self, kind):
         if kind == "typeddict":
