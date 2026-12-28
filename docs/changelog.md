@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### Bug fixes
+
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
   `float` or `Decimal` ({pr}`1420`).
 - Constrain the format of integer dictionary keys in generated JSON Schema
@@ -12,6 +14,9 @@
   plain attribute assignment in `__post_init__` when decoding or converting
   `array_like` structs, converting with `from_attributes=True`, and
   `msgspec.structs.replace` ({pr}`1392`).
+- Correct `convert`, `yaml.decode` and `toml.decode` stubs to use `TypeForm`
+  for supported type expressions, as the JSON and MessagePack decoders already
+  do ({pr}`1341`).
 
 ## Version 0.23.0 (2026-11-28)
 
