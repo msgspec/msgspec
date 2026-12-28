@@ -182,8 +182,12 @@ def decode(
         else:
             # call `memoryview` first, since `bytes(1)` is actually valid
             str_buf = bytes(memoryview(buf)).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _DecodeError(str(exc)) from None
+
+    try:
         obj = toml.loads(str_buf)
-    except (toml.TOMLDecodeError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise _DecodeError(str(exc)) from None
 
     if type is Any:
