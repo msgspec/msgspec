@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Declare `ValueError` as a base of `DecodeError` in the type stubs, matching
+  the runtime base class hierarchy added in {pr}`790`. Type checkers now
+  accept `DecodeError` and `ValidationError` instances where a `ValueError` is
+  expected ({pr}`1406`).
 - Raise `DecodeError`/`EncodeError` instead of `UnicodeEncodeError` for
   strings containing lone surrogates ({pr}`1419`).
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
