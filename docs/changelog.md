@@ -22,6 +22,8 @@
   plain attribute assignment in `__post_init__` when decoding or converting
   `array_like` structs, converting with `from_attributes=True`, and
   `msgspec.structs.replace` ({pr}`1392`).
+- Sort members of the same plain `Enum` by value when encoding a set
+  with `order="deterministic"` or `order="sorted"` ({pr}`1390`).
 
 ## Version 0.23.0 (2026-11-28)
 

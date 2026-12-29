@@ -13762,6 +13762,68 @@ cleanup:;
     return status;
 }
 
+/* An enum defining only equality may still inherit both ordering methods. */
+static int
+ms_inherits_comparison(PyTypeObject *type, const char *name)
+{
+    /* Look up the descriptor without binding it or invoking a metaclass. */
+    PyObject *key = PyUnicode_FromString(name);
+    if (key == NULL) return -1;
+    PyObject *method = ms_type_lookup_ref(type, key);
+    PyObject *base = ms_type_lookup_ref(&PyBaseObject_Type, key);
+    Py_DECREF(key);
+    int same = method != NULL && method == base;
+    Py_XDECREF(method);
+    Py_XDECREF(base);
+    return same;
+}
+
+static MS_NOINLINE int
+ms_sort_enum_items(MsgspecState *mod, PyObject *items, PyTypeObject *type)
+{
+    Py_ssize_t size = PyList_GET_SIZE(items);
+    for (Py_ssize_t i = 1; i < size; i++) {
+        if (Py_TYPE(PyList_GET_ITEM(items, i)) != type) return PyList_Sort(items);
+    }
+
+    if (type->tp_richcompare != PyBaseObject_Type.tp_richcompare) {
+        int lt = ms_inherits_comparison(type, "__lt__");
+        if (lt < 0) return -1;
+        if (!lt) return PyList_Sort(items);
+        int gt = ms_inherits_comparison(type, "__gt__");
+        if (gt < 0) return -1;
+        if (!gt) return PyList_Sort(items);
+    }
+
+    /* For plain enums these are both the sort keys and the final payloads.
+     * In particular, to_builtins_enum returns _value_ without recursion. */
+    for (Py_ssize_t i = 0; i < size; i++) {
+        PyObject *item = PyList_GET_ITEM(items, i);
+        PyObject *value = PyObject_GetAttr(item, mod->str__value_);
+        if (value == NULL) return -1;
+        PyList_SET_ITEM(items, i, value);
+        Py_DECREF(item);
+    }
+    return PyList_Sort(items) < 0 ? -1 : 1;
+}
+
+/* Return 1 for sorted enum values, 0 for sorted original items, -1 on error. */
+static MS_INLINE int
+ms_sort_set_items(MsgspecState *mod, PyObject *items)
+{
+    if (PyList_GET_SIZE(items) > 1) {
+        PyObject *first = PyList_GET_ITEM(items, 0);
+        PyTypeObject *type = Py_TYPE(first);
+        if (MS_UNLIKELY(Py_TYPE(type) != &PyType_Type) &&
+            !PyLong_Check(first) && !PyUnicode_Check(first) &&
+            !PyTuple_Check(first) && !PyList_Check(first) && !PyDict_Check(first) &&
+            PyType_IsSubtype(Py_TYPE(type), mod->EnumMetaType)) {
+            return ms_sort_enum_items(mod, items, type);
+        }
+    }
+    return PyList_Sort(items);
+}
+
 static int
 mpack_encode_set(EncoderState *self, PyObject *obj)
 {
@@ -13775,7 +13837,7 @@ mpack_encode_set(EncoderState *self, PyObject *obj)
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
         PyObject *temp = PySequence_List(obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
+        if (ms_sort_set_items(self->mod, temp) >= 0) {
             status = mpack_encode_list(self, temp);
         }
         Py_DECREF(temp);
@@ -15148,7 +15210,7 @@ json_encode_set(EncoderState *self, PyObject *obj)
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
         PyObject *temp = PySequence_List(obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
+        if (ms_sort_set_items(self->mod, temp) >= 0) {
             status = json_encode_list(self, temp);
         }
         Py_DECREF(temp);
@@ -21149,11 +21211,12 @@ to_builtins_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
 
     PyObject *list = PySequence_List(obj);
     if (list == NULL) goto cleanup;
-    if (self->order != ORDER_DEFAULT) {
-        if (PyList_Sort(list) < 0) goto cleanup;
-    }
-
     Py_ssize_t size = PyList_GET_SIZE(list);
+    if (self->order != ORDER_DEFAULT) {
+        int sorted = ms_sort_set_items(self->mod, list);
+        if (sorted < 0) goto cleanup;
+        if (sorted) size = 0;  /* Values are already converted. */
+    }
     for (Py_ssize_t i = 0; i < size; i++) {
         PyObject *orig_item = PyList_GET_ITEM(list, i);
         PyObject *new_item = to_builtins(self, orig_item, is_key);
