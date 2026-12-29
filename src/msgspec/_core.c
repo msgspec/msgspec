@@ -15507,7 +15507,10 @@ json_encode_struct_object(
     EncoderState *self, StructMetaObject *struct_type, PyObject *obj
 ) {
     if (MS_UNLIKELY(self->order == ORDER_SORTED)) {
-        return json_encode_and_free_assoclist(self, AssocList_FromStruct(obj), false);
+        /* `tag_field` is not validated like field names, escape the keys */
+        return json_encode_and_free_assoclist(
+            self, AssocList_FromStruct(obj), struct_type->struct_tag_value != NULL
+        );
     }
     PyObject *key, *val, *fields, *defaults, *tag_field, *tag_value;
     Py_ssize_t i, nfields, nunchecked;
