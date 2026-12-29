@@ -777,11 +777,29 @@ class _Translator:
         MsgpackDecoder(tuple[self.types])
         return tuple(self.translate(t) for t in self.types)
 
-    def translate(self, typ):
+    def translate(self, typ: Any, outer: tuple[msgspec.Meta, ...] = ()) -> Type:
         t, args, metadata = _origin_args_metadata(typ)
+
+        if outer:
+            metadata += outer
+
+        # Carry outer annotations through wrappers that resolve to one type.
+        if t is Union and len(args) == 2:
+            if args[0] is _UnsetType:
+                return self.translate(args[1], metadata)
+            if args[1] is _UnsetType:
+                return self.translate(args[0], metadata)
+        elif isinstance(t, TypeVar) and t.__bound__ is not None:
+            return self.translate(t.__bound__, metadata)
+
+        if not metadata:
+            out: Type = self._translate_inner(t, args)
+            return out
 
         # Extract and merge components of any `Meta` annotations
         constrs = {}
+        extra_json_schema = {}
+        extra = {}
         for meta in metadata:
             for attr in (
                 "ge",
@@ -796,24 +814,12 @@ class _Translator:
             ):
                 if (val := getattr(meta, attr)) is not None:
                     constrs[attr] = val
-
-        out = self._translate_inner(t, args, **constrs)
-        if not metadata:
-            return out
-
-        # A union that collapses to one member (``X | UnsetType``) or a bound
-        # TypeVar can carry its own metadata. It is the inner layer, so start
-        # from it and let the `Meta` annotations found here win.
-        extra_json_schema = {}
-        extra = {}
-        if isinstance(out, Metadata):
-            extra_json_schema = dict(out.extra_json_schema or {})
-            extra = dict(out.extra or {})
-            out = out.type
-        for meta in metadata:
-            for attr in ("title", "description", "examples"):
-                if (val := getattr(meta, attr)) is not None:
-                    extra_json_schema[attr] = val
+            if meta.title is not None:
+                extra_json_schema["title"] = meta.title
+            if meta.description is not None:
+                extra_json_schema["description"] = meta.description
+            if meta.examples is not None:
+                extra_json_schema["examples"] = meta.examples
             if meta.extra_json_schema is not None:
                 extra_json_schema = _merge_json(
                     extra_json_schema,
@@ -822,6 +828,10 @@ class _Translator:
             if meta.extra is not None:
                 extra.update(meta.extra)
 
+        if constrs:
+            out = self._translate_inner(t, args, **constrs)
+        else:
+            out = self._translate_inner(t, args)
         if extra_json_schema or extra:
             # If extra metadata is present, wrap the output type in a Metadata
             # wrapper object
@@ -847,8 +857,6 @@ class _Translator:
         if t is Any:
             return AnyType()
         elif isinstance(t, TypeVar):
-            if t.__bound__ is not None:
-                return self.translate(t.__bound__)
             return AnyType()
         elif t is None or t is type(None):
             return NoneType()
@@ -935,8 +943,9 @@ class _Translator:
                 max_length=max_length,
             )
         elif t is Union:
-            args = tuple(self.translate(a) for a in args if a is not _UnsetType)
-            return args[0] if len(args) == 1 else UnionType(args)
+            return UnionType(
+                tuple(self.translate(a) for a in args if a is not _UnsetType)
+            )
         elif t is Literal:
             return LiteralType(_sort_literal_args(args))
         elif _is_enum(t):
