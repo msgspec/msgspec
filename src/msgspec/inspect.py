@@ -342,7 +342,12 @@ class UnionType(Type):
     @property
     def includes_none(self) -> bool:
         """A helper for checking whether ``None`` is included in this union."""
-        return any(isinstance(t, NoneType) for t in self.types)
+        for t in self.types:
+            while isinstance(t, Metadata):
+                t = t.type
+            if isinstance(t, NoneType):
+                return True
+        return False
 
 
 class CollectionType(Type):
