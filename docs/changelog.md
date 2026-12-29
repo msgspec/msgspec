@@ -22,6 +22,10 @@
   plain attribute assignment in `__post_init__` when decoding or converting
   `array_like` structs, converting with `from_attributes=True`, and
   `msgspec.structs.replace` ({pr}`1392`).
+- Fix an inner `Meta` taking precedence over an outer one in `msgspec.inspect`
+  and JSON Schema when the inner one is in a union with `UnsetType`, such as
+  `Annotated[UserId | UnsetType, Meta(description="...")]`, or is the bound of
+  a `TypeVar` ({pr}`1374`).
 
 ## Version 0.23.0 (2026-11-28)
 
