@@ -594,6 +594,37 @@ class TestDateTime:
         with pytest.raises(ValidationError, match="with a timezone component"):
             convert(value, Annotated[cls, Meta(tz=True)])
 
+    @pytest.mark.parametrize("cls", [datetime.time, datetime.datetime])
+    @pytest.mark.parametrize(
+        "offset",
+        [
+            1,
+            datetime.timedelta(days=-1),
+            datetime.timedelta(days=1),
+            datetime.timedelta(days=-1, microseconds=1),
+            datetime.timedelta(days=1, microseconds=-1),
+        ],
+    )
+    def test_tz_constraint_offset_validation(self, cls, offset):
+        class TZ(datetime.tzinfo):
+            def utcoffset(self, dt):
+                assert dt is (value if cls is datetime.datetime else None)
+                return offset
+
+        value = datetime.datetime(2024, 1, 1, tzinfo=TZ(), fold=1)
+        if cls is datetime.time:
+            value = value.timetz()
+
+        typ = Annotated[cls, Meta(tz=True)]
+        try:
+            value.utcoffset()
+        except (TypeError, ValueError) as exc:
+            with pytest.raises(type(exc)) as err:
+                convert(value, typ)
+            assert str(err.value) == str(exc)
+        else:
+            assert convert(value, typ) is value
+
     def test_tz_constraint_utcoffset_error(self):
         class BadTZ(datetime.tzinfo):
             def utcoffset(self, dt):

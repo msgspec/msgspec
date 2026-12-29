@@ -22008,6 +22008,41 @@ convert_memoryview(
     return ms_validation_error("bytes", type, path);
 }
 
+/* Calling tzinfo directly bypasses datetime's offset validation. */
+static bool
+convert_valid_utcoffset(PyObject *offset) {
+    if (MS_UNLIKELY(!PyDelta_Check(offset))) {
+        PyErr_Format(
+            PyExc_TypeError,
+            "tzinfo.utcoffset() must return None or timedelta, not '%.200s'",
+            Py_TYPE(offset)->tp_name
+        );
+        return false;
+    }
+
+    /* Negative offsets are normalized to -1 day plus a positive remainder. */
+    int days = PyDateTime_DELTA_GET_DAYS(offset);
+    if (days == 0) return true;
+    if (days == -1 && (PyDateTime_DELTA_GET_SECONDS(offset) != 0 ||
+                       PyDateTime_DELTA_GET_MICROSECONDS(offset) != 0)) {
+        return true;
+    }
+#if PY314_PLUS
+    PyErr_Format(
+        PyExc_ValueError,
+        "offset must be a timedelta strictly between "
+        "-timedelta(hours=24) and timedelta(hours=24), not %R", offset
+    );
+#else
+    PyErr_SetString(
+        PyExc_ValueError,
+        "offset must be a timedelta strictly between "
+        "-timedelta(hours=24) and timedelta(hours=24)."
+    );
+#endif
+    return false;
+}
+
 static bool
 convert_passes_tz_constraint(
     ConvertState *self, PyObject *obj, PyObject *tz, TypeNode *type, PathNode *path
@@ -22016,9 +22051,17 @@ convert_passes_tz_constraint(
     /* datetime.timezone always has an offset. Other tzinfo objects may
      * return None (e.g. a regional zone on a time without a date). */
     if (tz != Py_None && Py_TYPE(tz) != Py_TYPE(PyDateTime_TimeZone_UTC)) {
-        PyObject *offset = PyObject_CallMethodNoArgs(obj, self->mod->str_utcoffset);
+        PyObject *offset = PyObject_CallMethodOneArg(
+            tz, self->mod->str_utcoffset, PyDateTime_CheckExact(obj) ? obj : Py_None
+        );
         if (offset == NULL) return false;
-        if (offset == Py_None) tz = Py_None;
+        if (offset == Py_None) {
+            tz = Py_None;
+        }
+        else if (!convert_valid_utcoffset(offset)) {
+            Py_DECREF(offset);
+            return false;
+        }
         Py_DECREF(offset);
     }
     return ms_passes_tz_constraint(tz, type, path);
