@@ -21087,6 +21087,7 @@ typedef struct {
     PyObject *enc_hook;
     bool str_keys;
     bool json_schema;
+    bool json_schema_enum;
     bool schema_defaults;
     enum order_mode order;
     uint32_t builtin_types;
@@ -21102,7 +21103,9 @@ to_builtins_enum(ToBuiltinsState *self, PyObject *obj, bool is_key)
     if (value == NULL || !self->json_schema) return value;
     PyObject *out = NULL;
     if (!Py_EnterRecursiveCall(" while serializing an object")) {
-        out = to_builtins(self, value, is_key);
+        ToBuiltinsState state = *self;
+        state.json_schema_enum = true;
+        out = to_builtins(&state, value, is_key);
         Py_LeaveRecursiveCall();
     }
     Py_DECREF(value);
@@ -21640,11 +21643,14 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         obj == Py_None ||
         type == &PyBool_Type ||
         type == &PyLong_Type ||
-        type == &PyUnicode_Type
+        type == &PyUnicode_Type ||
+        (self->json_schema_enum && !is_key &&
+         (PyLong_Check(obj) || PyUnicode_Check(obj)))
     ) {
         goto builtin;
     }
-    else if (type == &PyFloat_Type) {
+    else if (type == &PyFloat_Type ||
+             (self->json_schema_enum && !is_key && PyFloat_Check(obj))) {
         if (self->json_schema && !is_key && !isfinite(PyFloat_AS_DOUBLE(obj))) {
             Py_RETURN_NONE;
         }
@@ -21976,6 +21982,7 @@ msgspec_to_builtins(PyObject *self, PyObject *args, PyObject *kwargs)
     state.mod = msgspec_get_state(self);
     state.str_keys = str_keys;
     state.json_schema = false;
+    state.json_schema_enum = false;
     state.builtin_types = 0;
     state.schema_defaults = false;
     state.builtin_types_seq = NULL;

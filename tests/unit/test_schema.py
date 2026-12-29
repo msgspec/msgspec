@@ -256,6 +256,82 @@ def test_schema_nonfinite_set_defaults(kind, through_hook):
     json.dumps(schema, allow_nan=False)
 
 
+@pytest.mark.parametrize("kind", ["struct", "dataclass", "namedtuple"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "scalar_type, value",
+    [
+        (int, 2),
+        (str, "b"),
+        (float, 1.5),
+        (float, float("inf")),
+        (float, -float("inf")),
+        (float, float("nan")),
+    ],
+)
+def test_schema_enum_scalar_subclass_defaults(kind, nested, scalar_type, value):
+    class Value(scalar_type):
+        pass
+
+    item = Value(value)
+    expected_item = None if scalar_type is float and not math.isfinite(value) else value
+    source = [item, {"item": item, "nonfinite": float("nan")}] if nested else item
+    expected = (
+        [expected_item, {"item": expected_item, "nonfinite": None}]
+        if nested
+        else expected_item
+    )
+    E = enum.Enum("E", {"A": 0, "B": source})
+    if kind == "struct":
+
+        class Example(msgspec.Struct):
+            value: Any = E.B
+
+    elif kind == "dataclass":
+
+        @dataclass
+        class Example:
+            value: Any = E.B
+
+    else:
+        Example = namedtuple("Example", ["value"], defaults=[E.B])
+
+    schema = msgspec.json.schema(Example)
+    component = schema["$defs"]["Example"]
+    field = (
+        component["prefixItems"][0]
+        if kind == "namedtuple"
+        else component["properties"]["value"]
+    )
+    assert field["default"] == expected
+    assert json.loads(json.dumps(schema, allow_nan=False)) == schema
+    assert E.B.value is source
+    if nested:
+        assert field["default"] is not source
+        assert source[0] is source[1]["item"] is item
+        assert math.isnan(source[1]["nonfinite"])
+    assert msgspec.to_builtins(E.B) is source
+    with pytest.raises(TypeError, match="unsupported"):
+        msgspec.to_builtins(item)
+
+    calls = []
+
+    class Direct(msgspec.Struct):
+        enum_value: Any = E.B
+        direct_value: Any = item
+
+    def enc_hook(obj):
+        calls.append(obj)
+        assert obj is item
+        return "hooked"
+
+    direct = msgspec.json.schema(Direct, enc_hook=enc_hook)
+    props = direct["$defs"]["Direct"]["properties"]
+    assert props["enum_value"]["default"] == expected
+    assert props["direct_value"]["default"] == "hooked"
+    assert len(calls) == 1 and calls[0] is item
+
+
 def test_none():
     assert msgspec.json.schema(None) == {"type": "null"}
 
