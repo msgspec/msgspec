@@ -367,6 +367,20 @@ def get_typeddict_info(obj):
     return hints, required
 
 
+def is_dataclass_default(field):
+    try:
+        from dataclasses import _FIELD, MISSING, Field
+    except ImportError:
+        return False
+
+    return (
+        isinstance(field, Field)
+        and field._field_type is _FIELD
+        and field.init is False
+        and field.default is not MISSING
+    )
+
+
 def get_dataclass_info(obj):
     if isinstance(obj, type):
         cls = obj

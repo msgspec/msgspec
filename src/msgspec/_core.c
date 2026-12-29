@@ -540,6 +540,7 @@ typedef struct {
     PyObject *call_annotate_forwardref;
     PyObject *get_typeddict_info;
     PyObject *get_dataclass_info;
+    PyObject *is_dataclass_default;
     PyObject *convert_generic_alias;
     PyObject *rebuild;
     PyObject *types_uniontype;
@@ -9961,6 +9962,7 @@ typedef struct {
     Py_ssize_t dict_pos;
     bool fastpath;
     bool standard_getattr;
+    MsgspecState *mod;
 } DataclassIter;
 
 static MS_INLINE PyObject *
@@ -9991,7 +9993,10 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
 }
 
 static bool
-dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
+dataclass_iter_setup(
+    DataclassIter *iter, MsgspecState *mod, PyObject *obj, PyObject *fields
+) {
+    iter->mod = mod;
     iter->dict = NULL;
 
     if (MS_UNLIKELY(!PyDict_CheckExact(fields))) {
@@ -10085,6 +10090,31 @@ next_field:
                     !PyErr_ExceptionMatches(PyExc_KeyError)) return -1;
                 PyErr_Clear();
             }
+            else if (get == NULL && set == NULL) {
+                Py_INCREF(descr);
+                PyObject *field_obj = PyDict_GetItemWithError(iter->fields, name);
+                if (field_obj == NULL) {
+                    Py_DECREF(descr);
+                    if (PyErr_Occurred()) return -1;
+                    goto next_field;
+                }
+                Py_INCREF(field_obj);
+                PyObject *res = PyObject_CallOneArg(
+                    iter->mod->is_dataclass_default, field_obj
+                );
+                Py_DECREF(field_obj);
+                if (res == NULL) {
+                    Py_DECREF(descr);
+                    return -1;
+                }
+                bool use_default = res == Py_True;
+                Py_DECREF(res);
+                if (use_default) {
+                    val = descr;
+                    goto found_val;
+                }
+                Py_DECREF(descr);
+            }
         }
         goto next_field;
     }
@@ -10111,14 +10141,14 @@ found_val:
 }
 
 static AssocList *
-AssocList_FromDataclass(PyObject *obj, PyObject *fields)
+AssocList_FromDataclass(MsgspecState *mod, PyObject *obj, PyObject *fields)
 {
     if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
 
     bool ok = false;
     AssocList *out = NULL;
     DataclassIter iter;
-    if (!dataclass_iter_setup(&iter, obj, fields)) goto cleanup;
+    if (!dataclass_iter_setup(&iter, mod, obj, fields)) goto cleanup;
 
     out = AssocList_New(PyDict_GET_SIZE(fields));
     if (out == NULL) goto cleanup;
@@ -13914,14 +13944,16 @@ static int
 mpack_encode_dataclass(EncoderState *self, PyObject *obj, PyObject *fields)
 {
     if (MS_UNLIKELY(self->order == ORDER_SORTED)) {
-        return mpack_encode_and_free_assoclist(self, AssocList_FromDataclass(obj, fields));
+        return mpack_encode_and_free_assoclist(
+            self, AssocList_FromDataclass(self->mod, obj, fields)
+        );
     }
 
     if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
 
     int status = -1;
     DataclassIter iter;
-    if (!dataclass_iter_setup(&iter, obj, fields)) goto cleanup;
+    if (!dataclass_iter_setup(&iter, self->mod, obj, fields)) goto cleanup;
 
     /* Cache header offset in case we need to adjust the header after writing */
     Py_ssize_t header_offset = self->output_len;
@@ -15349,7 +15381,7 @@ json_encode_dataclass(EncoderState *self, PyObject *obj, PyObject *fields)
 {
     if (MS_UNLIKELY(self->order == ORDER_SORTED)) {
         return json_encode_and_free_assoclist(
-            self, AssocList_FromDataclass(obj, fields), false
+            self, AssocList_FromDataclass(self->mod, obj, fields), false
         );
     }
 
@@ -15357,7 +15389,7 @@ json_encode_dataclass(EncoderState *self, PyObject *obj, PyObject *fields)
 
     int status = -1;
     DataclassIter iter;
-    if (!dataclass_iter_setup(&iter, obj, fields)) goto cleanup;
+    if (!dataclass_iter_setup(&iter, self->mod, obj, fields)) goto cleanup;
 
     if (ms_write(self, "{", 1) < 0) goto cleanup;
     Py_ssize_t start_offset = self->output_len;
@@ -21367,7 +21399,7 @@ to_builtins_dataclass(ToBuiltinsState *self, PyObject *obj, PyObject *fields)
     bool ok = false;
     PyObject *out = NULL;
     DataclassIter iter;
-    if (!dataclass_iter_setup(&iter, obj, fields)) goto cleanup;
+    if (!dataclass_iter_setup(&iter, self->mod, obj, fields)) goto cleanup;
 
     out = PyDict_New();
     if (out == NULL) goto cleanup;
@@ -23861,6 +23893,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->call_annotate_forwardref);
     Py_CLEAR(st->get_typeddict_info);
     Py_CLEAR(st->get_dataclass_info);
+    Py_CLEAR(st->is_dataclass_default);
     Py_CLEAR(st->rebuild);
     Py_CLEAR(st->types_uniontype);
     Py_CLEAR(st->convert_generic_alias);
@@ -23936,6 +23969,7 @@ msgspec_traverse(PyObject *m, visitproc visit, void *arg)
     Py_VISIT(st->call_annotate_forwardref);
     Py_VISIT(st->get_typeddict_info);
     Py_VISIT(st->get_dataclass_info);
+    Py_VISIT(st->is_dataclass_default);
     Py_VISIT(st->rebuild);
     Py_VISIT(st->types_uniontype);
     Py_VISIT(st->convert_generic_alias);
@@ -24138,6 +24172,7 @@ PyInit__core(void)
     SET_REF(call_annotate_forwardref, "call_annotate_forwardref");
     SET_REF(get_typeddict_info, "get_typeddict_info");
     SET_REF(get_dataclass_info, "get_dataclass_info");
+    SET_REF(is_dataclass_default, "is_dataclass_default");
     SET_REF(typing_annotated_alias, "_AnnotatedAlias");
     SET_REF(rebuild, "rebuild");
     SET_REF(convert_generic_alias, "convert_generic_alias");
