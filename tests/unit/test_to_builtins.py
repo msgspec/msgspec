@@ -850,6 +850,14 @@ class TestOrder:
 
         assert to_builtins(typ(Level), order=order) == [1, 2, 3]
 
+    def test_order_set_enum_bytes(self):
+        class Blob(enum.Enum):
+            B = b"b"
+            A = b"a"
+
+        assert to_builtins(set(Blob), order="sorted") == [b"a", b"b"]
+        assert to_builtins({frozenset(Blob): 1}, order="sorted") == {(b"a", b"b"): 1}
+
     @pytest.mark.parametrize("n", [0, 1, 2])
     @pytest.mark.parametrize(
         "kind",

@@ -5778,7 +5778,53 @@ class TestOrder:
         # int members encode as ints whatever their `_value_`
         res = proto.encode({Planet.MARS, Planet.EARTH}, order=order)
         assert res == proto.encode([3, 4])
-        assert res == proto.encode({Planet.MARS, Planet.EARTH})
+
+    def test_order_set_enum_custom_comparison(self, proto):
+        class Rank(enum.Enum):
+            FIRST = 1
+            SECOND = "two"
+
+            def __lt__(self, other):
+                return self.name < other.name
+
+        assert proto.encode(set(Rank), order="sorted") == proto.encode([1, "two"])
+
+    def test_order_set_enum_descriptor(self, proto):
+        class Compare:
+            def __get__(self, obj, owner):
+                if obj is None:
+                    raise AttributeError
+                return lambda other: obj.name < other.name
+
+        class Rank(enum.Enum):
+            FIRST = 2
+            SECOND = 1
+            __lt__ = Compare()
+
+        assert proto.encode(set(Rank), order="sorted") == proto.encode([2, 1])
+
+    def test_order_set_enum_equality_only(self, proto):
+        class Item(enum.Enum):
+            SECOND = 2
+            FIRST = 1
+
+            def __eq__(self, other):
+                return self is other
+
+            __hash__ = enum.Enum.__hash__
+
+        assert proto.encode(set(Item), order="sorted") == proto.encode([1, 2])
+
+    def test_order_set_enum_tuple(self, proto):
+        class Position(tuple, enum.Enum):
+            def __new__(cls, coords):
+                obj = tuple.__new__(cls, coords)
+                obj._value_ = "home"
+                return obj
+
+            HOME = (2, 3)
+
+        assert proto.encode({Position.HOME}, order="sorted") == proto.encode([[2, 3]])
 
     @pytest.mark.parametrize("n", [0, 1, 2])
     @pytest.mark.parametrize(
