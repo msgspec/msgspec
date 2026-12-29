@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sort sets and frozensets in field defaults in JSON Schema when the converted
+  elements share a sortable scalar type ({pr}`1387`).
 - Declare `ValueError` as a base of `DecodeError` in the type stubs, matching
   the runtime base class hierarchy added in {pr}`790`. Type checkers now
   accept `DecodeError` and `ValidationError` instances where a `ValueError` is
