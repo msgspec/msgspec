@@ -3322,12 +3322,12 @@ class TestTypedDict:
             with pytest.raises(ValidationError, match="missing required field `y`"):
                 dec.decode(proto.encode({"x": 1}))
 
-            for field in ("x", "y"):
+            for field_name in ("x", "y"):
                 for invalid in (-1, 11):
-                    value = {"y": 1, field: invalid}
-                    with pytest.raises(ValidationError, match=rf"\$\.{field}"):
+                    value = {"y": 1, field_name: invalid}
+                    with pytest.raises(ValidationError, match=rf"\$\.{field_name}"):
                         dec.decode(proto.encode(value))
-                    with pytest.raises(ValidationError, match=rf"\$\.{field}"):
+                    with pytest.raises(ValidationError, match=rf"\$\.{field_name}"):
                         msgspec.convert(value, mod.Ex)
 
             schema = msgspec.json.schema(mod.Ex)["$defs"]["Ex"]
