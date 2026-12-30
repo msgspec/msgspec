@@ -3202,6 +3202,7 @@ typedef struct {
     int8_t gc;
     int8_t omit_defaults;
     int8_t forbid_unknown_fields;
+    bool tag_field_needs_escaping;
 } StructMetaObject;
 
 typedef struct StructInfo {
@@ -7131,6 +7132,17 @@ StructMeta_new_inner(
     cls->struct_tag = info.tag;
     Py_XINCREF(info.tag_field);
     cls->struct_tag_field = info.tag_field;
+    cls->tag_field_needs_escaping = false;
+    if (info.tag_field != NULL) {
+        /* Inspect code points without forcing UTF-8 conversion at class creation. */
+        for (Py_ssize_t i = 0; i < PyUnicode_GET_LENGTH(info.tag_field); i++) {
+            Py_UCS4 c = PyUnicode_READ_CHAR(info.tag_field, i);
+            if (c < 0x20 || c == '"' || c == '\\') {
+                cls->tag_field_needs_escaping = true;
+                break;
+            }
+        }
+    }
     Py_XINCREF(info.tag_value);
     cls->struct_tag_value = info.tag_value;
     Py_XINCREF(info.rename);
@@ -15569,7 +15581,9 @@ json_encode_struct_object(
     EncoderState *self, StructMetaObject *struct_type, PyObject *obj
 ) {
     if (MS_UNLIKELY(self->order == ORDER_SORTED)) {
-        return json_encode_and_free_assoclist(self, AssocList_FromStruct(obj), false);
+        return json_encode_and_free_assoclist(
+            self, AssocList_FromStruct(obj), struct_type->tag_field_needs_escaping
+        );
     }
     PyObject *key, *val, *fields, *defaults, *tag_field, *tag_value;
     Py_ssize_t i, nfields, nunchecked;

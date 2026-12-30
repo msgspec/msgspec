@@ -5819,6 +5819,15 @@ class TestOrder:
         with pytest.raises(TypeError):
             proto.encode(frozendict({"x": 1, 1: 2}), order="deterministic")
 
+    @pytest.mark.parametrize("tag_field", ['a"b', "a\\b", "a\nb"])
+    @pytest.mark.parametrize("order", [None, "deterministic", "sorted"])
+    def test_order_struct_tag_field_is_escaped(self, proto, tag_field, order):
+        class Ex(Struct, tag_field=tag_field, tag="t"):
+            x: int
+
+        res = proto.encode(Ex(1), order=order)
+        assert proto.decode(res) == {tag_field: "t", "x": 1}
+
     @pytest.mark.parametrize("typ", [set, frozenset])
     @pytest.mark.parametrize("order", ["deterministic", "sorted"])
     def test_order_set(self, typ, proto, rand, order):
