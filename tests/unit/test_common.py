@@ -3882,6 +3882,17 @@ class TestDataclass:
         assert proto.encode(obj) == proto.encode({"x": 1})
         assert msgspec.to_builtins(obj) == {"x": 1}
 
+    def test_encode_dataclass_default_cached(self, proto, monkeypatch):
+        @dataclass
+        class Test:
+            kind: str = field(default="click", init=False)
+
+        obj = Test()
+        expected = proto.encode({"kind": "click"})
+        assert proto.encode(obj) == expected
+        monkeypatch.setitem(sys.modules, "dataclasses", None)
+        assert proto.encode(obj) == expected
+
     def test_encode_dataclass_no_slots(self, proto):
         @dataclass
         class Test:
