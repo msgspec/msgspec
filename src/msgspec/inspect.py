@@ -737,7 +737,9 @@ def _is_namedtuple(t):
     )
 
 
-def _merge_json(a, b, *, merge_lists=True):
+def _merge_json(
+    a: dict[str, Any], b: dict[str, Any] | None, *, merge_lists: bool = True
+) -> dict[str, Any]:
     if b:
         a = a.copy()
         for key, b_val in b.items():
