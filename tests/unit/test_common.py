@@ -3850,6 +3850,49 @@ class TestDataclass:
         with pytest.raises(RuntimeError, match="eq failed"):
             proto.encode(obj)
 
+    @pytest.mark.parametrize("slots", [False, True])
+    def test_encode_dataclass_init_false_default(self, proto, slots):
+        from dataclasses import InitVar
+
+        Test = make_dataclass(
+            "Test",
+            [
+                ("x", int),
+                ("kind", str, field(default="click", init=False)),
+                ("other", ClassVar[int], field(default=2, init=False)),
+                ("temp", InitVar[int], field(default=3, init=False)),
+                ("missing", object, field(default=msgspec.UNSET, init=False)),
+            ],
+            slots=slots,
+        )
+        obj = Test(1)
+        expected = {"x": 1, "kind": "click"}
+        assert proto.encode(obj) == proto.encode(expected)
+        assert proto.encode(obj, order="sorted") == proto.encode(
+            expected, order="sorted"
+        )
+        assert msgspec.to_builtins(obj) == expected
+
+        obj.kind = "drag"
+        expected["kind"] = "drag"
+        assert proto.encode(obj) == proto.encode(expected)
+        assert msgspec.to_builtins(obj) == expected
+
+        obj.kind = msgspec.UNSET
+        assert proto.encode(obj) == proto.encode({"x": 1})
+        assert msgspec.to_builtins(obj) == {"x": 1}
+
+    def test_encode_dataclass_default_cached(self, proto, monkeypatch):
+        @dataclass
+        class Test:
+            kind: str = field(default="click", init=False)
+
+        obj = Test()
+        expected = proto.encode({"kind": "click"})
+        assert proto.encode(obj) == expected
+        monkeypatch.setitem(sys.modules, "dataclasses", None)
+        assert proto.encode(obj) == expected
+
     def test_encode_dataclass_no_slots(self, proto):
         @dataclass
         class Test:
