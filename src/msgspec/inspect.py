@@ -798,9 +798,13 @@ class _Translator:
             ):
                 if (val := getattr(meta, attr)) is not None:
                     constrs[attr] = val
-            for attr in ("title", "description", "examples"):
+            for attr in ("title", "description"):
                 if (val := getattr(meta, attr)) is not None:
                     extra_json_schema[attr] = val
+            if meta.examples is not None:
+                extra_json_schema["examples"] = _to_builtins(
+                    meta.examples, str_keys=True
+                )
             if meta.extra_json_schema is not None:
                 extra_json_schema = _merge_json(
                     extra_json_schema,
