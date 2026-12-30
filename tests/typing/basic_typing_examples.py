@@ -1,13 +1,13 @@
 # fmt: off
 from __future__ import annotations
 import array
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import decimal
 import pickle
 from typing import Annotated, Any, Final, Literal, final
 
 import msgspec
-from typing_extensions import Buffer, TypeForm, assert_type
+from typing_extensions import Buffer, TypeForm, assert_type, override
 
 
 def check___version__() -> None:
@@ -333,8 +333,25 @@ def check_struct_methods() -> None:
     a.x = a.x + b.y
     repr(a)
 
-    for item in a.__rich_repr__():
-        assert_type(item, tuple[str, Any])
+    assert_type(a.__rich_repr__(), Iterable[Any | tuple[Any] | tuple[str, Any] | tuple[str, Any, Any]])
+
+
+def check_struct_rich_repr_override() -> None:
+    class Bird(msgspec.Struct):
+        name: str
+        eats: list[str]
+        fly: bool = True
+        extinct: bool = False
+
+        @override
+        def __rich_repr__(
+            self, /
+        ) -> Iterable[Any | tuple[Any] | tuple[str, Any] | tuple[str, Any, Any]]:
+            yield self.name
+            yield (self.eats,)
+            yield "eats", self.eats
+            yield "fly", self.fly, True
+            yield "extinct", self.extinct, False
 
 
 def check_struct_attributes() -> None:
