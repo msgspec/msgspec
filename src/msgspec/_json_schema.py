@@ -309,13 +309,16 @@ class _SchemaGenerator:
         """Converts a Type to a json-schema."""
         schema: dict[str, Any] = {}
 
+        extra: dict[str, Any] = {}
         while isinstance(t, mi.Metadata):
-            schema = mi._merge_json(schema, t.extra_json_schema)
+            extra = mi._merge_json(extra, t.extra_json_schema)
             t = t.type
 
         if check_ref and hasattr(t, "cls"):
             if (name := self.name_map.get(t.cls)) is not None:
                 schema["$ref"] = self.ref_template.format(name=name)
+                if extra:
+                    schema = mi._merge_json(schema, extra)
                 return schema
 
         if isinstance(t, (mi.AnyType, mi.RawType)):
@@ -577,11 +580,13 @@ class _SchemaGenerator:
             if self.schema_hook is not None:
                 try:
                     # An empty schema accepts any value.
-                    schema = mi._merge_json(self.schema_hook(t.cls).copy(), schema)
+                    schema = self.schema_hook(t.cls).copy()
+                    if extra:
+                        schema = mi._merge_json(schema, extra)
                     return schema
                 except NotImplementedError:
                     pass
-            if not schema:
+            if not extra:
                 raise TypeError(
                     "Generating JSON schema for custom types requires either:\n"
                     "- specifying a `schema_hook`\n"
@@ -589,8 +594,11 @@ class _SchemaGenerator:
                     "\n"
                     f"type {t.cls!r} is not supported"
                 )
+            return extra
         else:
             # This should be unreachable
             raise TypeError(f"json-schema doesn't support type {t!r}")
 
+        if extra:
+            schema = mi._merge_json(schema, extra, merge_lists=False)
         return schema
