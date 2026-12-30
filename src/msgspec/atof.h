@@ -229,6 +229,11 @@ eisel_lemire(uint64_t man, int32_t exp) {
 		ret_exp2++;
 	}
 
+    /* Leave overflow, including a carry from rounding, to the exact fallback. */
+    if (ret_exp2 >= 0x7FF) {
+        return -1;
+    }
+
     /* Construct final output */
 	ret_mantissa &= 0x000FFFFFFFFFFFFF;
     return ((int64_t)(ret_mantissa | (ret_exp2 << 52)));
