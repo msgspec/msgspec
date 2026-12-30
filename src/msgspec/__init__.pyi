@@ -89,6 +89,9 @@ def field(*, default_factory: Callable[[], _T], name: str | None = None) -> _T: 
 @overload
 def field(*, name: str | None = None) -> Any: ...
 
+# Some type checkers only treat `property` itself as read-only
+computed_field = property
+
 @dataclass_transform(field_specifiers=(field,))
 class Struct(metaclass=StructMeta):
     __struct_fields__: ClassVar[tuple[str, ...]]

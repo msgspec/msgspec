@@ -26,6 +26,9 @@
   `msgspec.structs.replace` ({pr}`1392`).
 - Sort members of the same plain `Enum` by value when encoding a set
   with `order="deterministic"` or `order="sorted"` ({pr}`1390`).
+- Add {class}`msgspec.computed_field`, for `Struct` properties that are included
+  when encoding ({issue}`573`).
+- Fix a crash when encoding a struct with a missing attribute with `order="sorted"`.
 
 ## Version 0.23.0 (2026-11-28)
 

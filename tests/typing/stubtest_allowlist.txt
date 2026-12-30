@@ -21,5 +21,10 @@ msgspec\.msgpack\.Ext\.__init__
 msgspec\.msgpack\.Ext\.__new__
 msgspec\.UnsetType\.__new__
 
+# Stubbed as an alias of `property`, since some type checkers don't treat
+# subclasses of it as read-only.
+msgspec\.computed_field
+msgspec\.computed_field\.__init__
+
 # Private, intentionally unstubbed helper module.
 msgspec\._utils\..*

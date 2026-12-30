@@ -12,6 +12,8 @@ Structs
 
 .. autofunction:: field
 
+.. autoclass:: computed_field
+
 .. autofunction:: defstruct
 
 .. autofunction:: msgspec.structs.replace
