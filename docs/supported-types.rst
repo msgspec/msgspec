@@ -42,6 +42,7 @@ Most combinations of the following types are supported (with a few restrictions)
 - `enum.Flag` types
 - `enum.IntFlag` types
 - `dataclasses.dataclass` types
+- `types.MappingProxyType`
 
 **Typing module types**
 
@@ -796,6 +797,19 @@ respective types (if specified).
     Traceback (most recent call last):
       File "<stdin>", line 1, in <module>
     msgspec.ValidationError: Expected `int`, got `str` - at `$[...]`
+
+``types.MappingProxyType``
+--------------------------
+
+A read-only mapping proxy encodes as an object/map in all protocols. Decoding
+into `types.MappingProxyType` constructs a read-only view of a new dictionary.
+Type arguments validate its keys and values, as for `dict`.
+
+.. code-block:: python
+
+    >>> from types import MappingProxyType
+    >>> msgspec.json.decode(b'{"x":1}', type=MappingProxyType[str, int])
+    mappingproxy({'x': 1})
 
 ``TypedDict``
 -------------

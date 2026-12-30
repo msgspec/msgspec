@@ -292,6 +292,7 @@ _CONCRETE_TYPES = {
     set: set,
     frozenset: frozenset,
     dict: dict,
+    types.MappingProxyType: types.MappingProxyType,
     typing.List: list,
     typing.Tuple: tuple,
     typing.Set: set,

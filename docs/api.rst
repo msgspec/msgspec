@@ -173,6 +173,7 @@ Inspect
 .. autoclass:: SetType
 .. autoclass:: FrozenSetType
 .. autoclass:: DictType
+.. autoclass:: MappingProxyType
 .. autoclass:: TypedDictType
 .. autoclass:: FrozenDictType
 .. autoclass:: VarTupleType
