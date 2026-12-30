@@ -201,6 +201,13 @@ class TestToBuiltins:
     def test_str(self):
         assert to_builtins("abc") == "abc"
 
+    @pytest.mark.parametrize("typ", [int, float, str])
+    def test_scalar_subclass_enc_hook(self, typ):
+        class Custom(typ):
+            pass
+
+        assert to_builtins([Custom("1")], enc_hook=lambda obj: "hook") == ["hook"]
+
     @pytest.mark.parametrize("typ", [bytes, bytearray, memoryview])
     @pytest.mark.parametrize("size", range(5))
     def test_binary(self, typ, size):
@@ -379,6 +386,13 @@ class TestToBuiltins:
         assert to_builtins({"banana": 1}, str_keys=True) == {"banana": 1}
         assert to_builtins({FruitInt.BANANA: 1}, str_keys=True) == {"2": 1}
         assert to_builtins({2: 1}, str_keys=True) == {"2": 1}
+
+    def test_bytes_key_and_value(self):
+        data = {b"key": b"value"}
+        assert to_builtins(data, builtin_types=(bytes,)) == data
+        assert to_builtins(data, builtin_types=(bytes,), str_keys=True) == {
+            "a2V5": b"value"
+        }
 
     def test_dict_str_keys_builtin_types(self):
         """With `str_keys`, keys of a type in `builtin_types` still become strings"""
