@@ -576,7 +576,8 @@ class _SchemaGenerator:
             if self.schema_hook is not None:
                 try:
                     # An empty schema accepts any value.
-                    return mi._merge_json(self.schema_hook(t.cls).copy(), schema)
+                    schema = mi._merge_json(self.schema_hook(t.cls).copy(), schema)
+                    return schema
                 except NotImplementedError:
                     pass
             if not schema:
