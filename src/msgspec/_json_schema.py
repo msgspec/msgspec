@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from typing import Any, Final
 
 from . import inspect as mi, to_builtins
+from ._core import _schema_default  # type: ignore[import-not-found]
 
 __all__ = ("schema", "schema_components")
 
@@ -511,8 +512,8 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(
-                        field.default, str_keys=True, enc_hook=self.enc_hook
+                    field_schema["default"] = _schema_default(
+                        field.default, self.enc_hook
                     )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
@@ -551,8 +552,8 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(
-                        field.default, str_keys=True, enc_hook=self.enc_hook
+                    field_schema["default"] = _schema_default(
+                        field.default, self.enc_hook
                     )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(

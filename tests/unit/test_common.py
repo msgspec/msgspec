@@ -5838,6 +5838,87 @@ class TestOrder:
         with pytest.raises(TypeError):
             proto.encode({"x", 1}, order="deterministic")
 
+    @pytest.mark.parametrize("typ", [set, frozenset])
+    @pytest.mark.parametrize("order", ["deterministic", "sorted"])
+    def test_order_set_enum(self, typ, proto, order):
+        class Color(enum.Enum):
+            RED = "red"
+            GREEN = "green"
+            BLUE = "blue"
+
+        class Level(enum.Enum):
+            HIGH = 3
+            LOW = 1
+            MID = 2
+
+        res = proto.encode(typ(Color), order=order)
+        assert res == proto.encode(["blue", "green", "red"])
+
+        res = proto.encode(typ(Level), order=order)
+        assert res == proto.encode([1, 2, 3])
+
+    @pytest.mark.parametrize("order", ["deterministic", "sorted"])
+    def test_order_set_enum_mixin_custom_value(self, proto, order):
+        class Planet(int, enum.Enum):
+            def __new__(cls, n, label):
+                obj = int.__new__(cls, n)
+                obj._value_ = label
+                return obj
+
+            EARTH = (3, "earth")
+            MARS = (4, "aardvark")
+
+        # int members encode as ints whatever their `_value_`
+        res = proto.encode({Planet.MARS, Planet.EARTH}, order=order)
+        assert res == proto.encode([3, 4])
+
+    def test_order_set_enum_custom_comparison(self, proto):
+        class Rank(enum.Enum):
+            FIRST = 1
+            SECOND = "two"
+
+            def __lt__(self, other):
+                return self.name < other.name
+
+        assert proto.encode(set(Rank), order="sorted") == proto.encode([1, "two"])
+
+    def test_order_set_enum_descriptor(self, proto):
+        class Compare:
+            def __get__(self, obj, owner):
+                if obj is None:
+                    raise AttributeError
+                return lambda other: obj.name < other.name
+
+        class Rank(enum.Enum):
+            FIRST = 2
+            SECOND = 1
+            __lt__ = Compare()
+
+        assert proto.encode(set(Rank), order="sorted") == proto.encode([2, 1])
+
+    def test_order_set_enum_equality_only(self, proto):
+        class Item(enum.Enum):
+            SECOND = 2
+            FIRST = 1
+
+            def __eq__(self, other):
+                return self is other
+
+            __hash__ = enum.Enum.__hash__
+
+        assert proto.encode(set(Item), order="sorted") == proto.encode([1, 2])
+
+    def test_order_set_enum_tuple(self, proto):
+        class Position(tuple, enum.Enum):
+            def __new__(cls, coords):
+                obj = tuple.__new__(cls, coords)
+                obj._value_ = "home"
+                return obj
+
+            HOME = (2, 3)
+
+        assert proto.encode({Position.HOME}, order="sorted") == proto.encode([[2, 3]])
+
     @pytest.mark.parametrize("n", [0, 1, 2])
     @pytest.mark.parametrize(
         "kind",

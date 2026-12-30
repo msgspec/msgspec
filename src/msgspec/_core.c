@@ -14000,6 +14000,68 @@ cleanup:;
     return status;
 }
 
+/* An enum defining only equality may still inherit both ordering methods. */
+static int
+ms_inherits_comparison(PyTypeObject *type, const char *name)
+{
+    /* Look up the descriptor without binding it or invoking a metaclass. */
+    PyObject *key = PyUnicode_FromString(name);
+    if (key == NULL) return -1;
+    PyObject *method = ms_type_lookup_ref(type, key);
+    PyObject *base = ms_type_lookup_ref(&PyBaseObject_Type, key);
+    Py_DECREF(key);
+    int same = method != NULL && method == base;
+    Py_XDECREF(method);
+    Py_XDECREF(base);
+    return same;
+}
+
+static MS_NOINLINE int
+ms_sort_enum_items(MsgspecState *mod, PyObject *items, PyTypeObject *type)
+{
+    Py_ssize_t size = PyList_GET_SIZE(items);
+    for (Py_ssize_t i = 1; i < size; i++) {
+        if (Py_TYPE(PyList_GET_ITEM(items, i)) != type) return PyList_Sort(items);
+    }
+
+    if (type->tp_richcompare != PyBaseObject_Type.tp_richcompare) {
+        int lt = ms_inherits_comparison(type, "__lt__");
+        if (lt < 0) return -1;
+        if (!lt) return PyList_Sort(items);
+        int gt = ms_inherits_comparison(type, "__gt__");
+        if (gt < 0) return -1;
+        if (!gt) return PyList_Sort(items);
+    }
+
+    /* For plain enums these are both the sort keys and the final payloads.
+     * In particular, to_builtins_enum returns _value_ without recursion. */
+    for (Py_ssize_t i = 0; i < size; i++) {
+        PyObject *item = PyList_GET_ITEM(items, i);
+        PyObject *value = PyObject_GetAttr(item, mod->str__value_);
+        if (value == NULL) return -1;
+        PyList_SET_ITEM(items, i, value);
+        Py_DECREF(item);
+    }
+    return PyList_Sort(items) < 0 ? -1 : 1;
+}
+
+/* Return 1 for sorted enum values, 0 for sorted original items, -1 on error. */
+static MS_INLINE int
+ms_sort_set_items(MsgspecState *mod, PyObject *items)
+{
+    if (PyList_GET_SIZE(items) > 1) {
+        PyObject *first = PyList_GET_ITEM(items, 0);
+        PyTypeObject *type = Py_TYPE(first);
+        if (MS_UNLIKELY(Py_TYPE(type) != &PyType_Type) &&
+            !PyLong_Check(first) && !PyUnicode_Check(first) &&
+            !PyTuple_Check(first) && !PyList_Check(first) && !PyDict_Check(first) &&
+            PyType_IsSubtype(Py_TYPE(type), mod->EnumMetaType)) {
+            return ms_sort_enum_items(mod, items, type);
+        }
+    }
+    return PyList_Sort(items);
+}
+
 static int
 mpack_encode_set(EncoderState *self, PyObject *obj)
 {
@@ -14013,7 +14075,7 @@ mpack_encode_set(EncoderState *self, PyObject *obj)
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
         PyObject *temp = PySequence_List(obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
+        if (ms_sort_set_items(self->mod, temp) >= 0) {
             status = mpack_encode_list(self, temp);
         }
         Py_DECREF(temp);
@@ -15424,7 +15486,7 @@ json_encode_set(EncoderState *self, PyObject *obj)
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
         PyObject *temp = PySequence_List(obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
+        if (ms_sort_set_items(self->mod, temp) >= 0) {
             status = json_encode_list(self, temp);
         }
         Py_DECREF(temp);
@@ -21370,6 +21432,7 @@ typedef struct {
     MsgspecState *mod;
     PyObject *enc_hook;
     bool str_keys;
+    bool schema_defaults;
     enum order_mode order;
     uint32_t builtin_types;
     PyObject *builtin_types_seq;
@@ -21488,6 +21551,31 @@ cleanup:
     return out;
 }
 
+/* Restrict comparisons to exact builtins with a total order. */
+static MS_INLINE bool
+schema_sortable_scalar(PyObject *item)
+{
+    return PyUnicode_CheckExact(item) || PyLong_CheckExact(item) ||
+           PyBool_Check(item) ||
+           (PyFloat_CheckExact(item) && !isnan(PyFloat_AS_DOUBLE(item)));
+}
+
+static bool
+schema_sortable_list(PyObject *list)
+{
+    Py_ssize_t n = PyList_GET_SIZE(list);
+    if (n < 2) return false;
+    PyObject *first = PyList_GET_ITEM(list, 0);
+    if (!schema_sortable_scalar(first)) return false;
+    PyTypeObject *type = Py_TYPE(first);
+    for (Py_ssize_t i = 1; i < n; i++) {
+        PyObject *item = PyList_GET_ITEM(list, i);
+        if (Py_TYPE(item) != type) return false;
+        if (type == &PyFloat_Type && isnan(PyFloat_AS_DOUBLE(item))) return false;
+    }
+    return true;
+}
+
 static PyObject *
 to_builtins_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     PyObject *out = NULL;
@@ -21495,11 +21583,12 @@ to_builtins_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
 
     PyObject *list = PySequence_List(obj);
     if (list == NULL) goto cleanup;
-    if (self->order != ORDER_DEFAULT) {
-        if (PyList_Sort(list) < 0) goto cleanup;
-    }
-
     Py_ssize_t size = PyList_GET_SIZE(list);
+    if (self->order != ORDER_DEFAULT) {
+        int sorted = ms_sort_set_items(self->mod, list);
+        if (sorted < 0) goto cleanup;
+        if (sorted) size = 0;  /* Values are already converted. */
+    }
     for (Py_ssize_t i = 0; i < size; i++) {
         PyObject *orig_item = PyList_GET_ITEM(list, i);
         PyObject *new_item = to_builtins(self, orig_item, is_key);
@@ -21519,6 +21608,44 @@ cleanup:
     Py_LeaveRecursiveCall();
     Py_XDECREF(list);
     return out;
+}
+
+/* Schema defaults are ordered per set, after conversion. Keep the extra
+ * checks out of the public to_builtins_set loop. */
+static MS_NOINLINE PyObject *
+to_builtins_schema_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
+    if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
+    PyObject *items = PySequence_List(obj);
+    if (items == NULL) goto done;
+
+    /* Exact scalars outside keys already have their final representation. */
+    if (is_key || !schema_sortable_list(items)) {
+        Py_ssize_t size = PyList_GET_SIZE(items);
+        for (Py_ssize_t i = 0; i < size; i++) {
+            PyObject *item = PyList_GET_ITEM(items, i);
+            PyObject *value = to_builtins(self, item, is_key);
+            if (value == NULL) {
+                Py_CLEAR(items);
+                goto done;
+            }
+            PyList_SET_ITEM(items, i, value);
+            Py_DECREF(item);
+        }
+        if (!schema_sortable_list(items)) goto finish;
+    }
+    if (PyList_Sort(items) < 0) {
+        Py_CLEAR(items);
+        goto done;
+    }
+finish:
+    if (is_key) {
+        PyObject *key = PyList_AsTuple(items);
+        Py_DECREF(items);
+        items = key;
+    }
+done:
+    Py_LeaveRecursiveCall();
+    return items;
 }
 
 static void
@@ -21957,6 +22084,9 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         return to_builtins_uuid(self, obj);
     }
     else if (PyAnySet_Check(obj)) {
+        if (MS_UNLIKELY(self->schema_defaults)) {
+            return to_builtins_schema_set(self, obj, is_key);
+        }
         return to_builtins_set(self, obj, is_key);
     }
     else if (!PyType_Check(obj) && type->tp_dict != NULL) {
@@ -22080,6 +22210,30 @@ error:
 }
 
 
+/* Keep schema ordering separate from the public order modes, which also
+ * reorder mappings. */
+static PyObject *
+msgspec_schema_default(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "_schema_default takes two arguments");
+        return NULL;
+    }
+    PyObject *hook = args[1] == Py_None ? NULL : args[1];
+    if (hook != NULL && !PyCallable_Check(hook)) {
+        PyErr_SetString(PyExc_TypeError, "enc_hook must be callable");
+        return NULL;
+    }
+    ToBuiltinsState state = {
+        .mod = msgspec_get_state(self),
+        .str_keys = true,
+        .schema_defaults = true,
+        .enc_hook = hook,
+        .order = ORDER_DEFAULT,
+    };
+    return to_builtins(&state, args[0], false);
+}
+
 PyDoc_STRVAR(msgspec_to_builtins__doc__,
 "to_builtins(obj, *, str_keys=False, builtin_types=None, enc_hook=None, order=None)\n"
 "--\n"
@@ -22186,6 +22340,7 @@ msgspec_to_builtins(PyObject *self, PyObject *args, PyObject *kwargs)
     state.mod = msgspec_get_state(self);
     state.str_keys = str_keys;
     state.builtin_types = 0;
+    state.schema_defaults = false;
     state.builtin_types_seq = NULL;
 
     state.order = parse_order_arg(order);
@@ -24165,6 +24320,9 @@ static struct PyMethodDef msgspec_methods[] = {
     {
         "json_format", (PyCFunction) msgspec_json_format, METH_VARARGS | METH_KEYWORDS,
         msgspec_json_format__doc__,
+    },
+    {
+        "_schema_default", (PyCFunction) msgspec_schema_default, METH_FASTCALL, NULL,
     },
     {
         "to_builtins", (PyCFunction) msgspec_to_builtins, METH_VARARGS | METH_KEYWORDS,
