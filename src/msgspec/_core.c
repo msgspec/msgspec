@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <limits.h>
 #include <float.h>
+#if defined(__SSE2__) && defined(__GNUC__)
+#include <emmintrin.h>
+#endif
 
 #define PY_SSIZE_T_CLEAN
 #include "Python.h"
@@ -18135,7 +18138,7 @@ json_remaining(JSONDecoderState *self, ptrdiff_t remaining)
     return self->input_end - self->input_pos >= remaining;
 }
 
-static PyObject *
+static MS_NOINLINE PyObject *
 json_err_invalid(JSONDecoderState *self, const char *msg)
 {
     PyErr_Format(
@@ -18587,10 +18590,113 @@ parse_unicode_end:
     return json_decode_string_view_copy(self, out, is_ascii, start);
 }
 
+#if defined(__SSE2__) && defined(__GNUC__)
+static const unsigned char json_short_escape[256] = {
+    ['"'] = 1, ['\\'] = 1,
+    ['/'] = 1, ['b'] = 1, ['f'] = 1,
+    ['n'] = 1, ['r'] = 1, ['t'] = 1
+};
+
+/* Leave surrogates and invalid escapes to the scalar parser. */
+static MS_INLINE bool
+json_plain_hex_escape(const unsigned char *p, const unsigned char *end) {
+    return end - p >= 6 && (p[2] | 0x20) != 'd' &&
+           Py_ISXDIGIT(p[2]) && Py_ISXDIGIT(p[3]) &&
+           Py_ISXDIGIT(p[4]) && Py_ISXDIGIT(p[5]);
+}
+
+/* Signed values below 32 include both control and non-ASCII bytes. */
+static MS_INLINE unsigned
+json_ascii_stop_mask(__m128i x) {
+    __m128i quote = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+    __m128i slash = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+    __m128i low = _mm_cmplt_epi8(x, _mm_set1_epi8(32));
+    return _mm_movemask_epi8(_mm_or_si128(low, _mm_or_si128(quote, slash)));
+}
+
+/* Validate complete code points only. Resume the scalar check on any
+ * incomplete or invalid input to preserve the order of JSON errors. */
+static MS_INLINE bool
+json_skip_utf8_blocks(JSONDecoderState *self) {
+    unsigned char *p = self->input_pos;
+    unsigned pending = 0;
+    /* The range and escape checks also read the next byte. */
+    while (self->input_end - p >= 17) {
+        __m128i x = _mm_loadu_si128((const __m128i *)p);
+        __m128i quote = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+        __m128i slash = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+        __m128i ctrl = _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(31)), x);
+        unsigned stop = _mm_movemask_epi8(_mm_or_si128(ctrl, _mm_or_si128(quote, slash)));
+        /* Check the entire block. If bytes past a delimiter are invalid,
+         * the scalar path will still stop at that delimiter first. */
+        unsigned high = _mm_movemask_epi8(x);
+        __m128i continuation = _mm_cmplt_epi8(x, _mm_set1_epi8((char)0xc0));
+        unsigned cont = _mm_movemask_epi8(continuation);
+        unsigned lead = high ^ cont;
+        unsigned three = lead & _mm_movemask_epi8(_mm_slli_epi16(x, 2));
+        unsigned four = three & _mm_movemask_epi8(_mm_slli_epi16(x, 3));
+        /* Each lead byte requires 1, 2 or 3 following continuation bytes. */
+        unsigned expected = pending | (lead << 1) | (three << 2) | (four << 3);
+        if ((expected & 0xffff) != cont) break;
+        /* The second byte determines which leads are invalid.
+         * Below 0xA0 exclude 0xE0, otherwise 0xED. Likewise for
+         * 0xF0 and 0xF4 with the boundary at 0x90. */
+        __m128i bad = _mm_or_si128(_mm_cmplt_epi8(x, _mm_set1_epi8((char)0xc2)),
+                                   _mm_cmpgt_epi8(x, _mm_set1_epi8((char)0xf4)));
+        if (three) {
+            __m128i y = _mm_loadu_si128((const __m128i *)(p + 1));
+            __m128i ge_a0 = _mm_cmpgt_epi8(y, _mm_set1_epi8((char)0x9f));
+            __m128i ge_90 = _mm_cmpgt_epi8(y, _mm_set1_epi8((char)0x8f));
+            __m128i bad3 = _mm_or_si128(_mm_set1_epi8((char)0xe0),
+                                        _mm_and_si128(ge_a0, _mm_set1_epi8(0x0d)));
+            __m128i bad4 = _mm_or_si128(_mm_set1_epi8((char)0xf0),
+                                        _mm_and_si128(ge_90, _mm_set1_epi8(0x04)));
+            bad = _mm_or_si128(bad, _mm_or_si128(_mm_cmpeq_epi8(x, bad3),
+                                                  _mm_cmpeq_epi8(x, bad4)));
+        }
+        if (lead & _mm_movemask_epi8(bad)) break;
+        pending = expected >> 16;
+        /* Hex digits beyond this block are also plain ASCII. Leave
+         * surrogate pairs and malformed escapes to the scalar path. */
+        while (stop) {
+            unsigned i = __builtin_ctz(stop);
+            if (p[i] != '\\') break;
+            unsigned char c = p[i + 1];
+            if (json_short_escape[c]) {
+                stop &= ~(3u << i);
+                /* At the block boundary consume the escaped byte too. */
+                if (i == 15) p++;
+                else if (i <= 12 && p[i + 2] == '\\' && json_short_escape[p[i + 3]]) {
+                    stop &= ~(3u << (i + 2));
+                }
+            }
+            else if (c == 'u' && json_plain_hex_escape(p + i, self->input_end)) {
+                stop &= stop - 1;
+            }
+            else break;
+        }
+        if (stop) {
+            self->input_pos = p + __builtin_ctz(stop);
+            return true;
+        }
+        p += 16;
+    }
+    /* Retry from the lead byte if its sequence spans two blocks. */
+    if (pending) {
+        do { p--; } while (p > self->input_pos && (*p & 0xc0) == 0x80);
+    }
+    self->input_pos = p;
+    return false;
+}
+#endif
+
 /* Validate 8-byte words that have non-ASCII bytes, up to a special character or
  * an ASCII word. Kept out of line so that the ASCII loop stays small. */
 static MS_NOINLINE uint64_t
 json_skip_non_ascii(JSONDecoderState *self, uint64_t state) {
+#if defined(__SSE2__) && defined(__GNUC__)
+    if (json_skip_utf8_blocks(self)) return state;
+#endif
     const unsigned char *p = self->input_pos;
     while (self->input_end - p >= 8) {
         uint64_t word;
@@ -18617,6 +18723,17 @@ scan_fragment:
         uint64_t word;
         memcpy(&word, self->input_pos, 8);
         if (MS_UNLIKELY(word & 0x8080808080808080ULL)) {
+#if defined(__SSE2__) && defined(__GNUC__)
+            if (char_is_special(*self->input_pos)) goto parse_unicode_end;
+            /* A quote not preceded by a backslash ends the string.
+             * Leave short tails and any preceding escapes to the scalar loop. */
+            __m128i x = _mm_loadl_epi64((const __m128i *)self->input_pos);
+            __m128i quote = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+            __m128i slash = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+            if (_mm_movemask_epi8(quote) & ~(_mm_movemask_epi8(slash) << 1)) {
+                break;
+            }
+#endif
             state = json_skip_non_ascii(self, state);
             if (self->input_end - self->input_pos < 8) break;
             if (char_is_special(*self->input_pos)) goto parse_unicode_end;
@@ -18693,6 +18810,36 @@ parse_unicode_end:
                 return -1;
             }
         }
+#if defined(__SSE2__) && defined(__GNUC__)
+        if (self->input_pos < self->input_end && *self->input_pos == '"') {
+            goto parse_unicode_end;
+        }
+        /* Skip ASCII and complete escapes. */
+        while (self->input_end - self->input_pos >= 17) {
+            __m128i x = _mm_loadu_si128((const __m128i *)self->input_pos);
+            unsigned stop = json_ascii_stop_mask(x);
+            while (stop) {
+                unsigned i = __builtin_ctz(stop);
+                if (self->input_pos[i] == '\\') {
+                    unsigned char c = self->input_pos[i + 1];
+                    if (MS_LIKELY(json_short_escape[c])) {
+                        stop &= ~(3u << i);
+                        /* An escape starting at byte 15 consumes one extra byte. */
+                        if (i == 15) self->input_pos++;
+                        continue;
+                    }
+                    if (c == 'u' && json_plain_hex_escape(self->input_pos + i, self->input_end)) {
+                        stop &= stop - 1;
+                        continue;
+                    }
+                }
+                self->input_pos += i;
+                if (*self->input_pos < 128) goto parse_unicode_end;
+                goto scan_fragment;
+            }
+            self->input_pos += 16;
+        }
+#endif
         goto scan_fragment;
     }
     else {
