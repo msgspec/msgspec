@@ -2008,6 +2008,25 @@ def test_generic_metadata():
     }
 
 
+@pytest.mark.parametrize(
+    "example, expected",
+    [
+        (datetime.date(2026, 1, 2), "2026-01-02"),
+        (uuid.UUID(int=1), "00000000-0000-0000-0000-000000000001"),
+        (decimal.Decimal("1.25"), "1.25"),
+        (b"abc", "YWJj"),
+    ],
+)
+def test_generic_metadata_examples_json_compatible(example, expected):
+    typ = type(example)
+    schema = msgspec.json.schema(Annotated[typ, Meta(examples=[example])])
+    expected_schema = msgspec.json.schema(
+        Annotated[typ, Meta(extra_json_schema={"examples": [example]})]
+    )
+    assert schema["examples"] == [expected]
+    assert json.loads(json.dumps(schema)) == schema == expected_schema
+
+
 @pytest.mark.parametrize("name", ["", "Node"])
 @pytest.mark.parametrize("recursive", [False, True])
 @pytest.mark.parametrize("ref_template", ["#/$defs/{name}", "#/components/{name}"])
