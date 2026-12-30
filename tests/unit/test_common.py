@@ -157,6 +157,17 @@ class Custom:
         return self.x == other.x and self.y == other.y
 
 
+def test_encode_literals_from_hook():
+    obj = [None, True, object()]
+    assert msgspec.json.encode(obj, enc_hook=lambda x: False) == b"[null,true,false]"
+    assert msgspec.msgpack.encode(obj, enc_hook=lambda x: False) == b"\x93\xc0\xc3\xc2"
+
+
+def test_encode_null_and_bool_keys():
+    obj = {None: False, True: None, False: True}
+    assert msgspec.msgpack.encode(obj) == b"\x83\xc0\xc2\xc3\xc0\xc2\xc3"
+
+
 class TestEncodeSubclasses:
     def test_encode_dict_subclass(self, proto):
         class subclass(dict):
@@ -748,6 +759,22 @@ class TestEnum:
 
         assert "Enums must contain either all str or all int values" in str(rec.value)
         assert repr(Bad) in str(rec.value)
+
+    @pytest.mark.parametrize("reordered", [False, True])
+    def test_custom_enum_meta(self, proto, reordered):
+        class First(type):
+            def mro(cls):
+                order = super().mro()
+                order[0], order[1] = order[1], order[0]
+                return order
+
+        class Meta(enum.EnumMeta, metaclass=First if reordered else type):
+            pass
+
+        class Color(enum.Enum, metaclass=Meta):
+            RED = 1
+
+        assert proto.encode(Color.RED) == proto.encode(1)
 
     @pytest.mark.parametrize("base_cls", [StrEnum, enum.Enum])
     def test_encode(self, proto, base_cls):

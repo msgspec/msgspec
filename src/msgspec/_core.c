@@ -3285,6 +3285,39 @@ ms_is_struct_type(PyTypeObject *t) {
     return ms_is_struct_meta(Py_TYPE((PyObject *)t));
 }
 
+typedef enum {
+    MS_META_OTHER,
+    MS_META_STRUCT,
+    MS_META_ENUM,
+} MSMetaclass;
+
+static MS_INLINE MSMetaclass
+ms_metaclass(MsgspecState *mod, PyTypeObject *type) {
+    PyTypeObject *mt = Py_TYPE(type);
+    if (mt == &PyType_Type) return MS_META_OTHER;
+    if (mt == &StructMetaType) return MS_META_STRUCT;
+    PyTypeObject *enum_meta = mod->EnumMetaType;
+    PyObject *mro = mt->tp_mro;
+    if (MS_UNLIKELY(mro == NULL)) {
+        if (PyType_IsSubtype(mt, &StructMetaType)) return MS_META_STRUCT;
+        return PyType_IsSubtype(mt, enum_meta) ? MS_META_ENUM : MS_META_OTHER;
+    }
+
+    /* Match StructMeta from index 1 as in ms_is_struct_meta.
+     * EnumMeta can be at index 0 with a custom mro(). Keep looking
+     * for StructMeta even after an EnumMeta match. */
+    bool is_enum = mt == enum_meta;
+    Py_ssize_t n = PyTuple_GET_SIZE(mro);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *base = PyTuple_GET_ITEM(mro, i);
+        if (base == (PyObject *)&StructMetaType && i != 0) {
+            return MS_META_STRUCT;
+        }
+        is_enum |= base == (PyObject *)enum_meta;
+    }
+    return is_enum ? MS_META_ENUM : MS_META_OTHER;
+}
+
 static MS_INLINE int
 ms_is_struct_cls(PyObject *o) {
     /* Checks whether the metaclass of class object `o` is StructMeta or a subclass thereof.
@@ -13465,17 +13498,10 @@ static int mpack_encode_inline(EncoderState *self, PyObject *obj);
 static int mpack_encode_dict_key_inline(EncoderState *self, PyObject *obj);
 static int mpack_encode(EncoderState *self, PyObject *obj);
 
-static int
-mpack_encode_none(EncoderState *self)
+static MS_NOINLINE int
+mpack_encode_literal(EncoderState *self, PyObject *obj)
 {
-    const char op = MP_NIL;
-    return ms_write(self, &op, 1);
-}
-
-static int
-mpack_encode_bool(EncoderState *self, PyObject *obj)
-{
-    const char op = (obj == Py_True) ? MP_TRUE : MP_FALSE;
+    const char op = obj == Py_None ? MP_NIL : (obj == Py_True ? MP_TRUE : MP_FALSE);
     return ms_write(self, &op, 1);
 }
 
@@ -14482,13 +14508,8 @@ mpack_encode_datetime(EncoderState *self, PyObject *obj)
 static MS_NOINLINE int
 mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
 {
-    if (obj == Py_None) {
-        return mpack_encode_none(self);
-    }
-    else if (type == &PyBool_Type) {
-        return mpack_encode_bool(self, obj);
-    }
-    else if (ms_is_struct_type(type)) {
+    MSMetaclass kind = ms_metaclass(self->mod, type);
+    if (kind == MS_META_STRUCT) {
         return mpack_encode_struct(self, obj);
     }
     else if (type == &PyBytes_Type) {
@@ -14521,7 +14542,7 @@ mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
     else if (type == &Raw_Type) {
         return mpack_encode_raw(self, obj);
     }
-    else if (PyType_IsSubtype(Py_TYPE(type), self->mod->EnumMetaType)) {
+    else if (kind == MS_META_ENUM) {
         return mpack_encode_enum(self, obj);
     }
     else if (type == (PyTypeObject *)(self->mod->DecimalType)) {
@@ -14565,14 +14586,17 @@ mpack_encode_inline(EncoderState *self, PyObject *obj)
 {
     PyTypeObject *type = Py_TYPE(obj);
 
-    if (type == &PyUnicode_Type) {
-        return mpack_encode_str(self, obj);
-    }
-    else if (type == &PyLong_Type) {
+    if (type == &PyLong_Type) {
         return mpack_encode_long(self, obj);
+    }
+    else if (type == &PyUnicode_Type) {
+        return mpack_encode_str(self, obj);
     }
     else if (type == &PyFloat_Type) {
         return mpack_encode_float(self, obj);
+    }
+    else if (obj == Py_None || type == &PyBool_Type) {
+        return mpack_encode_literal(self, obj);
     }
     else if (PyList_Check(obj)) {
         return mpack_encode_list(self, obj);
@@ -14593,31 +14617,10 @@ mpack_encode_inline(EncoderState *self, PyObject *obj)
 static MS_INLINE int
 mpack_encode_dict_key_inline(EncoderState *self, PyObject *obj)
 {
-    PyTypeObject *type = Py_TYPE(obj);
-
     if (PyUnicode_Check(obj)) {
         return mpack_encode_str(self, obj);
     }
-    else if (type == &PyLong_Type) {
-        return mpack_encode_long(self, obj);
-    }
-    else if (type == &PyFloat_Type) {
-        return mpack_encode_float(self, obj);
-    }
-    else if (PyList_Check(obj)) {
-        return mpack_encode_list(self, obj);
-    }
-    else if (PyDict_Check(obj)) {
-        return mpack_encode_dict(self, obj);
-    }
-#if PY315_PLUS
-    else if (PyFrozenDict_Check(obj)) {
-        return mpack_encode_dict(self, obj);
-    }
-#endif
-    else {
-        return mpack_encode_uncommon(self, type, obj);
-    }
+    return mpack_encode_inline(self, obj);
 }
 
 static int
@@ -15677,16 +15680,8 @@ json_encode_struct(EncoderState *self, PyObject *obj)
 
 static MS_NOINLINE int
 json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
-    if (obj == Py_None) {
-        return ms_write(self, "null", 4);
-    }
-    else if (obj == Py_True) {
-        return ms_write(self, "true", 4);
-    }
-    else if (obj == Py_False) {
-        return ms_write(self, "false", 5);
-    }
-    else if (ms_is_struct_type(type)) {
+    MSMetaclass kind = ms_metaclass(self->mod, type);
+    if (kind == MS_META_STRUCT) {
         return json_encode_struct(self, obj);
     }
     else if (PyTuple_Check(obj)) {
@@ -15716,7 +15711,7 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
     else if (type == &Raw_Type) {
         return json_encode_raw(self, obj);
     }
-    else if (PyType_IsSubtype(Py_TYPE(type), self->mod->EnumMetaType)) {
+    else if (kind == MS_META_ENUM) {
         return json_encode_enum(self, obj, false);
     }
     else if (PyType_IsSubtype(type, (PyTypeObject *)(self->mod->UUIDType))) {
@@ -15780,6 +15775,15 @@ json_encode_inline(EncoderState *self, PyObject *obj)
         return json_encode_dict(self, obj);
     }
 #endif
+    else if (obj == Py_None) {
+        return ms_write(self, "null", 4);
+    }
+    else if (obj == Py_True) {
+        return ms_write(self, "true", 4);
+    }
+    else if (obj == Py_False) {
+        return ms_write(self, "false", 5);
+    }
     else {
         return json_encode_uncommon(self, type, obj);
     }
