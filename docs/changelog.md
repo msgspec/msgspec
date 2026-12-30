@@ -27,6 +27,9 @@
 - Sort members of the same plain `Enum` by value when encoding a set
   with `order="deterministic"` or `order="sorted"` ({pr}`1390`).
 
+- Render non-finite float values in generated JSON Schema field defaults as
+  `null`, matching their JSON-encoded form, including nested defaults.
+
 ## Version 0.23.0 (2026-11-28)
 
 ### New features
