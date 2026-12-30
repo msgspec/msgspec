@@ -21092,7 +21092,7 @@ typedef struct {
     PyObject *builtin_types_seq;
 } ToBuiltinsState;
 
-static PyObject * to_builtins(ToBuiltinsState *, PyObject *, bool);
+static MS_INLINE PyObject * to_builtins(ToBuiltinsState *, PyObject *, bool);
 
 static PyObject *
 to_builtins_enum(ToBuiltinsState *self, PyObject *obj)
@@ -21100,7 +21100,7 @@ to_builtins_enum(ToBuiltinsState *self, PyObject *obj)
     return PyObject_GetAttr(obj, self->mod->str__value_);
 }
 
-static PyObject *
+static MS_NOINLINE PyObject *
 to_builtins_binary(ToBuiltinsState *self, const char *buf, Py_ssize_t size) {
     Py_ssize_t output_size = ms_encode_base64_size(self->mod, size);
     if (output_size < 0) return NULL;
@@ -21110,7 +21110,7 @@ to_builtins_binary(ToBuiltinsState *self, const char *buf, Py_ssize_t size) {
     return out;
 }
 
-static PyObject *
+static MS_NOINLINE PyObject *
 to_builtins_datetime(ToBuiltinsState *self, PyObject *obj) {
     char buf[32];
     int size = ms_encode_datetime(self->mod, obj, buf);
@@ -21120,7 +21120,7 @@ to_builtins_datetime(ToBuiltinsState *self, PyObject *obj) {
     return out;
 }
 
-static PyObject *
+static MS_NOINLINE PyObject *
 to_builtins_date(ToBuiltinsState *self, PyObject *obj) {
     PyObject *out = PyUnicode_New(10, 127);
     if (out == NULL) return NULL;
@@ -21128,7 +21128,7 @@ to_builtins_date(ToBuiltinsState *self, PyObject *obj) {
     return out;
 }
 
-static PyObject *
+static MS_NOINLINE PyObject *
 to_builtins_time(ToBuiltinsState *self, PyObject *obj) {
     char buf[21];
     int size = ms_encode_time(self->mod, obj, buf);
@@ -21138,7 +21138,7 @@ to_builtins_time(ToBuiltinsState *self, PyObject *obj) {
     return out;
 }
 
-static PyObject *
+static MS_NOINLINE PyObject *
 to_builtins_timedelta(ToBuiltinsState *self, PyObject *obj) {
     char buf[26];
     int size = ms_encode_timedelta(obj, buf);
@@ -21395,7 +21395,7 @@ to_builtins_frozendict(ToBuiltinsState *self, PyObject *obj) {
 }
 #endif
 
-static PyObject *
+static MS_NOINLINE PyObject *
 to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
 
@@ -21618,25 +21618,50 @@ cleanup:
     return out;
 }
 
-static PyObject *
+static MS_NOINLINE PyObject *
+to_builtins_memoryview(ToBuiltinsState *self, PyObject *obj) {
+    PyObject *out;
+    Py_buffer buffer;
+    if (PyObject_GetBuffer(obj, &buffer, PyBUF_CONTIG_RO) < 0) return NULL;
+    out = to_builtins_binary(self, buffer.buf, buffer.len);
+    PyBuffer_Release(&buffer);
+    return out;
+}
+
+static PyObject *to_builtins_other(
+    ToBuiltinsState *, PyObject *, bool, uint32_t
+);
+
+static MS_INLINE PyObject *
 to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     PyTypeObject *type = Py_TYPE(obj);
+    if (type == &PyLong_Type || type == &PyUnicode_Type) {
+        return Py_NewRef(obj);
+    }
+    if (obj == Py_None || type == &PyBool_Type || type == &PyFloat_Type) {
+        goto builtin;
+    }
+    else if (PyList_Check(obj)) {
+        return to_builtins_list(self, obj);
+    }
+    else if (PyTuple_Check(obj)) {
+        return to_builtins_tuple(self, obj, is_key);
+    }
+    else if (PyDict_Check(obj)) {
+        return to_builtins_dict(self, obj);
+    }
+#if PY315_PLUS
+    else if (PyFrozenDict_Check(obj)) {
+        return to_builtins_frozendict(self, obj);
+    }
+#endif
+
     /* With `str_keys`, a key has to become a str, so a type listed in
      * `builtin_types` is still converted when used as a dict key. */
     uint32_t builtin_types = (
         (is_key && self->str_keys) ? 0 : self->builtin_types
     );
-
-    if (
-        obj == Py_None ||
-        type == &PyBool_Type ||
-        type == &PyLong_Type ||
-        type == &PyFloat_Type ||
-        type == &PyUnicode_Type
-    ) {
-        goto builtin;
-    }
-    else if (type == &PyBytes_Type) {
+    if (type == &PyBytes_Type) {
         if (builtin_types & MS_BUILTIN_BYTES) goto builtin;
         return to_builtins_binary(
             self, PyBytes_AS_STRING(obj), PyBytes_GET_SIZE(obj)
@@ -21650,12 +21675,7 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     }
     else if (type == &PyMemoryView_Type) {
         if (builtin_types & MS_BUILTIN_MEMORYVIEW) goto builtin;
-        PyObject *out;
-        Py_buffer buffer;
-        if (PyObject_GetBuffer(obj, &buffer, PyBUF_CONTIG_RO) < 0) return NULL;
-        out = to_builtins_binary(self, buffer.buf, buffer.len);
-        PyBuffer_Release(&buffer);
-        return out;
+        return to_builtins_memoryview(self, obj);
     }
     else if (type == PyDateTimeAPI->DateTimeType) {
         if (builtin_types & MS_BUILTIN_DATETIME) goto builtin;
@@ -21677,27 +21697,27 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         if (builtin_types & MS_BUILTIN_DECIMAL) goto builtin;
         return to_builtins_decimal(self, obj);
     }
-    else if (PyList_Check(obj)) {
-        return to_builtins_list(self, obj);
+
+    return to_builtins_other(self, obj, is_key, builtin_types);
+
+builtin:
+    return Py_NewRef(obj);
+}
+
+static PyObject *
+to_builtins_other(
+    ToBuiltinsState *self, PyObject *obj, bool is_key, uint32_t builtin_types
+) {
+    PyTypeObject *type = Py_TYPE(obj);
+    if (!PyType_CheckExact(type)) {
+        if (ms_is_struct_type(type)) {
+            return to_builtins_struct(self, obj, is_key);
+        }
+        if (PyType_IsSubtype(Py_TYPE(type), self->mod->EnumMetaType)) {
+            return to_builtins_enum(self, obj);
+        }
     }
-    else if (PyTuple_Check(obj)) {
-        return to_builtins_tuple(self, obj, is_key);
-    }
-    else if (PyDict_Check(obj)) {
-        return to_builtins_dict(self, obj);
-    }
-#if PY315_PLUS
-    else if (PyFrozenDict_Check(obj)) {
-        return to_builtins_frozendict(self, obj);
-    }
-#endif
-    else if (ms_is_struct_type(type)) {
-        return to_builtins_struct(self, obj, is_key);
-    }
-    else if (PyType_IsSubtype(Py_TYPE(type), self->mod->EnumMetaType)) {
-        return to_builtins_enum(self, obj);
-    }
-    else if (is_key & PyUnicode_Check(obj)) {
+    if (is_key & PyUnicode_Check(obj)) {
         return PyObject_Str(obj);
     }
     else if (PyType_IsSubtype(type, (PyTypeObject *)(self->mod->UUIDType))) {
