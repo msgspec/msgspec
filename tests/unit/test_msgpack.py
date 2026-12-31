@@ -2171,6 +2171,25 @@ class TestRaw:
         assert res.x == 1
         assert res.y is default
 
+    def test_decode_raw_unset_field(self):
+        class Test(msgspec.Struct):
+            x: int
+            y: msgspec.Raw | msgspec.UnsetType = msgspec.UNSET
+
+        s = msgspec.msgpack.encode({"x": 1, "y": [1, 2, 3]})
+        res = msgspec.msgpack.decode(s, type=Test)
+        assert res.x == 1
+        assert bytes(res.y) == msgspec.msgpack.encode([1, 2, 3])
+
+        res = msgspec.msgpack.decode(msgspec.msgpack.encode({"x": 1}), type=Test)
+        assert res.x == 1
+        assert res.y is msgspec.UNSET
+
+        res = msgspec.msgpack.decode(
+            msgspec.msgpack.encode([1, 2, 3]), type=msgspec.Raw | msgspec.UnsetType
+        )
+        assert bytes(res) == msgspec.msgpack.encode([1, 2, 3])
+
     def test_decode_raw_malformed_data(self):
         class Test(msgspec.Struct):
             x: int

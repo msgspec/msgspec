@@ -29,6 +29,7 @@ import msgspec
 from msgspec import (
     UNSET,
     Meta,
+    Raw,
     Struct,
     UnsetType,
     ValidationError,
@@ -3054,6 +3055,18 @@ class TestUnset:
             y: str | UnsetType
 
         assert convert({"y": UNSET}, Ex).y is UNSET
+
+    def test_convert_raw_union(self):
+        class Ex(Struct):
+            x: Raw | UnsetType = UNSET
+
+        assert convert({"x": Raw(b"1")}, Ex) == Ex(Raw(b"1"))
+        assert convert({}, Ex) == Ex(UNSET)
+        assert convert(Raw(b"1"), Raw | UnsetType) == Raw(b"1")
+        assert convert(UNSET, Raw | UnsetType) is UNSET
+
+        with pytest.raises(ValidationError, match="Expected `raw`, got `int`"):
+            convert(1, Raw | UnsetType)
 
     def test_convert_not_allowed(self):
         class Ex(Struct):
