@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Sort sets and frozensets in field defaults in JSON Schema when the converted
+  elements share a sortable scalar type ({pr}`1387`).
+- Declare `ValueError` as a base of `DecodeError` in the type stubs, matching
+  the runtime base class hierarchy added in {pr}`790`. Type checkers now
+  accept `DecodeError` and `ValidationError` instances where a `ValueError` is
+  expected ({pr}`1406`).
 - Raise `DecodeError`/`EncodeError` instead of `UnicodeEncodeError` for
   strings containing lone surrogates ({pr}`1419`).
 - Preserve the sign of integer-token negative zero (`-0`) when decoding as
@@ -18,6 +24,8 @@
   plain attribute assignment in `__post_init__` when decoding or converting
   `array_like` structs, converting with `from_attributes=True`, and
   `msgspec.structs.replace` ({pr}`1392`).
+- Sort members of the same plain `Enum` by value when encoding a set
+  with `order="deterministic"` or `order="sorted"` ({pr}`1390`).
 
 ## Version 0.23.0 (2026-11-28)
 

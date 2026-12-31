@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from typing import Any, Final
 
 from . import inspect as mi, to_builtins
+from ._core import _schema_default  # type: ignore[import-not-found]
 
 __all__ = ("schema", "schema_components")
 
@@ -523,8 +524,8 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(key)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(
-                        field.default, str_keys=True, enc_hook=self.enc_hook
+                    field_schema["default"] = _schema_default(
+                        field.default, self.enc_hook
                     )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
@@ -563,8 +564,8 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(
-                        field.default, str_keys=True, enc_hook=self.enc_hook
+                    field_schema["default"] = _schema_default(
+                        field.default, self.enc_hook
                     )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
@@ -585,9 +586,11 @@ class _SchemaGenerator:
         elif isinstance(t, mi.ExtType):
             raise TypeError("json-schema doesn't support msgpack Ext types")
         elif isinstance(t, mi.CustomType):
-            if self.schema_hook:
+            if self.schema_hook is not None:
                 try:
+                    # An empty schema accepts any value.
                     schema = mi._merge_json(self.schema_hook(t.cls).copy(), schema)
+                    return schema
                 except NotImplementedError:
                     pass
             if not schema:
