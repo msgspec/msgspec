@@ -291,6 +291,11 @@ def _is_string_key_type(t: mi.Type) -> bool:
     return False
 
 
+def _is_builtin_factory(factory: Any) -> bool:
+    # Membership tests can invoke a custom factory's __eq__.
+    return factory is list or factory is dict or factory is set or factory is bytearray
+
+
 class _SchemaGenerator:
     def __init__(
         self,
@@ -515,7 +520,7 @@ class _SchemaGenerator:
                     field_schema["default"] = _schema_default(
                         field.default, self.enc_hook
                     )
-                elif field.default_factory in (list, dict, set, bytearray):
+                elif _is_builtin_factory(field.default_factory):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
                     )
@@ -555,7 +560,7 @@ class _SchemaGenerator:
                     field_schema["default"] = _schema_default(
                         field.default, self.enc_hook
                     )
-                elif field.default_factory in (list, dict, set, bytearray):
+                elif _is_builtin_factory(field.default_factory):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
                     )
