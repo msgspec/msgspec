@@ -1080,9 +1080,21 @@ determine whether a field was left unset, or explicitly set to ``None``
     >>> json.decode(b'{"x": 1, "y": 2}', type=Example)  # y is 2
     Example(x=1, y=2)
 
+`convert` accepts ``UNSET`` for any type whose annotation includes
+``UnsetType``, so an unset value can be carried over to another type.
+
+.. code-block:: python
+
+    >>> from msgspec import convert
+
+    >>> convert({"x": 1, "y": UNSET}, Example)  # y stays UNSET
+    Example(x=1, y=UNSET)
+
 ``UNSET`` fields are supported for `msgspec.Struct`, `dataclasses`, and attrs_
 types. It is an error to use `msgspec.UNSET` or `msgspec.UnsetType` anywhere
-other than a field for one of these types.
+other than a field for one of these types, with the exception of
+`msgspec.convert`, which accepts ``UNSET`` wherever the annotation includes
+``UnsetType``.
 
 Omission of ``UNSET`` fields applies to `msgspec.json.encode`,
 `msgspec.msgpack.encode`, `msgspec.yaml.encode`, `msgspec.toml.encode`, and
