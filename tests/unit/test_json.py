@@ -98,6 +98,35 @@ class TestEncodeFunction:
         with pytest.raises(TypeError):
             msgspec.json.encode(object())
 
+    @pytest.mark.parametrize(
+        "obj", ["\ud800", "a\ud800b", ["a\ud800b"], {"a\ud800b": 1}]
+    )
+    def test_encode_lone_surrogate(self, obj):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode(obj)
+
+    def test_encode_lone_surrogate_sorted_dict_key(self):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode({"a\ud800b": 1}, order="sorted")
+
+    @pytest.mark.parametrize("order", [None, "deterministic", "sorted"])
+    def test_encode_attrs_lone_surrogate_unset_key(self, order):
+        attrs = pytest.importorskip("attrs")
+
+        @attrs.define(slots=False)
+        class Record:
+            field: int
+
+        obj = Record(3)
+        obj.__dict__["x\ud800"] = msgspec.UNSET
+        assert msgspec.json.decode(msgspec.json.encode(obj, order=order)) == {
+            "field": 3
+        }
+
+        obj.__dict__["x\ud800"] = 1
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.json.encode(obj, order=order)
+
     def test_encode_large_object(self):
         """Check that buffer resize works"""
         data = "x" * 4097
@@ -336,6 +365,17 @@ class TestEncoderMisc:
         assert buf.startswith(prefix + bytes(20 - len(prefix)))
         assert b"Z" not in buf
 
+    @pytest.mark.parametrize(
+        "offset",
+        [sys.maxsize, (sys.maxsize // 3) * 2 + 10, (sys.maxsize // 3) * 2 + 1],
+    )
+    def test_encode_into_large_offset_overflow(self, offset):
+        enc = msgspec.json.Encoder()
+        buf = bytearray(b"abc")
+        with pytest.raises(MemoryError):
+            enc.encode_into(1, buf, offset)
+        assert buf == b"abc"
+
     @pytest.mark.parametrize("n", range(3))
     @pytest.mark.parametrize("iterable", [False, True])
     def test_encode_lines(self, n, iterable):
@@ -545,6 +585,150 @@ class TestDecoderMisc:
     def test_decode_invalid_utf8_after_escape(self, buf):
         with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
             msgspec.json.decode(buf)
+
+    @pytest.mark.parametrize(
+        "buf",
+        [
+            b'{"y": "\xff", "x": 1}',
+            b'{"x": 1, "y": "\xff"}',
+            b'{"y": "' + b"a" * 64 + b"\xff" + b"a" * 64 + b'", "x": 1}',
+            b'{"k\xff": 1, "x": 1}',
+            b'{"y": {"k": "\xff"}, "x": 1}',
+            b'{"y": ["\xff"], "x": 1}',
+            b'{"y": "\xc0\x80", "x": 1}',  # overlong encoding of NUL
+            b'{"y": "\xe0\x80\x80", "x": 1}',  # overlong 3-byte encoding
+            b'{"y": "\xf0\x80\x80\x80", "x": 1}',  # overlong 4-byte encoding
+            b'{"y": "\xc3a", "x": 1}',  # invalid continuation byte
+            b'{"y": "\xed\xa0\x80", "x": 1}',  # surrogate code point
+            b'{"y": "\xf4\x90\x80\x80", "x": 1}',  # above U+10FFFF
+            b'{"y": "\xc3", "x": 1}',  # truncated multi-byte sequence
+            b'{"y": "aaaaaaa\xc3aaaaaaaa\xa9", "x": 1}',
+            b'{"y": "\xc3\\n\xa9", "x": 1}',
+            # Invalid byte after an escape (exercises the copy path that
+            # decodes escapes into the scratch buffer).
+            b'{"k\\n\xff": 1, "x": 1}',
+        ],
+    )
+    def test_decode_invalid_utf8_in_skipped_field(self, buf):
+        # Skipped (unknown) fields must be validated like converted ones:
+        # JSON input must be valid UTF-8 throughout (RFC 8259 §8.1).
+        class S(msgspec.Struct):
+            x: int
+
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(buf, type=S)
+
+    @pytest.mark.parametrize("offset", range(8))
+    def test_decode_valid_utf8_in_skipped_field(self, offset):
+        class S(msgspec.Struct):
+            x: int
+
+        buf = b'{"y": "' + b"a" * offset + "é漢😀\\né漢😀".encode() + b'", "x": 1}'
+        assert msgspec.json.decode(buf, type=S).x == 1
+
+    @pytest.mark.parametrize("kind", ["typeddict", "dataclass"])
+    def test_decode_invalid_utf8_in_skipped_key(self, kind):
+        if kind == "typeddict":
+
+            class Obj(TypedDict):
+                x: int
+        else:
+
+            @dataclass
+            class Obj:
+                x: int
+
+        for buf in (b'{"k\xff": 1, "x": 1}', b'{"k\\n\xff": 1, "x": 1}'):
+            with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+                msgspec.json.decode(buf, type=Obj)
+
+    @pytest.mark.parametrize(
+        "buf",
+        [b'{"k\xff": 1, "type": "A", "x": 1}', b'{"k\xff": 1, "x": 1}'],
+    )
+    def test_decode_invalid_utf8_in_skipped_union_key(self, buf):
+        class A(msgspec.Struct, tag=True):
+            x: int
+
+        class B(msgspec.Struct, tag=True):
+            x: int
+
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(buf, type=Union[A, B])
+
+    def test_decode_invalid_utf8_in_forbidden_unknown_key(self):
+        class S(msgspec.Struct, forbid_unknown_fields=True):
+            x: int
+
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(b'{"k\xff": 1, "x": 1}', type=S)
+
+    @pytest.mark.parametrize(
+        "target, expected",
+        [
+            (uuid.UUID, r"Invalid UUID - at `\$\.x`"),
+            (datetime.datetime, r"Invalid RFC3339 encoded datetime - at `\$\.x`"),
+            (bytes, r"Invalid base64 encoded string - at `\$\.x`"),
+            (int, r"Expected `int`, got `str` - at `\$\.x`"),
+        ],
+    )
+    def test_decode_invalid_utf8_non_str_preserves_validation_error(
+        self, target, expected
+    ):
+        S = msgspec.defstruct("S", [("x", target)])
+
+        with pytest.raises(msgspec.ValidationError, match=expected):
+            msgspec.json.decode(b'{"x": "\xff"}', type=S)
+
+    def test_decode_invalid_utf8_non_str_dict_key_preserves_validation_error(self):
+        with pytest.raises(
+            msgspec.ValidationError, match=r"Expected `int`, got `str` - at `key`"
+        ):
+            msgspec.json.decode(b'{"\xff": 1}', type=dict[int, int])
+
+    def test_decode_valid_escaped_utf8_in_skipped_field(self):
+        class S(msgspec.Struct):
+            x: int
+
+        # An escaped key containing valid non-ASCII UTF-8 (copy path).
+        buf = b'{"k\\ncaf\xc3\xa9": 1, "x": 1}'
+        assert msgspec.json.decode(buf, type=S).x == 1
+
+    def test_decode_lone_surrogate_str_input(self):
+        # A str input containing lone surrogates cannot be encoded to UTF-8
+        # for parsing; this must surface as DecodeError, not a bare
+        # UnicodeEncodeError.
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.decode('"\ud800"')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode('"\ud800"')
+
+    def test_decode_lone_surrogate_str_input_lines_and_format(self):
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.Decoder().decode_lines('"\ud800"\n')
+        with pytest.raises(msgspec.DecodeError, match="lone surrogates"):
+            msgspec.json.format('"\ud800"')
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="requires Python __buffer__")
+    @pytest.mark.parametrize(
+        "decode",
+        [
+            msgspec.json.decode,
+            msgspec.json.Decoder().decode,
+            msgspec.json.Decoder().decode_lines,
+            msgspec.json.format,
+        ],
+    )
+    def test_decode_buffer_unicode_encode_error_preserved(self, decode):
+        error = UnicodeEncodeError("ascii", "é", 0, 1, "buffer exporter error")
+
+        class Buffer:
+            def __buffer__(self, flags):
+                raise error
+
+        with pytest.raises(UnicodeEncodeError) as exc:
+            decode(Buffer())
+        assert exc.value is error
 
     def test_decode_lines_invalid_utf8(self):
         decoder = msgspec.json.Decoder()
@@ -3300,6 +3484,10 @@ class TestRaw:
         with pytest.raises(msgspec.DecodeError, match="malformed"):
             msgspec.json.decode(s, type=Test)
 
+    def test_decode_raw_invalid_utf8(self):
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.decode(b'"\xff"', type=msgspec.Raw)
+
     def test_decode_raw_is_view(self):
         s = b'   {"x": 1}   '
         r = msgspec.json.decode(s, type=msgspec.Raw)
@@ -3386,8 +3574,16 @@ class TestFormat:
 
         assert res == sol
 
+    def test_format_escaped_key(self):
+        msg = rb'{ "a\u0062\"" : 1 }'
+        assert msgspec.json.format(msg, indent=-1) == rb'{"a\u0062\"":1}'
+
     def test_format_str(self):
         assert msgspec.json.format("[1,     2]", indent=0) == "[1, 2]"
+
+    def test_format_invalid_utf8(self):
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            msgspec.json.format(b'{"a": ["\xff"]}')
 
     def test_format_bad_calls(self):
         with pytest.raises(TypeError):
@@ -3432,3 +3628,14 @@ class TestFormat:
     def test_format_malformed(self, msg, err):
         with pytest.raises(msgspec.DecodeError, match=err):
             msgspec.json.format(msg)
+
+    @pytest.mark.parametrize("msg", [b"[1]", b'{"a":1}', b"[[1]]"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, sys.maxsize - 1, sys.maxsize - 2])
+    def test_format_large_indent_overflow(self, msg, indent):
+        with pytest.raises((MemoryError, OverflowError)):
+            msgspec.json.format(msg, indent=indent)
+
+    @pytest.mark.parametrize("msg", [b"[]", b"{}"])
+    @pytest.mark.parametrize("indent", [sys.maxsize, -sys.maxsize - 1])
+    def test_format_extreme_indent_empty_containers(self, msg, indent):
+        assert msgspec.json.format(msg, indent=indent) == msg

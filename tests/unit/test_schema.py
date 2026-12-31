@@ -98,6 +98,25 @@ def test_custom_schema_hook():
         msgspec.json.schema(slice, schema_hook=schema_hook)
 
 
+def test_custom_schema_hook_empty_schema():
+    assert msgspec.json.schema(list[complex], schema_hook=lambda cls: {}) == {
+        "type": "array",
+        "items": {},
+    }
+
+
+def test_custom_schema_hook_empty_cache():
+    class SchemaCache(dict):
+        def __call__(self, cls):
+            return self.setdefault(cls, {"type": "string", "format": cls.__name__})
+
+    cache = SchemaCache()
+    assert msgspec.json.schema(complex, schema_hook=cache) == {
+        "type": "string",
+        "format": "complex",
+    }
+
+
 @pytest.mark.parametrize("kind", ["struct", "dataclass", "namedtuple"])
 def test_custom_schema_hook_shared_defaults(kind):
     class CustomUUID(uuid.UUID):
@@ -143,6 +162,34 @@ def test_custom_schema_hook_shared_defaults(kind):
     ]
     assert shared == {"type": "string", "format": "uuid"}
     assert msgspec.json.schema(CustomUUID, schema_hook=schema_hook) == shared
+
+
+def test_custom_defaults_enc_hook():
+    @dataclass
+    class Palette:
+        stops: tuple[complex, ...] = (1 + 2j,)
+
+    class Style(msgspec.Struct):
+        offset: complex = 3 + 4j
+        palette: Palette = msgspec.field(default_factory=Palette)
+
+    def schema_hook(cls):
+        assert cls is complex
+        return {"type": "string"}
+
+    def enc_hook(value):
+        assert isinstance(value, complex)
+        return str(value)
+
+    schema = msgspec.json.schema(Style, schema_hook=schema_hook, enc_hook=enc_hook)
+    _, components = msgspec.json.schema_components(
+        [Style], schema_hook=schema_hook, enc_hook=enc_hook
+    )
+
+    assert schema["$defs"] == components
+    assert components["Style"]["properties"]["offset"]["default"] == "(3+4j)"
+    assert components["Palette"]["properties"]["stops"]["default"] == ("(1+2j)",)
+    assert "default" not in components["Style"]["properties"]["palette"]
 
 
 def test_none():
@@ -613,6 +660,83 @@ def test_struct_default_factory_default(factory, default):
     schema = msgspec.json.schema(Example)["$defs"]["Example"]
     assert schema["properties"]["x"]["default"] == default
     json.dumps(schema)
+
+
+@pytest.mark.parametrize("kind", ["struct", "dataclass"])
+def test_set_default_is_sorted(kind):
+    names = ["e", "c", "a", "f", "b", "d"]
+    default = frozenset(names)
+    if kind == "struct":
+
+        class Example(msgspec.Struct):
+            x: frozenset[str] = default
+            y: frozenset = frozenset({"a", 1})
+            z: frozenset[int] = frozenset({2, 9})
+
+    else:
+
+        @dataclass
+        class Example:
+            x: frozenset[str] = default
+            y: frozenset = frozenset({"a", 1})
+            z: frozenset[int] = frozenset({2, 9})
+
+    props = msgspec.json.schema(Example)["$defs"]["Example"]["properties"]
+    assert props["x"]["default"] == sorted(names)
+    assert props["z"]["default"] == [2, 9]
+    # Items that can't be ordered are kept in iteration order
+    assert props["y"]["default"] == list(Example().y)
+
+
+def test_set_default_mapping_order():
+    class Example(NamedTuple):
+        groups: dict[str, set[int]] = {"z": {8, 1}, "a": {2}}
+
+    field = msgspec.json.schema(Example)["$defs"]["Example"]["prefixItems"][0]
+    assert list(field["default"].items()) == [("z", [1, 8]), ("a", [2])]
+
+
+def test_set_default_nested():
+    class Inner(msgspec.Struct, frozen=True):
+        labels: frozenset[str]
+
+    class Example(msgspec.Struct):
+        nested: Inner = Inner(frozenset("fedcba"))
+        pair: tuple[frozenset[int], frozenset] = (
+            frozenset({8, 1}),
+            frozenset({"x", 1}),
+        )
+
+    props = msgspec.json.schema(Example)["$defs"]["Example"]["properties"]
+    assert props["nested"]["default"] == {"labels": list("abcdef")}
+    assert props["pair"]["default"] == ([1, 8], list(Example().pair[1]))
+
+
+def test_set_default_is_sorted_after_conversion():
+    class Prices(msgspec.Struct):
+        x: frozenset[decimal.Decimal] = frozenset(
+            {decimal.Decimal("NaN"), decimal.Decimal("2")}
+        )
+
+    props = msgspec.json.schema(Prices)["$defs"]["Prices"]["properties"]
+    assert props["x"]["default"] == ["2", "NaN"]
+
+
+def test_set_default_is_sorted_without_retrying_hook():
+    class Example(msgspec.Struct):
+        x: complex = 1j
+
+    calls = []
+
+    def encode(value):
+        calls.append(value)
+        raise TypeError("conversion failed")
+
+    with pytest.raises(TypeError, match="conversion failed"):
+        msgspec.json.schema(
+            Example, schema_hook=lambda cls: {"type": "string"}, enc_hook=encode
+        )
+    assert calls == [1j]
 
 
 @pytest.mark.parametrize("forbid_unknown_fields", [False, True])

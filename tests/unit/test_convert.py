@@ -5,11 +5,12 @@ import gc
 import math
 import sys
 import uuid
+import weakref
 from base64 import b64encode
 from collections import UserDict
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from threading import Event
 from typing import (
     Annotated,
@@ -129,6 +130,10 @@ class SubSet(set):
 
 
 class SubFrozenSet(frozenset):
+    pass
+
+
+class SubFloat(float):
     pass
 
 
@@ -1012,6 +1017,28 @@ class TestSequences:
         ):
             assert convert(in_type(["bad"]), out_annot)
 
+    @pytest.mark.parametrize(
+        "item_annot, msg, err_msg",
+        [
+            (Annotated[int, Meta(ge=0)], [-1], r"Expected `int` >= 0 - at `\$\[0\]`"),
+            (
+                Annotated[float, Meta(ge=0)],
+                [-1.5],
+                r"Expected `float` >= 0.0 - at `\$\[0\]`",
+            ),
+            (
+                Annotated[str, Meta(max_length=1)],
+                ["ab"],
+                r"Expected `str` of length <= 1 - at `\$\[0\]`",
+            ),
+            (int, [True], r"Expected `int`, got `bool` - at `\$\[0\]`"),
+            (float, [SubFloat(1)], r"Expected `float`, got `SubFloat` - at `\$\[0\]`"),
+        ],
+    )
+    def test_sequence_item_validated(self, item_annot, msg, err_msg):
+        with pytest.raises(ValidationError, match=err_msg):
+            convert(msg, list[item_annot])
+
     @pytest.mark.parametrize("out_type", [list, tuple, set, frozenset])
     def test_sequence_wrong_type(self, out_type):
         with pytest.raises(ValidationError, match=r"Expected `array`, got `int`"):
@@ -1253,6 +1280,48 @@ class TestDict:
         ):
             convert(dictcls({"x": 1}), dict[int, str])
 
+    @pytest.mark.parametrize(
+        "annot, msg, err_msg",
+        [
+            (
+                dict[str, Annotated[int, Meta(ge=0)]],
+                {"x": -1},
+                r"Expected `int` >= 0 - at `\$\[\.\.\.\]`",
+            ),
+            (
+                dict[str, int],
+                {"x": True},
+                r"Expected `int`, got `bool` - at `\$\[\.\.\.\]`",
+            ),
+            (
+                dict[Annotated[int, Meta(ge=0)], int],
+                {-1: 0},
+                r"Expected `int` >= 0 - at `key` in `\$`",
+            ),
+            (
+                dict[float, int],
+                {SubFloat(1): 0},
+                r"Expected `float`, got `SubFloat` - at `key` in `\$`",
+            ),
+            (
+                TypedDict("Ex", {"x": int}),
+                {"x": True},
+                r"Expected `int`, got `bool` - at `\$\.x`",
+            ),
+        ],
+    )
+    def test_dict_item_validated(self, annot, msg, err_msg):
+        with pytest.raises(ValidationError, match=err_msg):
+            convert(msg, annot)
+
+    def test_dict_int_subclass_items(self):
+        class MyInt(int):
+            pass
+
+        ((key, val),) = convert({MyInt(1): MyInt(2)}, dict[int, int]).items()
+        assert type(key) is int
+        assert type(val) is int
+
     def test_unhashable_key(self, dictcls):
         """A key that converts to an unhashable value can't be added to the
         output dict, this should raise a `ValidationError` rather than a bare
@@ -1417,7 +1486,7 @@ class TestDict:
             )
 
     def test_non_str_keys(self, dictcls):
-        convert(dictcls({1.5: 1}), dict[float, int]) == {1.5: 1}
+        assert convert(dictcls({1.5: 1}), dict[float, int]) == {1.5: 1}
 
         with pytest.raises(ValidationError):
             convert(dictcls({"x": 1}), dict[tuple[int, int], int], str_keys=True)
@@ -3366,6 +3435,96 @@ class TestCustom:
         else:
             assert str(rec.value) == "Oops!"
 
+    def test_custom_tuple_dict_keys_hook_clears_input(self):
+        class Item:
+            pass
+
+        key = (Item(), Item())
+        value = Item()
+        refs = [weakref.ref(x) for x in [*key, value]]
+        msg = {key: value}
+        del key, value
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert all(ref() is not None for ref in refs)
+            return complex()
+
+        res = convert(msg, dict[tuple[complex, complex], Any], dec_hook=dec_hook)
+        assert list(res.values()) == [refs[-1]()]
+
+    @pytest.mark.parametrize(
+        "typ",
+        [
+            dict[str, list[complex]],
+            msgspec.defstruct("Ex", [("x", list[complex])]),
+            TypedDict("Ex", {"x": list[complex]}),
+            make_dataclass("Ex", [("x", list[complex])]),
+        ],
+        ids=["dict", "struct", "typeddict", "dataclass"],
+    )
+    def test_custom_hook_clears_input_dict(self, typ):
+        class Item:
+            pass
+
+        msg = {"x": [Item(), Item()]}
+        items = [weakref.ref(x) for x in msg["x"]]
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert all(item() is not None for item in items)
+            return complex()
+
+        res = convert(msg, typ, dec_hook=dec_hook)
+        x = res["x"] if isinstance(res, dict) else res.x
+        assert x == [0j, 0j]
+        assert all(item() is None for item in items)
+
+    class Ex(NamedTuple):
+        a: complex
+        b: complex
+
+    class Point(Struct, array_like=True):
+        a: complex
+        b: complex
+
+    @pytest.mark.parametrize(
+        "target, expected",
+        [
+            (list[complex], [1 + 0j, 3 + 0j]),
+            (tuple[complex, ...], (1 + 0j, 3 + 0j)),
+            (tuple[complex, complex], (1 + 0j, 3 + 0j)),
+            (set[complex], {1 + 0j, 3 + 0j}),
+            (Ex, Ex(1 + 0j, 3 + 0j)),
+            (Point, Point(1 + 0j, 3 + 0j)),
+        ],
+        ids=["list", "vartuple", "fixtuple", "set", "namedtuple", "array_like"],
+    )
+    def test_custom_hook_grows_input_list(self, target, expected):
+        msg = [1, 2]
+
+        def dec_hook(typ, x):
+            msg.extend([0] * 1000)
+            msg[1] = 3
+            return complex(x)
+
+        assert convert(msg, target, dec_hook=dec_hook) == expected
+
+    def test_custom_hook_clears_input_list(self):
+        class MyList(list):  # weakref support
+            pass
+
+        msg = [MyList([1]), MyList([2])]
+        first = weakref.ref(msg[0])
+
+        def dec_hook(typ, x):
+            msg.clear()
+            assert first() is not None
+            return complex(x)
+
+        with pytest.raises(RuntimeError, match="list changed size during conversion"):
+            convert(msg, list[tuple[complex, ...]], dec_hook=dec_hook)
+
     def test_custom(self):
         def dec_hook(typ, x):
             assert typ is complex
@@ -3416,6 +3575,27 @@ class TestRaw:
 
         with pytest.raises(ValidationError, match=r"^Expected `raw`, got `\w+`"):
             convert({"x": value}, type=Ex)
+
+    @pytest.mark.parametrize("total", [False, True])
+    def test_raw_typeddict_field(self, total):
+        class Ex(TypedDict, total=total):
+            x: msgspec.Raw
+
+        raw = msgspec.Raw(b"[1, 2]")
+        res = convert({"x": raw}, type=Ex)
+        assert res["x"] is raw
+
+    @pytest.mark.parametrize("default_factory", [False, True])
+    def test_raw_dataclass_field(self, default_factory):
+        @dataclass
+        class Ex:
+            x: msgspec.Raw = (
+                field(default_factory=msgspec.Raw) if default_factory else field()
+            )
+
+        raw = msgspec.Raw(b"[1, 2]")
+        res = convert({"x": raw}, type=Ex)
+        assert res.x is raw
 
     @pytest.mark.parametrize("total", [False, True])
     @pytest.mark.parametrize("value, kind", [(None, "null"), (1, "int")])
