@@ -7,7 +7,7 @@ from typing import Generic, TypeVar
 
 import pytest
 
-from msgspec._utils import get_class_annotations
+from msgspec._utils import _get_original_bases, get_class_annotations
 
 from .utils import temp_module
 
@@ -244,6 +244,10 @@ class TestGetClassAnnotations:
         expected = {"x": int, "a": float, "b": str, "y": bytes}
         assert get_class_annotations(Sub3) == expected
         assert get_class_annotations(Sub4) == expected
+
+    def test_get_original_bases_not_a_type(self):
+        with pytest.raises(TypeError, match="Expected an instance of type, not 'int'"):
+            _get_original_bases(1)
 
     def test_generic_invalid_parameters(self):
         class Invalid:

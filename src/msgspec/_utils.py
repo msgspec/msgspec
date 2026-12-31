@@ -71,7 +71,12 @@ else:
     def _get_original_bases(cls):
         # Look only in the class's own namespace. `getattr` could return the
         # `__orig_bases__` of the first parent, and skip the other parents.
-        return cls.__dict__.get("__orig_bases__", cls.__bases__)
+        try:
+            return cls.__dict__.get("__orig_bases__", cls.__bases__)
+        except AttributeError:
+            raise TypeError(
+                f"Expected an instance of type, not {type(cls).__name__!r}"
+            ) from None
 
 
 if sys.version_info >= (3, 14):
