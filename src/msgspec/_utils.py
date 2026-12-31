@@ -64,6 +64,21 @@ else:
         return typing._eval_type(t, globalns, localns)
 
 
+if sys.version_info >= (3, 12):
+    from types import get_original_bases as _get_original_bases
+else:
+
+    def _get_original_bases(cls):
+        # Look only in the class's own namespace. `getattr` could return the
+        # `__orig_bases__` of the first parent, and skip the other parents.
+        try:
+            return cls.__dict__.get("__orig_bases__", cls.__bases__)
+        except AttributeError:
+            raise TypeError(
+                f"Expected an instance of type, not {type(cls).__name__!r}"
+            ) from None
+
+
 if sys.version_info >= (3, 14):
     from annotationlib import (
         Format as _AnnotationFormat,
@@ -149,8 +164,7 @@ def _get_class_mro_and_typevar_mappings(obj):
             mapping[cls] = new_scope
 
         if issubclass(cls, typing.Generic):
-            bases = getattr(cls, "__orig_bases__", cls.__bases__)
-            for b in bases:
+            for b in _get_original_bases(cls):
                 inner(b, new_scope)
 
     inner(obj, {})

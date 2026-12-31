@@ -7,7 +7,7 @@ from typing import Generic, TypeVar
 
 import pytest
 
-from msgspec._utils import get_class_annotations
+from msgspec._utils import _get_original_bases, get_class_annotations
 
 from .utils import temp_module
 
@@ -227,6 +227,27 @@ class TestGetClassAnnotations:
             z: str
 
         assert get_class_annotations(Sub2) == {"x": int, "y": float, "z": str}
+
+    def test_generic_sub12(self):
+        class Sub(Base[int]):
+            pass
+
+        class Sub2(Base2[float, str]):
+            pass
+
+        class Sub3(Sub, Sub2):
+            y: bytes
+
+        class Sub4(Sub3):
+            pass
+
+        expected = {"x": int, "a": float, "b": str, "y": bytes}
+        assert get_class_annotations(Sub3) == expected
+        assert get_class_annotations(Sub4) == expected
+
+    def test_get_original_bases_not_a_type(self):
+        with pytest.raises(TypeError, match="Expected an instance of type, not 'int'"):
+            _get_original_bases(1)
 
     def test_generic_invalid_parameters(self):
         class Invalid:
