@@ -10,7 +10,7 @@ import typing
 import uuid
 from base64 import b64encode
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Annotated,
     Any,
@@ -660,6 +660,26 @@ def test_struct_default_factory_default(factory, default):
     schema = msgspec.json.schema(Example)["$defs"]["Example"]
     assert schema["properties"]["x"]["default"] == default
     json.dumps(schema)
+
+
+def test_custom_default_factory_is_not_compared_or_called():
+    class Factory:
+        def __eq__(self, other):
+            raise AssertionError("Compared a custom factory")
+
+        def __call__(self):
+            raise AssertionError("Called a custom factory")
+
+    class Record(msgspec.Struct):
+        items: list[int] = msgspec.field(default_factory=Factory())
+
+    @dataclass
+    class Model:
+        items: list[int] = field(default_factory=Factory())
+
+    _, components = msgspec.json.schema_components([Record, Model])
+    for name in ("Record", "Model"):
+        assert "default" not in components[name]["properties"]["items"]
 
 
 @pytest.mark.parametrize("kind", ["struct", "dataclass"])
