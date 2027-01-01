@@ -2,6 +2,7 @@ import datetime
 import decimal
 import enum
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -97,6 +98,25 @@ def test_custom_schema_hook():
         msgspec.json.schema(slice, schema_hook=schema_hook)
 
 
+def test_custom_schema_hook_empty_schema():
+    assert msgspec.json.schema(list[complex], schema_hook=lambda cls: {}) == {
+        "type": "array",
+        "items": {},
+    }
+
+
+def test_custom_schema_hook_empty_cache():
+    class SchemaCache(dict):
+        def __call__(self, cls):
+            return self.setdefault(cls, {"type": "string", "format": cls.__name__})
+
+    cache = SchemaCache()
+    assert msgspec.json.schema(complex, schema_hook=cache) == {
+        "type": "string",
+        "format": "complex",
+    }
+
+
 @pytest.mark.parametrize("kind", ["struct", "dataclass", "namedtuple"])
 def test_custom_schema_hook_shared_defaults(kind):
     class CustomUUID(uuid.UUID):
@@ -142,6 +162,34 @@ def test_custom_schema_hook_shared_defaults(kind):
     ]
     assert shared == {"type": "string", "format": "uuid"}
     assert msgspec.json.schema(CustomUUID, schema_hook=schema_hook) == shared
+
+
+def test_custom_defaults_enc_hook():
+    @dataclass
+    class Palette:
+        stops: tuple[complex, ...] = (1 + 2j,)
+
+    class Style(msgspec.Struct):
+        offset: complex = 3 + 4j
+        palette: Palette = msgspec.field(default_factory=Palette)
+
+    def schema_hook(cls):
+        assert cls is complex
+        return {"type": "string"}
+
+    def enc_hook(value):
+        assert isinstance(value, complex)
+        return str(value)
+
+    schema = msgspec.json.schema(Style, schema_hook=schema_hook, enc_hook=enc_hook)
+    _, components = msgspec.json.schema_components(
+        [Style], schema_hook=schema_hook, enc_hook=enc_hook
+    )
+
+    assert schema["$defs"] == components
+    assert components["Style"]["properties"]["offset"]["default"] == "(3+4j)"
+    assert components["Palette"]["properties"]["stops"]["default"] == ("(1+2j)",)
+    assert "default" not in components["Style"]["properties"]["palette"]
 
 
 def test_none():
@@ -612,6 +660,83 @@ def test_struct_default_factory_default(factory, default):
     schema = msgspec.json.schema(Example)["$defs"]["Example"]
     assert schema["properties"]["x"]["default"] == default
     json.dumps(schema)
+
+
+@pytest.mark.parametrize("kind", ["struct", "dataclass"])
+def test_set_default_is_sorted(kind):
+    names = ["e", "c", "a", "f", "b", "d"]
+    default = frozenset(names)
+    if kind == "struct":
+
+        class Example(msgspec.Struct):
+            x: frozenset[str] = default
+            y: frozenset = frozenset({"a", 1})
+            z: frozenset[int] = frozenset({2, 9})
+
+    else:
+
+        @dataclass
+        class Example:
+            x: frozenset[str] = default
+            y: frozenset = frozenset({"a", 1})
+            z: frozenset[int] = frozenset({2, 9})
+
+    props = msgspec.json.schema(Example)["$defs"]["Example"]["properties"]
+    assert props["x"]["default"] == sorted(names)
+    assert props["z"]["default"] == [2, 9]
+    # Items that can't be ordered are kept in iteration order
+    assert props["y"]["default"] == list(Example().y)
+
+
+def test_set_default_mapping_order():
+    class Example(NamedTuple):
+        groups: dict[str, set[int]] = {"z": {8, 1}, "a": {2}}
+
+    field = msgspec.json.schema(Example)["$defs"]["Example"]["prefixItems"][0]
+    assert list(field["default"].items()) == [("z", [1, 8]), ("a", [2])]
+
+
+def test_set_default_nested():
+    class Inner(msgspec.Struct, frozen=True):
+        labels: frozenset[str]
+
+    class Example(msgspec.Struct):
+        nested: Inner = Inner(frozenset("fedcba"))
+        pair: tuple[frozenset[int], frozenset] = (
+            frozenset({8, 1}),
+            frozenset({"x", 1}),
+        )
+
+    props = msgspec.json.schema(Example)["$defs"]["Example"]["properties"]
+    assert props["nested"]["default"] == {"labels": list("abcdef")}
+    assert props["pair"]["default"] == ([1, 8], list(Example().pair[1]))
+
+
+def test_set_default_is_sorted_after_conversion():
+    class Prices(msgspec.Struct):
+        x: frozenset[decimal.Decimal] = frozenset(
+            {decimal.Decimal("NaN"), decimal.Decimal("2")}
+        )
+
+    props = msgspec.json.schema(Prices)["$defs"]["Prices"]["properties"]
+    assert props["x"]["default"] == ["2", "NaN"]
+
+
+def test_set_default_is_sorted_without_retrying_hook():
+    class Example(msgspec.Struct):
+        x: complex = 1j
+
+    calls = []
+
+    def encode(value):
+        calls.append(value)
+        raise TypeError("conversion failed")
+
+    with pytest.raises(TypeError, match="conversion failed"):
+        msgspec.json.schema(
+            Example, schema_hook=lambda cls: {"type": "string"}, enc_hook=encode
+        )
+    assert calls == [1j]
 
 
 @pytest.mark.parametrize("forbid_unknown_fields", [False, True])
@@ -1656,9 +1781,155 @@ def test_dict_integer_keys_do_not_use_string_property_names():
         ONE = 1
         TWO = 2
 
-    for key_type in (int, Literal[1, 2], Number, Literal["a"] | int):
+    for key_type in (Literal[1, 2], Number, Literal["a"] | int):
         schema = msgspec.json.schema(dict[key_type, int])
         assert "propertyNames" not in schema
+
+
+@pytest.mark.parametrize("key_type", [Any, float, bytes])
+def test_dict_non_string_non_int_keys_have_no_property_names(key_type):
+    assert msgspec.json.schema(dict[key_type, int]) == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+    }
+
+
+@pytest.mark.parametrize(
+    "key_type, extra",
+    [
+        (int, {}),
+        (Annotated[int, Meta(ge=0, title="id")], {"title": "id"}),
+        (
+            Annotated[int, Meta(description="key", examples=[1, -2])],
+            {"description": "key", "examples": ["1", "-2"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"type": "integer", "title": "k"})],
+            {"title": "k"},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"enum": [1, -2, "x"]})],
+            {"enum": ["1", "-2", "x"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"enum": (1, 2)})],
+            {"enum": ["1", "2"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"examples": (4, -5)})],
+            {"examples": ["4", "-5"]},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"const": 3})],
+            {"const": "3"},
+        ),
+        (
+            Annotated[int, Meta(extra_json_schema={"examples": 5})],
+            {"examples": 5},
+        ),
+    ],
+)
+def test_dict_int_key_schema(key_type, extra):
+    assert msgspec.json.schema(dict[key_type, str]) == {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "propertyNames": {
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "not": {"pattern": "[^0-9-]"},
+            **extra,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"pattern": "^42$"}, {"pattern": "^42$"}),
+        (
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+            {"pattern": "^-?(0|[1-9][0-9]*)$"},
+        ),
+        (
+            {"not": {"const": "0"}},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+        (
+            {"not": {"const": "0"}, "allOf": [{"maxLength": 2}]},
+            {
+                "pattern": "^-?(0|[1-9][0-9]*)$",
+                "not": {"const": "0"},
+                "allOf": [{"maxLength": 2}, {"not": {"pattern": "[^0-9-]"}}],
+            },
+        ),
+    ],
+)
+def test_dict_int_key_schema_pattern_overrides(extra, expected):
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == expected
+
+
+@pytest.mark.parametrize("all_of", [None, []])
+def test_dict_int_key_schema_preserves_invalid_all_of(all_of):
+    extra = {"not": {"const": "0"}, "allOf": all_of}
+    key_type = Annotated[int, Meta(extra_json_schema=extra)]
+    assert msgspec.json.schema(dict[key_type, str])["propertyNames"] == {
+        "pattern": "^-?(0|[1-9][0-9]*)$",
+        **extra,
+    }
+
+
+def test_dict_int_key_schema_int_enum_examples():
+    class Color(enum.IntEnum):
+        RED = 1
+        BLUE = -2
+
+    key_type = Annotated[int, Meta(examples=[Color.RED, Color.BLUE])]
+    schema = msgspec.json.schema(dict[key_type, str])
+    examples = schema["propertyNames"]["examples"]
+    assert examples == ["1", "-2"]
+    encoded = msgspec.json.encode({Color.RED: "a", Color.BLUE: "b"})
+    assert list(json.loads(encoded)) == examples
+
+
+@pytest.mark.parametrize("stored, converted", [(137, 1), (-419, None)])
+def test_dict_int_key_schema_int_enum_examples_with_int_override(stored, converted):
+    class Number(enum.IntEnum):
+        ITEM = stored
+
+        def __int__(self):
+            if converted is None:
+                raise AssertionError("unexpected integer conversion")
+            return converted
+
+    encoded = msgspec.json.encode({Number.ITEM: "x"})
+    key_names = list(json.loads(encoded))
+    assert key_names == [str(stored)]
+
+    key_type = Annotated[int, Meta(examples=[Number.ITEM])]
+    schema = msgspec.json.schema(dict[key_type, str])
+    assert schema["propertyNames"]["examples"] == key_names
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["0", "-0", "7", "-12", "10000000000000000000000", "", "-", "+1", "01", "-01"]
+    + ["1.0", "1e3", " 1", "1 ", "1\n", "abc"],
+)
+def test_dict_int_key_property_names_match_decoder(key):
+    property_names = msgspec.json.schema(dict[int, str])["propertyNames"]
+    try:
+        msgspec.json.decode(json.dumps({key: "x"}).encode(), type=dict[int, str])
+    except msgspec.ValidationError:
+        decodes = False
+    else:
+        decodes = True
+    matches_pattern = re.search(property_names["pattern"], key) is not None
+    has_invalid_chars = re.search(property_names["not"]["pattern"], key) is not None
+    assert (matches_pattern and not has_invalid_chars) == decodes
 
 
 @py315_or_later_only

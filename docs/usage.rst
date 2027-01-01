@@ -121,8 +121,7 @@ known fields (using the encoded name of renamed fields) and ``[...]`` for
 subscripts instead, for example ``$['a.b'][0]``: the values of ignored or
 unknown fields, the contents of `msgspec.Raw` values, and the members a tagged
 ``Struct`` union scans before its tag (see below), even those that turn out to
-be known fields of the selected type. Bytes in those names that aren't valid
-UTF-8 are shown as escaped surrogates (``'\udcff'``).
+be known fields of the selected type.
 
 **Error precedence.** A repeated name is refused as soon as it has been read:
 before its ``:`` separator, before the name is converted to a key or matched

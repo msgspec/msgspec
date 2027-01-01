@@ -99,6 +99,27 @@ configuration options:
 - ``enc_hook`` / ``dec_hook``: the standard keyword arguments used for
   :doc:`extending` msgspec to support additional types.
 
+For example, a query parameter may arrive as a string even when the schema
+expects a nonnegative integer. Each call below converts one input independently:
+
+.. code-block:: pycon
+
+    >>> from typing import Annotated
+    >>> import msgspec
+    >>> class Query(msgspec.Struct):
+    ...     count: Annotated[int, msgspec.Meta(ge=0)]
+    ...
+    >>> msgspec.convert({"count": "2"}, type=Query)
+    Traceback (most recent call last):
+        ...
+    msgspec.ValidationError: Expected `int`, got `str` - at `$.count`
+    >>> msgspec.convert({"count": "2"}, type=Query, strict=False)
+    Query(count=2)
+    >>> msgspec.convert({"count": "-1"}, type=Query, strict=False)
+    Traceback (most recent call last):
+        ...
+    msgspec.ValidationError: Expected `int` >= 0 - at `$.count`
+
 -----
 
 Taking a look at another protocol - TOML_. This protocol

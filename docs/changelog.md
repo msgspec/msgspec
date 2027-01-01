@@ -2,18 +2,38 @@
 
 ## Unreleased
 
-### New features
-
+- Sort sets and frozensets in field defaults in JSON Schema when the converted
+  elements share a sortable scalar type ({pr}`1387`).
+- Declare `ValueError` as a base of `DecodeError` in the type stubs, matching
+  the runtime base class hierarchy added in {pr}`790`. Type checkers now
+  accept `DecodeError` and `ValidationError` instances where a `ValueError` is
+  expected ({pr}`1406`).
+- Raise `DecodeError`/`EncodeError` instead of `UnicodeEncodeError` for
+  strings containing lone surrogates ({pr}`1419`).
+- Preserve the sign of integer-token negative zero (`-0`) when decoding as
+  `float` or `Decimal` ({pr}`1420`).
+- Constrain the format of integer dictionary keys in generated JSON Schema
+  with a `propertyNames` pattern ({issue}`1340`).
+- Raise `DecodeError` for invalid UTF-8 in skipped JSON strings and in
+  object keys that are only compared against field names. JSON values decoded
+  as `msgspec.Raw` or passed to `msgspec.json.format` now reject invalid UTF-8
+  instead of preserving it ({pr}`1418`).
+- Fix structs being left untracked by the garbage collector when `__post_init__`
+  stores a container in them, which kept reference cycles through the struct
+  from ever being freed. This affected `msgspec.structs.force_setattr`, and
+  plain attribute assignment in `__post_init__` when decoding or converting
+  `array_like` structs, converting with `from_attributes=True`, and
+  `msgspec.structs.replace` ({pr}`1392`).
+- Sort members of the same plain `Enum` by value when encoding a set
+  with `order="deterministic"` or `order="sorted"` ({pr}`1390`).
 - Add a `forbid_duplicate_keys` option to `msgspec.json.decode` and
   `msgspec.json.Decoder` (default `False`, JSON only). When enabled, any JSON
   object that repeats a member name raises a `ValidationError`, including
   objects inside ignored fields and `Raw` values. Names are compared as decoded
   strings, before conversion to typed keys, and a repeat is reported as soon as
   it is read. See {ref}`forbid-duplicate-keys` for the comparison rule and
-  error precedence. With the option disabled, decoding is unchanged.
-
-### Bug fixes
-
+  error precedence. With the option disabled, decoding is unchanged
+  ({issue}`648`).
 - Fix a NULL decref when allocating the output dict fails while decoding a JSON
   `TypedDict`.
 

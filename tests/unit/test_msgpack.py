@@ -173,6 +173,15 @@ class TestEncodeFunction:
         with pytest.raises(TypeError):
             msgspec.msgpack.encode(object())
 
+    @pytest.mark.parametrize("obj", ["\ud800", "a\ud800b"])
+    def test_encode_lone_surrogate(self, obj):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.msgpack.encode(obj)
+
+    def test_encode_lone_surrogate_sorted_dict_key(self):
+        with pytest.raises(msgspec.EncodeError, match="lone surrogates"):
+            msgspec.msgpack.encode({"a\ud800b": 1}, order="sorted")
+
     def test_encode_large_object(self):
         """Check that buffer resize works"""
         data = b"x" * 4097
@@ -266,7 +275,7 @@ class TestDecodeFunction:
             x: dict[int, str]
 
         msg = msgspec.msgpack.encode(Test({1: "two"}))
-        msgspec.msgpack.decode(msg, type=Test) == Test({1, "two"})
+        assert msgspec.msgpack.decode(msg, type=Test) == Test({1: "two"})
 
     def test_decode_type_struct_invalid_type(self):
         class Test(msgspec.Struct):
@@ -519,6 +528,17 @@ class TestEncoderMisc:
             enc.encode_into(msg, buf, 20)
         assert buf.startswith(prefix + bytes(20 - len(prefix)))
         assert b"Z" not in buf
+
+    @pytest.mark.parametrize(
+        "offset",
+        [sys.maxsize, (sys.maxsize // 3) * 2 + 10, (sys.maxsize // 3) * 2 + 1],
+    )
+    def test_encode_into_large_offset_overflow(self, offset):
+        enc = msgspec.msgpack.Encoder()
+        buf = bytearray(b"abc")
+        with pytest.raises(MemoryError):
+            enc.encode_into(1, buf, offset)
+        assert buf == b"abc"
 
     @pytest.mark.parametrize(
         "dt, dt_str",
