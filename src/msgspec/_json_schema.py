@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from typing import Any, Final
 
 from . import inspect as mi, to_builtins
+from ._core import _schema_default  # type: ignore[import-not-found]
 
 __all__ = ("schema", "schema_components")
 
@@ -16,6 +17,7 @@ def schema(
     type: Any,
     *,
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
+    enc_hook: Callable[[Any], Any] | None = None,
     ref_template: str = _REF_TEMPLATE,
 ) -> dict[str, Any]:
     """Generate a JSON Schema for a given type.
@@ -34,6 +36,10 @@ def schema(
         An optional callback to use for generating JSON schemas of custom
         types. Will be called with the custom type, and should return a dict
         representation of the JSON schema for that type.
+    enc_hook : callable, optional
+        An optional callback to convert unsupported objects in field defaults
+        to JSON-compatible values. It follows the same contract as the
+        ``enc_hook`` argument to `msgspec.to_builtins`.
     ref_template : str, optional
         A template to use when generating ``"$ref"`` fields. This template is
         formatted with the type name as ``template.format(name=name)``. This
@@ -54,6 +60,7 @@ def schema(
     (out,), components = schema_components(
         (type,),
         schema_hook=schema_hook,
+        enc_hook=enc_hook,
         ref_template=ref_template,
     )
     if components:
@@ -65,6 +72,7 @@ def schema_components(
     types: Iterable[Any],
     *,
     schema_hook: Callable[[type], dict[str, Any]] | None = None,
+    enc_hook: Callable[[Any], Any] | None = None,
     ref_template: str = _REF_TEMPLATE,
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
     """Generate JSON Schemas for one or more types.
@@ -80,6 +88,10 @@ def schema_components(
         An optional callback to use for generating JSON schemas of custom
         types. Will be called with the custom type, and should return a dict
         representation of the JSON schema for that type.
+    enc_hook : callable, optional
+        An optional callback to convert unsupported objects in field defaults
+        to JSON-compatible values. It follows the same contract as the
+        ``enc_hook`` argument to `msgspec.to_builtins`.
     ref_template : str, optional
         A template to use when generating ``"$ref"`` fields. This template is
         formatted with the type name as ``template.format(name=name)``. This
@@ -106,7 +118,7 @@ def schema_components(
 
     name_map = _build_name_map(component_types)
 
-    gen = _SchemaGenerator(name_map, schema_hook, ref_template)
+    gen = _SchemaGenerator(name_map, schema_hook, ref_template, enc_hook=enc_hook)
 
     schemas = tuple(gen.to_schema(t) for t in type_infos)
 
@@ -173,7 +185,32 @@ def _get_doc(t: mi.Type) -> str:
     doc = getattr(cls, "__doc__", "")
     if not doc:
         return ""
-    doc = textwrap.dedent(doc).strip("\r\n")
+    doc = textwrap.dedent(doc).expandtabs()
+    lines = doc.split("\n")
+    margin = None
+    for i, line in enumerate(lines):
+        content = line.lstrip(" ")
+        if content and content[0].isspace():
+            # Other leading whitespace differs across Python versions.
+            from inspect import cleandoc
+
+            doc = cleandoc(doc)
+            break
+        if i == 0:
+            lines[0] = content
+        elif content:
+            indent = len(line) - len(content)
+            if margin is None or indent < margin:
+                margin = indent
+    else:
+        if margin:
+            for i in range(1, len(lines)):
+                lines[i] = lines[i][margin:]
+        while lines and not lines[-1]:
+            lines.pop()
+        while lines and not lines[0]:
+            lines.pop(0)
+        doc = "\n".join(lines)
     if isinstance(t, mi.EnumType):
         if doc == "An enumeration.":
             return ""
@@ -181,6 +218,13 @@ def _get_doc(t: mi.Type) -> str:
         if doc.startswith(f"{cls.__name__}(") and doc.endswith(")"):
             return ""
     return doc
+
+
+def _int_key_name(value: Any) -> Any:
+    if isinstance(value, int) and not isinstance(value, bool):
+        # Use the stored integer, as the JSON encoder does for keys.
+        return int.__repr__(value)
+    return value
 
 
 def _build_name_map(component_types: dict[Any, mi.Type]) -> dict[Any, str]:
@@ -225,15 +269,40 @@ def _build_name_map(component_types: dict[Any, mi.Type]) -> dict[Any, str]:
     return names
 
 
+def _unwrap_metadata(t: mi.Type) -> mi.Type:
+    while isinstance(t, mi.Metadata):
+        t = t.type
+    return t
+
+
+def _is_string_key_type(t: mi.Type) -> bool:
+    while isinstance(t, mi.Metadata):
+        t = t.type
+    if isinstance(t, mi.StrType):
+        return True
+    if isinstance(t, mi.LiteralType):
+        return all(isinstance(value, str) for value in t.values)
+    if isinstance(t, mi.EnumType):
+        return all(
+            isinstance(member.value, str) for member in t.cls.__members__.values()
+        )
+    if isinstance(t, mi.UnionType):
+        return all(_is_string_key_type(subtype) for subtype in t.types)
+    return False
+
+
 class _SchemaGenerator:
     def __init__(
         self,
         name_map: dict[Any, str],
         schema_hook: Callable[[type], dict[str, Any]] | None = None,
         ref_template: str = "#/$defs/{name}",
+        *,
+        enc_hook: Callable[[Any], Any] | None = None,
     ):
         self.name_map = name_map
         self.schema_hook = schema_hook
+        self.enc_hook = enc_hook
         self.ref_template = ref_template
 
     def to_schema(self, t: mi.Type, check_ref: bool = True) -> dict[str, Any]:
@@ -323,24 +392,40 @@ class _SchemaGenerator:
         elif isinstance(t, (mi.DictType, mi.FrozenDictType)):
             schema["type"] = "object"
             # If keys have schema metadata or constraints, include them as propertyNames
-            key_type = t.key_type
-            while isinstance(key_type, mi.Metadata):
-                key_type = key_type.type
-            if (
-                isinstance(key_type, mi.StrType)
-                or isinstance(key_type, mi.LiteralType)
-                and all(isinstance(value, str) for value in key_type.values)
-                or isinstance(key_type, mi.EnumType)
-                and all(
-                    isinstance(member.value, str)
-                    for member in key_type.cls.__members__.values()
-                )
-            ):
+            if _is_string_key_type(t.key_type):
                 property_names = self.to_schema(t.key_type)
                 # Object property names are always strings, so omit the redundant type
                 property_names.pop("type", None)
                 if property_names:
                     schema["propertyNames"] = property_names
+            elif isinstance(_unwrap_metadata(t.key_type), mi.IntType):
+                property_names = {}
+                key_meta = t.key_type
+                while isinstance(key_meta, mi.Metadata):
+                    property_names = mi._merge_json(
+                        property_names, key_meta.extra_json_schema
+                    )
+                    key_meta = key_meta.type
+                # Some regex engines match "$" before a final line terminator.
+                if "pattern" not in property_names:
+                    property_names["pattern"] = "^-?(0|[1-9][0-9]*)$"
+                    invalid_chars = {"pattern": "[^0-9-]"}
+                    if "not" not in property_names:
+                        property_names["not"] = invalid_chars
+                    elif "allOf" not in property_names:
+                        property_names["allOf"] = [{"not": invalid_chars}]
+                    else:
+                        all_of = property_names["allOf"]
+                        if isinstance(all_of, (list, tuple)) and all_of:
+                            property_names["allOf"] = [*all_of, {"not": invalid_chars}]
+                property_names.pop("type", None)
+                if "const" in property_names:
+                    property_names["const"] = _int_key_name(property_names["const"])
+                for name in ("enum", "examples"):
+                    values = property_names.get(name)
+                    if isinstance(values, (list, tuple)):
+                        property_names[name] = [_int_key_name(v) for v in values]
+                schema["propertyNames"] = property_names
             if not isinstance(t.value_type, mi.AnyType):
                 schema["additionalProperties"] = self.to_schema(t.value_type)
             if t.max_length is not None:
@@ -427,7 +512,9 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(field.default, str_keys=True)
+                    field_schema["default"] = _schema_default(
+                        field.default, self.enc_hook
+                    )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
@@ -442,7 +529,8 @@ class _SchemaGenerator:
                         break
                     n_trailing_defaults += 1
                 schema["type"] = "array"
-                schema["prefixItems"] = fields
+                if fields:
+                    schema["prefixItems"] = fields
                 schema["minItems"] = len(fields) - n_trailing_defaults
                 if t.forbid_unknown_fields:
                     schema["maxItems"] = len(fields)
@@ -464,7 +552,9 @@ class _SchemaGenerator:
                 if field.required:
                     required.append(field.encode_name)
                 elif field.default is not mi.NODEFAULT:
-                    field_schema["default"] = to_builtins(field.default, str_keys=True)
+                    field_schema["default"] = _schema_default(
+                        field.default, self.enc_hook
+                    )
                 elif field.default_factory in (list, dict, set, bytearray):
                     field_schema["default"] = to_builtins(
                         field.default_factory(), str_keys=True
@@ -473,7 +563,8 @@ class _SchemaGenerator:
                 fields.append(field_schema)
             if isinstance(t, mi.NamedTupleType):
                 schema["type"] = "array"
-                schema["prefixItems"] = fields
+                if fields:
+                    schema["prefixItems"] = fields
                 schema["minItems"] = len(required)
                 schema["maxItems"] = len(fields)
             else:
@@ -483,9 +574,11 @@ class _SchemaGenerator:
         elif isinstance(t, mi.ExtType):
             raise TypeError("json-schema doesn't support msgpack Ext types")
         elif isinstance(t, mi.CustomType):
-            if self.schema_hook:
+            if self.schema_hook is not None:
                 try:
-                    schema = mi._merge_json(self.schema_hook(t.cls), schema)
+                    # An empty schema accepts any value.
+                    schema = mi._merge_json(self.schema_hook(t.cls).copy(), schema)
+                    return schema
                 except NotImplementedError:
                     pass
             if not schema:

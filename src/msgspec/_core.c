@@ -4,7 +4,6 @@
 #include <stdbool.h>
 #include <limits.h>
 #include <float.h>
-#include <stdatomic.h>
 
 #define PY_SSIZE_T_CLEAN
 #include "Python.h"
@@ -153,6 +152,15 @@ _PyFrozenDict_NewSteal(PyObject *dict) {
 #  define Py_END_CRITICAL_SECTION2() }
 #endif // PY_VERSION_HEX < 0x030D00B3
 
+// Reference counting for FT only, not to slow down the GIL builds.
+#ifdef Py_GIL_DISABLED
+#  define MS_FT_INCREF(op) Py_INCREF(op)
+#  define MS_FT_DECREF(op) Py_DECREF(op)
+#else
+#  define MS_FT_INCREF(op)
+#  define MS_FT_DECREF(op)
+#endif
+
 #define DIV_ROUND_CLOSEST(n, d) ((((n) < 0) == ((d) < 0)) ? (((n) + (d)/2)/(d)) : (((n) - (d)/2)/(d)))
 
 /* These macros are used to manually unroll some loops */
@@ -165,10 +173,6 @@ _PyFrozenDict_NewSteal(PyObject *dict) {
 
 /* Capacity of a list */
 #define LIST_CAPACITY(x) (((PyListObject *)x)->allocated)
-
-/* Get the raw items pointer for a list and tuple */
-#define LIST_ITEMS(x) (((PyListObject *)(x))->ob_item)
-#define TUPLE_ITEMS(x) (((PyTupleObject *)(x))->ob_item)
 
 /* Fast shrink of bytes & bytearray objects. This doesn't do any memory
  * allocations, it just shrinks the size of the view presented to Python. Since
@@ -486,6 +490,7 @@ typedef struct {
     PyObject *str___weakref__;
     PyObject *str___dict__;
     PyObject *str___msgspec_cached_hash__;
+    PyObject *defstruct_context_key;
     PyObject *str__value2member_map_;
     PyObject *str___msgspec_cache__;
     PyObject *str__value_;
@@ -518,6 +523,8 @@ typedef struct {
     PyObject *UUIDType;
     PyObject *uuid_safeuuid_unknown;
     PyObject *DecimalType;
+    PyObject *decimal_getcontext;
+    PyObject *decimal_zero_copy_negate;
     PyObject *typing_union;
     PyObject *typing_any;
     PyObject *typing_literal;
@@ -568,6 +575,131 @@ ms_err_truncated(void)
 {
     PyErr_SetString(msgspec_get_global_state()->DecodeError, "Input data was truncated");
     return -1;
+}
+
+static PyObject *
+ms_decode_utf8(const char *buf, Py_ssize_t size) {
+    PyObject *out = PyUnicode_DecodeUTF8(buf, size, NULL);
+    if (out == NULL && PyErr_ExceptionMatches(PyExc_UnicodeDecodeError)) {
+        PyErr_Clear();
+        PyErr_SetString(
+            msgspec_get_global_state()->DecodeError,
+            "Invalid UTF-8 encoded string"
+        );
+    }
+    return out;
+}
+
+/* UTF-8 validation as a shift-based DFA: `utf8_dfa[byte] >> state` holds the
+ * next state in its low 6 bits. States are bit offsets. Transitions that are not
+ * listed are 0, which is the reject state and is never left. */
+enum {
+    UTF8_REJECT = 0,
+    UTF8_ACCEPT = 6,
+    UTF8_NEED1 = 12, /* N more continuation bytes are expected */
+    UTF8_NEED2 = 18,
+    UTF8_NEED3 = 24,
+    UTF8_E0 = 30, /* after these bytes the range of the next one is limited */
+    UTF8_ED = 36,
+    UTF8_F0 = 42,
+    UTF8_F4 = 48
+};
+#define T(from, to) ((uint64_t)UTF8_##to << UTF8_##from)
+#define CONT (T(NEED1, ACCEPT) | T(NEED2, NEED1) | T(NEED3, NEED2))
+#define X4(x) x, x, x, x
+#define X16(x) X4(x), X4(x), X4(x), X4(x)
+static const uint64_t utf8_dfa[256] = {
+    /* 00..7F */ X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+                 X16(T(ACCEPT, ACCEPT)), X16(T(ACCEPT, ACCEPT)),
+    /* 80..8F */ X16(CONT | T(ED, NEED1) | T(F4, NEED2)),
+    /* 90..9F */ X16(CONT | T(ED, NEED1) | T(F0, NEED2)),
+    /* A0..BF */ X16(CONT | T(E0, NEED1) | T(F0, NEED2)),
+                 X16(CONT | T(E0, NEED1) | T(F0, NEED2)),
+    /* C0..C3 */ 0, 0, T(ACCEPT, NEED1), T(ACCEPT, NEED1),
+    /* C4..DF */ X4(T(ACCEPT, NEED1)), X4(T(ACCEPT, NEED1)), X4(T(ACCEPT, NEED1)),
+                 X16(T(ACCEPT, NEED1)),
+    /* E0..EF */ T(ACCEPT, E0), X4(T(ACCEPT, NEED2)), X4(T(ACCEPT, NEED2)),
+                 X4(T(ACCEPT, NEED2)), T(ACCEPT, ED), T(ACCEPT, NEED2), T(ACCEPT, NEED2),
+    /* F0..FF */ T(ACCEPT, F0), T(ACCEPT, NEED3), T(ACCEPT, NEED3), T(ACCEPT, NEED3),
+                 T(ACCEPT, F4), 0, 0, 0, X4(0), X4(0)
+};
+#undef T
+#undef CONT
+#undef X4
+#undef X16
+
+static int
+ms_err_invalid_utf8(void) {
+    PyErr_SetString(
+        msgspec_get_global_state()->DecodeError,
+        "Invalid UTF-8 encoded string"
+    );
+    return -1;
+}
+
+/* Validate UTF-8 without decoding/allocating. Returns 0 if valid, -1
+ * (with a DecodeError set) otherwise. */
+static int
+ms_check_valid_utf8(const unsigned char *buf, Py_ssize_t size) {
+    uint64_t state = UTF8_ACCEPT;
+    Py_ssize_t i = 0;
+    while (i < size) {
+        /* Skip ASCII a word at a time */
+        if ((state & 63) == UTF8_ACCEPT && size - i >= 8) {
+            uint64_t word;
+            memcpy(&word, buf + i, 8);
+            if (!(word & 0x8080808080808080ULL)) {
+                i += 8;
+                continue;
+            }
+        }
+        state = utf8_dfa[buf[i++]] >> (state & 63);
+    }
+    return MS_LIKELY((state & 63) == UTF8_ACCEPT) ? 0 : ms_err_invalid_utf8();
+}
+
+/* Unknown object keys and keys only compared against field names are raw
+ * views; validate them when skipped. Matched field names are already valid
+ * UTF-8, and decoded values validate their own input. */
+static MS_INLINE int
+json_check_skipped_key_utf8(const char *key, Py_ssize_t size, bool is_ascii) {
+    if (MS_UNLIKELY(!is_ascii)) {
+        return ms_check_valid_utf8((const unsigned char *)key, size);
+    }
+    return 0;
+}
+
+static MS_NOINLINE void
+ms_encode_utf8_error(MsgspecState *mod) {
+    if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+        if (mod == NULL) mod = msgspec_get_global_state();
+        if (mod == NULL || mod->EncodeError == NULL) return;
+        PyErr_Clear();
+        PyErr_SetString(
+            mod->EncodeError,
+            "String contains lone surrogates"
+        );
+    }
+}
+
+/* Like ms_get_buffer, but converts a lone-surrogate UnicodeEncodeError
+ * (from encoding a str input to UTF-8 bytes for parsing) into a
+ * DecodeError. */
+static int
+ms_get_buffer_decode(PyObject *obj, Py_buffer *view) {
+    if (ms_get_buffer(obj, view) < 0) {
+        if (PyUnicode_CheckExact(obj) && PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            PyErr_SetString(
+                msgspec_get_global_state()->DecodeError,
+                "String contains lone surrogates"
+            );
+        }
+        return -1;
+    }
+    return 0;
 }
 
 static int
@@ -1414,7 +1546,7 @@ StrLookup_GetOrError(
         return out;
     }
     return _Lookup_OnMissing(
-        (Lookup *)self, PyUnicode_FromStringAndSize(key, size), path
+        (Lookup *)self, ms_decode_utf8(key, size), path
     );
 }
 
@@ -2707,7 +2839,10 @@ static int
 AssocList_Append(AssocList *list, PyObject *key, PyObject *val) {
     Py_ssize_t key_size;
     const char* key_buf = unicode_str_and_size(key, &key_size);
-    if (key_buf == NULL) return -1;
+    if (key_buf == NULL) {
+        ms_encode_utf8_error(NULL);
+        return -1;
+    }
 
     list->items[list->size].key = key_buf;
     list->items[list->size].key_size = key_size;
@@ -3072,9 +3207,6 @@ typedef struct {
 typedef struct StructInfo {
     PyObject_VAR_HEAD
     StructMetaObject *class;
-#ifdef Py_GIL_DISABLED
-    _Atomic(uint8_t) initialized;
-#endif
     TypeNode *types[];
 } StructInfo;
 
@@ -3090,12 +3222,19 @@ static PyTypeObject NamedTupleInfo_Type;
 static PyTypeObject StructInfo_Type;
 static PyTypeObject StructMetaType;
 static PyTypeObject Ext_Type;
+/* Schemas under construction are visible only to this traversal. A completed
+ * sibling may still refer to an unfinished ancestor through a recursive field. */
+typedef struct {
+    PyObject *entries;
+    PyObject *struct_lookups;
+} TypeBuild;
+
 static TypeNode* TypeNode_Convert(PyObject *type);
-static PyObject* StructInfo_Convert(PyObject*);
-static PyObject* TypedDictInfo_Convert(PyObject*);
-static int TypedDictInfo_clear(TypedDictInfo*);
-static PyObject* DataclassInfo_Convert(PyObject*);
-static PyObject* NamedTupleInfo_Convert(PyObject*);
+static TypeNode* TypeNode_Convert_inner(PyObject *type, TypeBuild *build);
+static PyObject* StructInfo_Convert(PyObject*, TypeBuild*);
+static PyObject* TypedDictInfo_Convert(PyObject*, TypeBuild*);
+static PyObject* DataclassInfo_Convert(PyObject*, TypeBuild*);
+static PyObject* NamedTupleInfo_Convert(PyObject*, TypeBuild*);
 
 #define StructMeta_GET_FIELDS(s) (((StructMetaObject *)(s))->struct_fields)
 #define StructMeta_GET_NFIELDS(s) (PyTuple_GET_SIZE((((StructMetaObject *)(s))->struct_fields)))
@@ -3162,18 +3301,7 @@ ms_is_struct_inst(PyObject *o) {
 static MS_INLINE StructInfo *
 TypeNode_get_struct_info(TypeNode *type) {
     /* Struct types are always first */
-    StructInfo *info = type->details[0].pointer;
-#ifdef Py_GIL_DISABLED
-    if (atomic_load(&info->initialized)) {
-        return info;
-    }
-    Py_BEGIN_ALLOW_THREADS
-    /* wait for the StructInfo to be fully initialized by other thread */
-    while (!atomic_load(&info->initialized)) {
-    }
-    Py_END_ALLOW_THREADS
-#endif
-    return info;
+    return type->details[0].pointer;
 }
 
 static MS_INLINE Lookup *
@@ -3592,6 +3720,7 @@ typedef struct {
 
 typedef struct {
     MsgspecState *mod;
+    TypeBuild *build;
     PyObject *context;
     uint64_t types;
     PyObject *struct_obj;
@@ -3836,19 +3965,24 @@ typenode_collect_constraints(
         }
     }
     else if (kind == CK_FLOAT) {
+        /* gt/ge and lt/le share a slot, so only one bit of each pair may be set */
         if (constraints->gt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GE;
             state->types |= MS_CONSTR_FLOAT_GT;
             if (!_constr_as_f64(constraints->gt, &(state->c_float_min), 1)) return -1;
         }
         else if (constraints->ge != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_GT;
             state->types |= MS_CONSTR_FLOAT_GE;
             if (!_constr_as_f64(constraints->ge, &(state->c_float_min), 0)) return -1;
         }
         if (constraints->lt != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LE;
             state->types |= MS_CONSTR_FLOAT_LT;
             if (!_constr_as_f64(constraints->lt, &(state->c_float_max), -1)) return -1;
         }
         else if (constraints->le != NULL) {
+            state->types &= ~MS_CONSTR_FLOAT_LT;
             state->types |= MS_CONSTR_FLOAT_LE;
             if (!_constr_as_f64(constraints->le, &(state->c_float_max), 0)) return -1;
         }
@@ -4056,17 +4190,17 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
         out->details[e_ind++].pointer = state->literal_str_lookup;
     }
     if (state->typeddict_obj != NULL) {
-        PyObject *info = TypedDictInfo_Convert(state->typeddict_obj);
+        PyObject *info = TypedDictInfo_Convert(state->typeddict_obj, state->build);
         if (info == NULL) goto error;
         out->details[e_ind++].pointer = info;
     }
     if (state->dataclass_obj != NULL) {
-        PyObject *info = DataclassInfo_Convert(state->dataclass_obj);
+        PyObject *info = DataclassInfo_Convert(state->dataclass_obj, state->build);
         if (info == NULL) goto error;
         out->details[e_ind++].pointer = info;
     }
     if (state->namedtuple_obj != NULL) {
-        PyObject *info = NamedTupleInfo_Convert(state->namedtuple_obj);
+        PyObject *info = NamedTupleInfo_Convert(state->namedtuple_obj, state->build);
         if (info == NULL) goto error;
         out->details[e_ind++].pointer = info;
     }
@@ -4075,30 +4209,17 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
         out->details[e_ind++].pointer = state->c_str_regex;
     }
     if (state->dict_key_obj != NULL && state->dict_val_obj != NULL) {
-        TypeNode *temp = TypeNode_Convert(state->dict_key_obj);
+        TypeNode *temp = TypeNode_Convert_inner(state->dict_key_obj, state->build);
         if (temp == NULL) goto error;
         out->details[e_ind++].pointer = temp;
-        temp = TypeNode_Convert(state->dict_val_obj);
+        temp = TypeNode_Convert_inner(state->dict_val_obj, state->build);
         if (temp == NULL) goto error;
         out->details[e_ind++].pointer = temp;
     }
-    if (state->array_el_obj != NULL) {
-        if (has_fixtuple) {
-            out->details[e_ind++].py_ssize_t = fixtuple_size;
-
-            for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
-                TypeNode *temp = TypeNode_Convert(
-                    PyTuple_GET_ITEM(state->array_el_obj, i)
-                );
-                if (temp == NULL) goto error;
-                out->details[e_ind++].pointer = temp;
-            }
-        }
-        else {
-            TypeNode *temp = TypeNode_Convert(state->array_el_obj);
-            if (temp == NULL) goto error;
-            out->details[e_ind++].pointer = temp;
-        }
+    if (state->array_el_obj != NULL && !has_fixtuple) {
+        TypeNode *temp = TypeNode_Convert_inner(state->array_el_obj, state->build);
+        if (temp == NULL) goto error;
+        out->details[e_ind++].pointer = temp;
     }
     if (state->types & MS_CONSTR_INT_MIN) {
         out->details[e_ind++].i64 = state->c_int_min;
@@ -4142,6 +4263,17 @@ typenode_from_collect_state(TypeNodeCollectState *state) {
     if (state->types & MS_CONSTR_MAP_MAX_LENGTH) {
         out->details[e_ind++].py_ssize_t = state->c_map_max_length;
     }
+    if (has_fixtuple) {
+        out->details[e_ind++].py_ssize_t = fixtuple_size;
+
+        for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
+            TypeNode *temp = TypeNode_Convert_inner(
+                PyTuple_GET_ITEM(state->array_el_obj, i), state->build
+            );
+            if (temp == NULL) goto error;
+            out->details[e_ind++].pointer = temp;
+        }
+    }
     return (TypeNode *)out;
 
 error:
@@ -4149,25 +4281,140 @@ error:
     return NULL;
 }
 
+/* Takes ownership of cached, returning it on a type match. */
+static PyObject *
+check_msgspec_cache(PyObject *obj, PyTypeObject *type, PyObject *cached) {
+    if (Py_TYPE(cached) == type) return cached;
+    Py_DECREF(cached);
+    return PyErr_Format(PyExc_RuntimeError, "%R.__msgspec_cache__ has been overwritten", obj);
+}
+
 static bool
 get_msgspec_cache(MsgspecState *mod, PyObject *obj, PyTypeObject *type, PyObject **out) {
     PyObject *cached = PyObject_GenericGetAttr(obj, mod->str___msgspec_cache__);
     if (cached != NULL) {
-        if (Py_TYPE(cached) != type) {
-            Py_DECREF(cached);
-            PyErr_Format(
-                PyExc_RuntimeError,
-                "%R.__msgspec_cache__ has been overwritten",
-                obj
-            );
-        }
-        else {
-            *out = cached;
-        }
+        *out = check_msgspec_cache(obj, type, cached);
         return true;
     }
     PyErr_Clear();
     return false;
+}
+
+/* Match annotations by identity, including classes with unhashable metaclasses. */
+static bool
+TypeBuild_get(TypeBuild *build, PyObject *obj, PyTypeObject *type, PyObject **out) {
+    if (build->entries == NULL) return false;
+    PyObject *key = PyLong_FromVoidPtr(obj);
+    if (key == NULL) return true;
+    PyObject *entry = PyDict_GetItemWithError(build->entries, key);
+    Py_DECREF(key);
+    if (entry == NULL) return PyErr_Occurred() != NULL;
+    *out = check_msgspec_cache(obj, type, Py_NewRef(PyTuple_GET_ITEM(entry, 1)));
+    return true;
+}
+
+static int
+TypeBuild_set(TypeBuild *build, PyObject *obj, PyObject *info) {
+    if (build->entries == NULL) {
+        build->entries = PyDict_New();
+        if (build->entries == NULL) return -1;
+    }
+    PyObject *key = PyLong_FromVoidPtr(obj);
+    if (key == NULL) return -1;
+    /* Keep obj alive for the lifetime of its identity key. */
+    PyObject *entry = PyTuple_Pack(2, obj, info);
+    int status = entry == NULL ? -1 : PyDict_SetItem(build->entries, key, entry);
+    Py_XDECREF(entry);
+    Py_DECREF(key);
+    return status;
+}
+
+static int
+publish_struct_lookup(PyObject *cache, PyObject *types, PyObject *lookup) {
+    int found = PyDict_Contains(cache, types);
+    if (found != 0) return found < 0 ? -1 : 0;
+    while (PyDict_GET_SIZE(cache) >= 64) {
+        PyObject *oldest;
+        Py_ssize_t pos = 0;
+        if (!PyDict_Next(cache, &pos, &oldest, NULL)) break;
+        if (PyDict_DelItem(cache, oldest) < 0) return -1;
+    }
+    return PyDict_SetItem(cache, types, lookup);
+}
+
+static int
+TypeBuild_publish_lookups(TypeBuild *build) {
+    if (build->struct_lookups == NULL) return 0;
+    PyObject *cache = msgspec_get_global_state()->struct_lookup_cache;
+    PyObject *types, *lookup;
+    Py_ssize_t pos = 0;
+    int status = 0;
+    Py_BEGIN_CRITICAL_SECTION(cache);
+    while (PyDict_Next(build->struct_lookups, &pos, &types, &lookup)) {
+        status = publish_struct_lookup(cache, types, lookup);
+        if (status < 0) break;
+    }
+    Py_END_CRITICAL_SECTION();
+    return status;
+}
+
+static int
+TypeBuild_cache_info(MsgspecState *mod, PyObject *entry, bool remove) {
+    PyObject *obj = PyTuple_GET_ITEM(entry, 0);
+    PyObject *info = PyTuple_GET_ITEM(entry, 1);
+    PyObject *cached = NULL;
+    int status = 0;
+    Py_BEGIN_CRITICAL_SECTION(obj);
+    if (ms_is_struct_cls(obj)) {
+        StructMetaObject *cls = (StructMetaObject *)obj;
+        if (remove) {
+            if ((PyObject *)cls->struct_info == info) Py_CLEAR(cls->struct_info);
+        }
+        else if (cls->struct_info == NULL) {
+            cls->struct_info = (StructInfo *)Py_NewRef(info);
+        }
+    }
+    else if (get_msgspec_cache(mod, obj, Py_TYPE(info), &cached)) {
+        if (cached == NULL) status = -1;
+        else if (remove && cached == info) {
+            status = PyObject_DelAttr(obj, mod->str___msgspec_cache__);
+        }
+    }
+    else if (!remove) {
+        status = PyObject_SetAttr(obj, mod->str___msgspec_cache__, info);
+    }
+    Py_END_CRITICAL_SECTION();
+    Py_XDECREF(cached);
+    return status;
+}
+
+static int
+TypeBuild_Finish(TypeBuild *build, bool success) {
+    if (build->entries == NULL && build->struct_lookups == NULL) return 0;
+    MsgspecState *mod = msgspec_get_global_state();
+    PyObject *entry;
+    Py_ssize_t pos = 0;
+    int status = 0;
+    if (success && build->entries != NULL) {
+        while (PyDict_Next(build->entries, &pos, NULL, &entry)) {
+            status = TypeBuild_cache_info(mod, entry, false);
+            if (status < 0) break;
+        }
+    }
+    if (success && status == 0) status = TypeBuild_publish_lookups(build);
+    if (status < 0 && pos > 0) {
+        /* A metaclass can reject a cache write. Remove only our own entries. */
+        PyObject *exc, *value, *tb;
+        PyErr_Fetch(&exc, &value, &tb);
+        Py_ssize_t undo = 0;
+        while (undo < pos && PyDict_Next(build->entries, &undo, NULL, &entry)) {
+            if (TypeBuild_cache_info(mod, entry, true) < 0) PyErr_Clear();
+        }
+        PyErr_Restore(exc, value, tb);
+    }
+    Py_XDECREF(build->entries);
+    Py_XDECREF(build->struct_lookups);
+    return status;
 }
 
 static int
@@ -4650,13 +4897,13 @@ typenode_collect_convert_literals(TypeNodeCollectState *state) {
 }
 
 static int
-typenode_collect_convert_structs_lock_held(TypeNodeCollectState *state) {
+typenode_collect_convert_structs(TypeNodeCollectState *state) {
     if (state->struct_obj == NULL && state->structs_set == NULL) {
         return 0;
     }
     else if (state->struct_obj != NULL) {
         /* Single struct */
-        state->struct_info = StructInfo_Convert(state->struct_obj);
+        state->struct_info = StructInfo_Convert(state->struct_obj, state->build);
         if (state->struct_info == NULL) return -1;
         if (((StructInfo *)state->struct_info)->class->array_like == OPT_TRUE) {
             state->types |= MS_TYPE_STRUCT_ARRAY;
@@ -4677,6 +4924,11 @@ typenode_collect_convert_structs_lock_held(TypeNodeCollectState *state) {
         return -1;
     }
 
+    if (lookup == NULL && state->build->struct_lookups != NULL) {
+        if (PyDict_GetItemRef(state->build->struct_lookups, state->structs_set, &lookup) < 0) {
+            return -1;
+        }
+    }
     if (lookup != NULL) {
         /* Lookup was in the cache, update the state and return */
         state->structs_lookup = lookup;
@@ -4712,7 +4964,7 @@ typenode_collect_convert_structs_lock_held(TypeNodeCollectState *state) {
 
     set_iter = PyObject_GetIter(state->structs_set);
     while ((set_item = PyIter_Next(set_iter))) {
-        struct_info = StructInfo_Convert(set_item);
+        struct_info = StructInfo_Convert(set_item, state->build);
         Py_DECREF(set_item);
         if (struct_info == NULL) goto cleanup;
 
@@ -4793,21 +5045,15 @@ typenode_collect_convert_structs_lock_held(TypeNodeCollectState *state) {
 
     state->structs_lookup = lookup;
 
-    /* Check if the cache is full, if so clear the oldest item */
-    if (PyDict_GET_SIZE(state->mod->struct_lookup_cache) == 64) {
-        PyObject *key;
-        Py_ssize_t pos = 0;
-        if (PyDict_Next(state->mod->struct_lookup_cache, &pos, &key, NULL)) {
-            if (PyDict_DelItem(state->mod->struct_lookup_cache, key) < 0) {
-                goto cleanup;
-            }
-        }
+    /* The lookup holds StructInfo references from the current traversal. */
+    if (state->build->struct_lookups == NULL) {
+        state->build->struct_lookups = PyDict_New();
+        if (state->build->struct_lookups == NULL) goto cleanup;
     }
-
-    /* Add the new lookup to the cache */
-    if (PyDict_SetItem(state->mod->struct_lookup_cache, state->structs_set, lookup) < 0) {
-        goto cleanup;
-    }
+    /* A recursive field may have built the same union in the meantime. */
+    PyObject *first = PyDict_SetDefault(state->build->struct_lookups, state->structs_set, lookup);
+    if (first == NULL) goto cleanup;
+    if (first != lookup) Py_SETREF(state->structs_lookup, Py_NewRef(first));
 
     /* Update the `types` */
     if (array_like) {
@@ -4823,15 +5069,6 @@ cleanup:
     Py_XDECREF(set_iter);
     Py_XDECREF(tag_mapping);
     Py_XDECREF(struct_info);
-    return status;
-}
-
-static int
-typenode_collect_convert_structs(TypeNodeCollectState *state) {
-    int status;
-    Py_BEGIN_CRITICAL_SECTION(state->mod->struct_lookup_cache);
-    status = typenode_collect_convert_structs_lock_held(state);
-    Py_END_CRITICAL_SECTION();
     return status;
 }
 
@@ -5048,7 +5285,10 @@ is_namedtuple_class(TypeNodeCollectState *state, PyObject *t) {
         PyErr_Clear();
         return false;
     }
-    if (!PyTuple_CheckExact(fields)) return false;
+    if (!PyTuple_CheckExact(fields)) {
+        Py_DECREF(fields);
+        return false;
+    }
     Py_DECREF(fields);
 
     PyObject *defaults = PyObject_GetAttr(t, state->mod->str__field_defaults);
@@ -5363,11 +5603,12 @@ invalid:
 }
 
 static TypeNode *
-TypeNode_Convert(PyObject *obj) {
+TypeNode_Convert_inner(PyObject *obj, TypeBuild *build) {
     TypeNode *out = NULL;
     TypeNodeCollectState state = {0};
     state.mod = msgspec_get_global_state();
     state.context = obj;
+    state.build = build;
 
     if (Py_EnterRecursiveCall(" while analyzing a type")) return NULL;
 
@@ -5384,6 +5625,17 @@ TypeNode_Convert(PyObject *obj) {
 done:
     typenode_collect_clear_state(&state);
     Py_LeaveRecursiveCall();
+    return out;
+}
+
+static TypeNode *
+TypeNode_Convert(PyObject *obj) {
+    TypeBuild build = {0};
+    TypeNode *out = TypeNode_Convert_inner(obj, &build);
+    if (TypeBuild_Finish(&build, out != NULL) < 0) {
+        TypeNode_Free(out);
+        return NULL;
+    }
     return out;
 }
 
@@ -5407,6 +5659,19 @@ ms_validation_error(const char *got, TypeNode *type, PathNode *path) {
     return NULL;
 }
 
+/* `PySet_Add` raises a bare `TypeError` when the value isn't hashable, which
+ * escapes the documented `DecodeError` contract. Replace it with a
+ * `ValidationError` pointing at the offending value. Always returns -1 so it
+ * can be used directly in error handling branches. */
+static int
+ms_unhashable_error(PyObject *obj, PathNode *path) {
+    PyErr_Clear();
+    ms_raise_validation_error(
+        path, "Expected a hashable value, got `%s`%U", Py_TYPE(obj)->tp_name
+    );
+    return -1;
+}
+
 static void
 ms_missing_required_field(PyObject *field, PathNode *path) {
     ms_raise_validation_error(
@@ -5418,7 +5683,7 @@ ms_missing_required_field(PyObject *field, PathNode *path) {
 
 static PyObject *
 ms_invalid_cstr_value(const char *cstr, Py_ssize_t size, PathNode *path) {
-    PyObject *str = PyUnicode_DecodeUTF8(cstr, size, NULL);
+    PyObject *str = ms_decode_utf8(cstr, size);
     if (str == NULL) return NULL;
     ms_raise_validation_error(path, "Invalid value '%U'%U", str);
     Py_DECREF(str);
@@ -5439,7 +5704,7 @@ ms_invalid_cuint_value(uint64_t val, PathNode *path) {
 
 static MS_NOINLINE PyObject *
 ms_error_unknown_field(const char *key, Py_ssize_t key_size, PathNode *path) {
-    PyObject *field = PyUnicode_FromStringAndSize(key, key_size);
+    PyObject *field = ms_decode_utf8(key, key_size);
     if (field == NULL) return NULL;
     ms_raise_validation_error(
         path, "Object contains unknown field `%U`%U", field
@@ -5643,17 +5908,32 @@ Struct_setattro_frozen(PyObject *self, PyObject *key, PyObject *value) {
     return -1;
 }
 
+/* A struct holding only scalars may be untracked, so start tracking it once a
+ * container is stored in one of its fields. */
+static MS_INLINE void
+Struct_maybe_track(PyObject *self, PyObject *value) {
+    if (
+        MS_OBJECT_IS_GC(self) &&
+        !MS_IS_TRACKED(self) &&
+        MS_MAYBE_TRACKED(value)
+    ) {
+#ifdef Py_GIL_DISABLED
+        /* `PyObject_GC_Track` aborts if the object is already tracked, so check
+         * again with the lock held: another thread may have tracked it. */
+        Py_BEGIN_CRITICAL_SECTION(self);
+        if (!MS_IS_TRACKED(self)) PyObject_GC_Track(self);
+        Py_END_CRITICAL_SECTION();
+#else
+        PyObject_GC_Track(self);
+#endif
+    }
+}
+
 /* setattr for frozen=False types */
 static int
 Struct_setattro_default(PyObject *self, PyObject *key, PyObject *value) {
     if (PyObject_GenericSetAttr(self, key, value) < 0) return -1;
-    if (
-        value != NULL &&
-        MS_OBJECT_IS_GC(self) &&
-        !MS_IS_TRACKED(self) &&
-        MS_MAYBE_TRACKED(value)
-    )
-        PyObject_GC_Track(self);
+    if (value != NULL) Struct_maybe_track(self, value);
     return 0;
 }
 
@@ -5763,6 +6043,7 @@ static PyObject*
 rename_mapping(PyObject *rename, PyObject *field) {
     PyObject *temp = PyObject_GetItem(rename, field);
     if (temp == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_KeyError)) return NULL;
         PyErr_Clear();
         Py_INCREF(field);
         return field;
@@ -5805,6 +6086,9 @@ typedef struct {
     Py_ssize_t n_trailing_defaults;
     /* Configuration values. All borrowed references. */
     PyObject *name;
+    PyObject *bases;
+    PyTypeObject *metatype;
+    PyObject *original_namespace;
     PyObject *temp_tag_field;
     PyObject *temp_tag;
     PyObject *rename;
@@ -5843,6 +6127,30 @@ structmeta_check_namespace(PyObject *namespace) {
  * resolved in, or NULL with an exception set. */
 static PyObject *
 structmeta_get_module_ns(MsgspecState *mod, StructMetaInfo *info) {
+    PyObject *state = PyThreadState_GetDict();
+    if (state != NULL && mod != NULL) {
+        PyObject *ctx = NULL;
+        if (PyDict_GetItemRef(state, mod->defstruct_context_key, &ctx) < 0) return NULL;
+        if (ctx == Py_None) Py_CLEAR(ctx);
+        if (ctx != NULL) {
+            PyObject *meta, *name, *bases, *ns, *module, *globals;
+            if (!PyArg_UnpackTuple(ctx, "defstruct", 6, 6, &meta, &name, &bases,
+                                   &ns, &module, &globals)) {
+                Py_DECREF(ctx);
+                return NULL;
+            }
+            /* A metaclass may copy both dictionaries. Match the forwarded
+             * class arguments and inferred module instead of the annotations. */
+            bool matches = ns == info->original_namespace ||
+                (meta == (PyObject *)info->metatype && name == info->name &&
+                 bases == info->bases &&
+                 module == PyDict_GetItemString(info->namespace, "__module__"));
+            if (matches) Py_INCREF(globals);
+            Py_DECREF(ctx);
+            if (matches) return globals;
+        }
+    }
+
     PyObject *name = PyDict_GetItemString(info->namespace, "__module__");
     if (name == NULL) {
         // `defstruct(..., module=None)` does not fill `module` just yet.
@@ -6647,6 +6955,9 @@ StructMeta_new_inner(
         .nkwonly = 0,
         .n_trailing_defaults = 0,
         .name = name,
+        .bases = bases,
+        .metatype = type,
+        .original_namespace = namespace,
         .temp_tag_field = NULL,
         .temp_tag = NULL,
         .rename = NULL,
@@ -6783,7 +7094,7 @@ StructMeta_new_inner(
     }
     else if (
         ((PyTypeObject *)cls)->tp_setattro == Struct_setattro_frozen ||
-        ((PyTypeObject *)cls)->tp_setattro == PyObject_GenericSetAttr
+        ((PyTypeObject *)cls)->tp_setattro == PyBaseObject_Type.tp_setattro
     ) {
         /* Only set non-frozen __setattr__ if it hasn't been defined by the
          * user. All structs will inherit `Struct_setattro_default` from the
@@ -6801,6 +7112,7 @@ StructMeta_new_inner(
     /* Cache access to __post_init__ (if defined). */
     cls->post_init = PyObject_GetAttr((PyObject *)cls, mod->str___post_init__);
     if (cls->post_init == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) goto cleanup;
         PyErr_Clear();
     }
 
@@ -6904,6 +7216,144 @@ StructMeta_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     );
 }
 
+/* Determine the most derived metaclass among `metatype` and the metaclasses
+ * of `bases`. This mirrors the metaclass calculation CPython performs when
+ * creating a class through `type`, so that classes created by `defstruct`
+ * resolve the same metaclass as equivalent class definitions. Returns NULL
+ * with an exception set if the metaclasses conflict. */
+static PyTypeObject *
+structmeta_calculate_metaclass(PyTypeObject *metatype, PyObject *bases) {
+    PyTypeObject *winner = metatype;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(bases); i++) {
+        PyObject *base = PyTuple_GET_ITEM(bases, i);
+        if (!PyType_Check(base)) continue;
+        PyTypeObject *base_meta = Py_TYPE(base);
+        if (PyType_IsSubtype(winner, base_meta)) continue;
+        if (PyType_IsSubtype(base_meta, winner)) {
+            winner = base_meta;
+            continue;
+        }
+        PyErr_SetString(
+            PyExc_TypeError,
+            "metaclass conflict: the metaclass of a derived class must be a "
+            "(non-strict) subclass of the metaclasses of all its bases"
+        );
+        return NULL;
+    }
+    return winner;
+}
+
+/* Collect the Struct configuration options from `defstruct`'s keyword
+ * arguments, dropping the parameters that describe the class itself. These
+ * options have already been validated by `defstruct`'s own argument parsing;
+ * they're forwarded as given so the metaclass applies them exactly as it does
+ * for an equivalent class definition. Returns a new dict, or NULL with an
+ * exception set. */
+static PyObject *
+structmeta_config_kwargs(PyObject *kwargs) {
+    static const char *not_config[] = {
+        "name", "fields", "bases", "module", "namespace", NULL
+    };
+    PyObject *out = PyDict_New();
+    if (out == NULL || kwargs == NULL) return out;
+
+    if (PyDict_Update(out, kwargs) < 0) goto error;
+    for (const char **key = not_config; *key != NULL; key++) {
+        if (PyDict_GetItemString(out, *key) == NULL) continue;
+        if (PyDict_DelItemString(out, *key) < 0) goto error;
+    }
+    return out;
+
+error:
+    Py_DECREF(out);
+    return NULL;
+}
+
+
+/* Fill an omitted `__module__` from the calling frame's globals, if not
+ * already present. This mirrors the inference `type.__new__` performs, but
+ * must happen before calling the metaclass: if the metaclass defines
+ * `__new__` in Python, `type.__new__` would otherwise see that frame and
+ * infer the metaclass's module rather than the caller's.
+ *
+ * On successful inference, return new references to the module name and
+ * caller globals for resolving string annotations during the metaclass call. */
+static int
+structmeta_infer_module(
+    PyObject *namespace, PyObject **module, PyObject **caller_globals
+) {
+    PyObject *module_key = NULL, *name_key = NULL, *globals;
+    int contains, status = -1;
+
+    module_key = PyUnicode_InternFromString("__module__");
+    if (module_key == NULL) goto done;
+    contains = PyDict_Contains(namespace, module_key);
+    if (contains != 0) {
+        status = contains < 0 ? -1 : 0;
+        goto done;
+    }
+
+    /* Borrowed reference; NULL without an exception if there's no frame */
+    globals = PyEval_GetGlobals();
+    if (globals == NULL) {
+        status = 0;
+        goto done;
+    }
+    name_key = PyUnicode_InternFromString("__name__");
+    if (name_key == NULL) goto done;
+    status = PyDict_GetItemRef(globals, name_key, module);
+    if (status <= 0) goto done;
+    status = PyDict_SetItem(namespace, module_key, *module);
+    if (status == 0) *caller_globals = Py_NewRef(globals);
+
+done:
+    Py_XDECREF(module_key);
+    Py_XDECREF(name_key);
+    return status;
+}
+
+
+/* Keep the caller globals out of the user namespace. Nested calls must
+ * restore the enclosing context even when a metaclass raises. */
+static PyObject *
+defstruct_call_metaclass(
+    MsgspecState *mod, PyObject *meta, PyObject *args, PyObject *kwargs,
+    PyObject *module, PyObject *globals
+) {
+    PyObject *state = PyThreadState_GetDict();
+    if (state == NULL) {
+        if (globals == NULL) return PyObject_Call(meta, args, kwargs);
+        return PyErr_NoMemory();
+    }
+    PyObject *key = mod->defstruct_context_key;
+    PyObject *previous = NULL, *ctx, *out = NULL;
+    if (PyDict_GetItemRef(state, key, &previous) < 0) return NULL;
+    if (globals == NULL) {
+        /* Mask the outer context without removing its dictionary entry. */
+        if (previous == NULL) return PyObject_Call(meta, args, kwargs);
+        ctx = Py_NewRef(Py_None);
+    }
+    else {
+        ctx = PyTuple_Pack(
+            6, meta, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1),
+            PyTuple_GET_ITEM(args, 2), module, globals
+        );
+    }
+    if (ctx == NULL || PyDict_SetItem(state, key, ctx) < 0) goto done;
+
+    PyObject *exc_type = NULL, *exc = NULL, *tb = NULL;
+    out = PyObject_Call(meta, args, kwargs);
+    if (out == NULL) PyErr_Fetch(&exc_type, &exc, &tb);
+    int status = previous == NULL ? PyDict_DelItem(state, key)
+                                  : PyDict_SetItem(state, key, previous);
+    if (exc_type != NULL) PyErr_Restore(exc_type, exc, tb);
+    else if (status < 0) Py_CLEAR(out);
+
+done:
+    Py_XDECREF(previous);
+    Py_XDECREF(ctx);
+    return out;
+}
 
 PyDoc_STRVAR(msgspec_defstruct__doc__,
 "defstruct(name, fields, *, bases=None, module=None, namespace=None, "
@@ -6958,12 +7408,10 @@ static PyObject *
 msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
 {
     PyObject *name = NULL, *fields = NULL, *bases = NULL, *module = NULL, *namespace = NULL;
-    PyObject *arg_tag_field = NULL, *arg_tag = NULL, *arg_rename = NULL;
     PyObject *new_bases = NULL, *annotations = NULL, *fields_fast = NULL, *out = NULL;
-    int arg_omit_defaults = -1, arg_forbid_unknown_fields = -1;
-    int arg_frozen = -1, arg_eq = -1, arg_order = -1, arg_kw_only = 0;
-    int arg_repr_omit_defaults = -1, arg_array_like = -1;
-    int arg_gc = -1, arg_weakref = -1, arg_dict = -1, arg_cache_hash = -1;
+    PyObject *create_args = NULL, *create_kwargs = NULL;
+    PyObject *inferred_module = NULL, *caller_globals = NULL;
+    PyObject *config_kwargs[15] = {NULL};
 
     char *kwlist[] = {
         "name", "fields", "bases", "module", "namespace",
@@ -6977,13 +7425,13 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
 
     /* Parse arguments: (name, bases, dict) */
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "UO|$OOOOOOpppppppppppp:defstruct", kwlist,
+            args, kwargs, "UO|$OOOOOOOOOOOOOOOOOO:defstruct", kwlist,
             &name, &fields, &bases, &module, &namespace,
-            &arg_tag_field, &arg_tag, &arg_rename,
-            &arg_omit_defaults, &arg_forbid_unknown_fields,
-            &arg_frozen, &arg_eq, &arg_order, &arg_kw_only,
-            &arg_repr_omit_defaults, &arg_array_like,
-            &arg_gc, &arg_weakref, &arg_dict, &arg_cache_hash)
+            &config_kwargs[0], &config_kwargs[1], &config_kwargs[2],
+            &config_kwargs[3], &config_kwargs[4], &config_kwargs[5],
+            &config_kwargs[6], &config_kwargs[7], &config_kwargs[8],
+            &config_kwargs[9], &config_kwargs[10], &config_kwargs[11],
+            &config_kwargs[12], &config_kwargs[13], &config_kwargs[14])
     )
         return NULL;
 
@@ -7024,6 +7472,15 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
         goto cleanup;
     }
 
+    PyTypeObject *metatype = structmeta_calculate_metaclass(&StructMetaType, bases);
+    if (metatype == NULL) goto cleanup;
+
+    /* Infer the module before entering a Python metaclass hook. */
+    if (metatype != &StructMetaType && (module == NULL || module == Py_None) &&
+        structmeta_infer_module(namespace, &inferred_module, &caller_globals) < 0) {
+        goto cleanup;
+    }
+
     annotations = PyDict_New();
     if (annotations == NULL) goto cleanup;
 
@@ -7058,6 +7515,16 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
             );
             goto cleanup;
         }
+        int contains = PyDict_Contains(annotations, name);
+        if (contains < 0) goto cleanup;
+        if (contains) {
+            PyErr_Format(
+                PyExc_TypeError,
+                "duplicate field name %R in `fields`",
+                name
+            );
+            goto cleanup;
+        }
         if (PyDict_SetItem(annotations, name, type) < 0) goto cleanup;
         if (default_val != NULL) {
             if (PyDict_SetItem(namespace, name, default_val) < 0) goto cleanup;
@@ -7065,20 +7532,42 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     }
     if (PyDict_SetItemString(namespace, "__annotations__", annotations) < 0) goto cleanup;
 
-    out = StructMeta_new_inner(
-        &StructMetaType, name, bases, namespace,
-        arg_tag_field, arg_tag, arg_rename,
-        arg_omit_defaults, arg_forbid_unknown_fields,
-        arg_frozen, arg_eq, arg_order, arg_kw_only,
-        arg_repr_omit_defaults, arg_array_like,
-        arg_gc, arg_weakref, arg_dict, arg_cache_hash
+    if (metatype == &StructMetaType) {
+        int flags[12];
+        for (int i = 0; i < 12; i++) {
+            PyObject *value = config_kwargs[i + 3];
+            flags[i] = value == NULL ? OPT_UNSET : PyObject_IsTrue(value);
+            if (value != NULL && flags[i] < 0) goto cleanup;
+        }
+        /* kw_only defaults to false even on a keyword-only base. */
+        out = StructMeta_new_inner(
+            metatype, name, bases, namespace,
+            config_kwargs[0], config_kwargs[1], config_kwargs[2],
+            flags[0], flags[1], flags[2], flags[3], flags[4], flags[5] == OPT_TRUE,
+            flags[6], flags[7], flags[8], flags[9], flags[10], flags[11]
+        );
+        goto cleanup;
+    }
+
+    /* Forward the original options to the custom __new__ and __init__. */
+    create_args = Py_BuildValue("(OOO)", name, bases, namespace);
+    if (create_args == NULL) goto cleanup;
+    create_kwargs = structmeta_config_kwargs(kwargs);
+    if (create_kwargs == NULL) goto cleanup;
+
+    out = defstruct_call_metaclass(
+        mod, (PyObject *)metatype, create_args, create_kwargs, inferred_module, caller_globals
     );
 
 cleanup:
+    Py_XDECREF(inferred_module);
+    Py_XDECREF(caller_globals);
     Py_XDECREF(namespace);
     Py_XDECREF(new_bases);
     Py_XDECREF(annotations);
     Py_XDECREF(fields_fast);
+    Py_XDECREF(create_args);
+    Py_XDECREF(create_kwargs);
     return out;
 }
 
@@ -7124,25 +7613,24 @@ static PyTypeObject StructInfo_Type = {
 };
 
 static PyObject *
-StructInfo_Convert_lock_held(PyObject *obj) {
+StructInfo_Convert(PyObject *obj, TypeBuild *build) {
     MsgspecState *mod = msgspec_get_global_state();
     StructMetaObject *class;
     PyObject *annotations = NULL;
     StructInfo *info = NULL;
-    bool cache_set = false;
-    bool is_struct = ms_is_struct_cls(obj);
+    PyObject *cached = NULL;
+    if (TypeBuild_get(build, obj, &StructInfo_Type, &cached)) return cached;
 
-    /* Check for a cached StructInfo, and return if one exists */
-    if (MS_LIKELY(is_struct)) {
+    if (MS_LIKELY(ms_is_struct_cls(obj))) {
         class = (StructMetaObject *)obj;
-        if (class->struct_info != NULL) {
-            Py_INCREF(class->struct_info);
-            return (PyObject *)(class->struct_info);
-        }
+        Py_BEGIN_CRITICAL_SECTION(obj);
+        cached = (PyObject *)class->struct_info;
+        Py_XINCREF(cached);
+        Py_END_CRITICAL_SECTION();
+        if (cached != NULL) return cached;
         Py_INCREF(class);
     }
     else {
-        PyObject *cached = NULL;
         if (get_msgspec_cache(mod, obj, &StructInfo_Type, &cached)) {
             return cached;
         }
@@ -7186,21 +7674,11 @@ StructInfo_Convert_lock_held(PyObject *obj) {
     for (Py_ssize_t i = 0; i < nfields; i++) {
         info->types[i] = NULL;
     }
-#ifdef Py_GIL_DISABLED
-    atomic_store(&info->initialized, 0);
-#endif
     Py_INCREF(class);
     info->class = class;
 
-    /* Cache the new StuctInfo on the original type annotation */
-    if (is_struct) {
-        Py_INCREF(info);
-        class->struct_info = info;
-    }
-    else {
-        if (PyObject_SetAttr(obj, mod->str___msgspec_cache__, (PyObject *)info) < 0) goto error;
-    }
-    cache_set = true;
+    PyObject_GC_Track(info);
+    if (TypeBuild_set(build, obj, (PyObject *)info) < 0) goto error;
 
     /* Process all the struct fields */
     for (Py_ssize_t i = 0; i < nfields; i++) {
@@ -7214,35 +7692,16 @@ StructInfo_Convert_lock_held(PyObject *obj) {
             );
             goto error;
         }
-        TypeNode *type = TypeNode_Convert(field_type);
+        TypeNode *type = TypeNode_Convert_inner(field_type, build);
         if (type == NULL) goto error;
         info->types[i] = type;
     }
 
     Py_DECREF(class);
     Py_DECREF(annotations);
-    PyObject_GC_Track(info);
-#ifdef Py_GIL_DISABLED
-    atomic_store(&info->initialized, 1);
-#endif
     return (PyObject *)info;
 
 error:
-    if (cache_set) {
-        /* An error occurred after the cache was created and set on the object.
-         * We need to delete the cached value. */
-        if (is_struct) {
-            Py_CLEAR(class->struct_info);
-        }
-        else {
-            /* Fetch and restore the original exception to avoid DelAttr
-             * silently clearing it on rare occasions. */
-            PyObject *err_type, *err_value, *err_tb;
-            PyErr_Fetch(&err_type, &err_value, &err_tb);
-            PyObject_DelAttr(obj, mod->str___msgspec_cache__);
-            PyErr_Restore(err_type, err_value, err_tb);
-        }
-    }
     Py_DECREF(class);
     Py_XDECREF(annotations);
     Py_XDECREF(info);
@@ -7250,12 +7709,11 @@ error:
 }
 
 static PyObject *
-StructInfo_Convert(PyObject *obj) {
-    PyObject *res = NULL;
-    Py_BEGIN_CRITICAL_SECTION(obj);
-    res = StructInfo_Convert_lock_held(obj);
-    Py_END_CRITICAL_SECTION();
-    return res;
+StructInfo_Convert_root(PyObject *obj) {
+    TypeBuild build = {0};
+    PyObject *info = StructInfo_Convert(obj, &build);
+    if (TypeBuild_Finish(&build, info != NULL) < 0) Py_CLEAR(info);
+    return info;
 }
 
 static int
@@ -7719,6 +8177,33 @@ Struct_get_index(PyObject *obj, Py_ssize_t index) {
     return val;
 }
 
+/* Get the number of leading fields of obj that an array_like encoding includes,
+ * which is all nfields minus any UNSET fields at the end. A decoder fills the
+ * fields missing from the end of an array with their defaults, so only those
+ * can be left out. An UNSET field before a set field is counted, and
+ * Struct_array_like_unset_error reports it. */
+static inline Py_ssize_t
+Struct_array_like_len(PyObject *obj, Py_ssize_t nfields) {
+    while (nfields > 0 && MS_UNLIKELY(Struct_get_index_noerror(obj, nfields - 1) == UNSET)) {
+        nfields--;
+    }
+    return nfields;
+}
+
+/* Raise a TypeError for an UNSET value at field index of an array_like struct
+ * of type cls, below Struct_array_like_len. The JSON and MessagePack encoders
+ * raise a TypeError for UNSET without calling enc_hook, so their loops call
+ * this only after a field fails to encode, to name the field in the error. */
+static MS_NOINLINE void
+Struct_array_like_unset_error(StructMetaObject *cls, Py_ssize_t index) {
+    PyErr_Format(
+        PyExc_TypeError,
+        "Struct field %R is UNSET, but array_like structs can omit only "
+        "trailing UNSET fields",
+        PyTuple_GET_ITEM(cls->struct_fields, index)
+    );
+}
+
 static MS_INLINE int
 Struct_post_init(StructMetaObject *st_type, PyObject *obj) {
     if (st_type->post_init != NULL) {
@@ -8178,8 +8663,16 @@ Struct_copy(PyObject *self, PyObject *args)
         Struct_set_index(res, i, val);
     }
     /* If self is tracked, then copy is tracked */
-    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self))
+    if (MS_OBJECT_IS_GC(self) && !MS_IS_TRACKED(self)) {
+#ifdef Py_GIL_DISABLED
+        /* Another thread may have stored a container in self but not started
+         * tracking self yet, so check the copied values as well. */
+        for (i = 0; i < nfields; i++) {
+            if (MS_MAYBE_TRACKED(Struct_get_index_noerror(res, i))) return res;
+        }
+#endif
         PyObject_GC_UnTrack(res);
+    }
     return res;
 error:
     Py_DECREF(res);
@@ -8250,10 +8743,10 @@ Struct_replace(
         }
     }
 
-    if (Struct_post_init(struct_type, out) < 0) goto error;
-
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_post_init(struct_type, out) < 0) goto error;
+
     return out;
 
 error:
@@ -8521,6 +9014,7 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     if (PyObject_GenericSetAttr(obj, name, value) < 0) {
         return NULL;
     }
+    Struct_maybe_track(obj, value);
     Py_RETURN_NONE;
 }
 
@@ -8802,16 +9296,15 @@ static PyTypeObject LiteralInfo_Type = {
 };
 
 static PyObject *
-TypedDictInfo_Convert(PyObject *obj) {
+TypedDictInfo_Convert(PyObject *obj, TypeBuild *build) {
     PyObject *annotations = NULL, *required = NULL;
     TypedDictInfo *info = NULL;
     MsgspecState *mod = msgspec_get_global_state();
-    bool cache_set = false, succeeded = false;
+    bool succeeded = false;
 
     PyObject *cached = NULL;
-    if (get_msgspec_cache(mod, obj, &TypedDictInfo_Type, &cached)) {
-        return cached;
-    }
+    if (TypeBuild_get(build, obj, &TypedDictInfo_Type, &cached)) return cached;
+    if (get_msgspec_cache(mod, obj, &TypedDictInfo_Type, &cached)) return cached;
 
     /* Not cached, extract fields from TypedDict object */
     PyObject *temp = PyObject_CallOneArg(mod->get_typeddict_info, obj);
@@ -8834,18 +9327,14 @@ TypedDictInfo_Convert(PyObject *obj) {
     * definition. */
     info->nrequired = -1;
 
-    /* If not already cached, then cache on TypedDict object _before_
-    * traversing fields. This is to ensure self-referential TypedDicts work. */
-    if (PyObject_SetAttr(obj, mod->str___msgspec_cache__, (PyObject *)info) < 0) {
-        goto cleanup;
-    }
-    cache_set = true;
+    PyObject_GC_Track(info);
+    if (TypeBuild_set(build, obj, (PyObject *)info) < 0) goto cleanup;
 
     /* Traverse fields and initialize TypedDictInfo */
     Py_ssize_t pos = 0, i = 0;
     PyObject *key, *val;
     while (PyDict_Next(annotations, &pos, &key, &val)) {
-        TypeNode *type = TypeNode_Convert(val);
+        TypeNode *type = TypeNode_Convert_inner(val, build);
         if (type == NULL) goto cleanup;
         Py_INCREF(key);
         info->fields[i].key = key;
@@ -8857,25 +9346,11 @@ TypedDictInfo_Convert(PyObject *obj) {
     }
     info->nrequired = PySet_GET_SIZE(required);
 
-    PyObject_GC_Track(info);
     succeeded = true;
 
 cleanup:
     if (!succeeded) {
-        PyObject *err_type, *err_value, *err_tb;
-        PyErr_Fetch(&err_type, &err_value, &err_tb);
-        /* A cached recursive sibling may still reference this incomplete
-         * info. Release its fields to break cycles and leave it invalid. */
-        if (info != NULL) TypedDictInfo_clear(info);
         Py_CLEAR(info);
-        if (cache_set) {
-            /* An error occurred after the cache was created and set on the
-            * TypedDict. We need to delete the attribute. Fetch and restore the
-            * original exception to avoid DelAttr silently clearing it on rare
-            * occasions. */
-            PyObject_DelAttr(obj, mod->str___msgspec_cache__);
-        }
-        PyErr_Restore(err_type, err_value, err_tb);
     }
     Py_XDECREF(annotations);
     Py_XDECREF(required);
@@ -8981,17 +9456,16 @@ static PyTypeObject TypedDictInfo_Type = {
 };
 
 static PyObject *
-DataclassInfo_Convert(PyObject *obj) {
+DataclassInfo_Convert(PyObject *obj, TypeBuild *build) {
     PyObject *cls = NULL, *fields = NULL, *field_defaults = NULL;
     PyObject *pre_init = NULL, *post_init = NULL;
     DataclassInfo *info = NULL;
     MsgspecState *mod = msgspec_get_global_state();
-    bool cache_set = false, succeeded = false;
+    bool succeeded = false;
 
     PyObject *cached = NULL;
-    if (get_msgspec_cache(mod, obj, &DataclassInfo_Type, &cached)) {
-        return cached;
-    }
+    if (TypeBuild_get(build, obj, &DataclassInfo_Type, &cached)) return cached;
+    if (get_msgspec_cache(mod, obj, &DataclassInfo_Type, &cached)) return cached;
 
     /* Not cached, extract fields from Dataclass object */
     PyObject *temp = PyObject_CallOneArg(mod->get_dataclass_info, obj);
@@ -9035,17 +9509,13 @@ DataclassInfo_Convert(PyObject *obj) {
         info->post_init = post_init;
     }
 
-    /* If not already cached, then cache on Dataclass object _before_
-    * traversing fields. This is to ensure self-referential Dataclasses work. */
-    if (PyObject_SetAttr(obj, mod->str___msgspec_cache__, (PyObject *)info) < 0) {
-        goto cleanup;
-    }
-    cache_set = true;
+    PyObject_GC_Track(info);
+    if (TypeBuild_set(build, obj, (PyObject *)info) < 0) goto cleanup;
 
     /* Traverse fields and initialize DataclassInfo */
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *field = PyTuple_GET_ITEM(fields, i);
-        TypeNode *type = TypeNode_Convert(PyTuple_GET_ITEM(field, 1));
+        TypeNode *type = TypeNode_Convert_inner(PyTuple_GET_ITEM(field, 1), build);
         if (type == NULL) goto cleanup;
         /* If field has a default factory, set extra flag bit */
         int has_df = PyObject_IsTrue(PyTuple_GET_ITEM(field, 2));
@@ -9056,22 +9526,11 @@ DataclassInfo_Convert(PyObject *obj) {
         Py_INCREF(info->fields[i].key);
     }
 
-    PyObject_GC_Track(info);
     succeeded = true;
 
 cleanup:
     if (!succeeded) {
         Py_CLEAR(info);
-        if (cache_set) {
-            /* An error occurred after the cache was created and set on the
-            * Dataclass. We need to delete the attribute. Fetch and restore the
-            * original exception to avoid DelAttr silently clearing it on rare
-            * occasions. */
-            PyObject *err_type, *err_value, *err_tb;
-            PyErr_Fetch(&err_type, &err_value, &err_tb);
-            (void)PyObject_DelAttr(obj, mod->str___msgspec_cache__);
-            PyErr_Restore(err_type, err_value, err_tb);
-        }
     }
     Py_XDECREF(cls);
     Py_XDECREF(fields);
@@ -9201,18 +9660,17 @@ static PyTypeObject DataclassInfo_Type = {
 };
 
 static PyObject *
-NamedTupleInfo_Convert(PyObject *obj) {
+NamedTupleInfo_Convert(PyObject *obj, TypeBuild *build) {
     // NOTE: keep in sync with `is_namedtuple_class`!
     MsgspecState *mod = msgspec_get_global_state();
     NamedTupleInfo *info = NULL;
     PyObject *annotations = NULL, *cls = NULL, *fields = NULL;
     PyObject *defaults = NULL, *defaults_list = NULL;
-    bool cache_set = false, succeeded = false;
+    bool succeeded = false;
 
     PyObject *cached = NULL;
-    if (get_msgspec_cache(mod, obj, &NamedTupleInfo_Type, &cached)) {
-        return cached;
-    }
+    if (TypeBuild_get(build, obj, &NamedTupleInfo_Type, &cached)) return cached;
+    if (get_msgspec_cache(mod, obj, &NamedTupleInfo_Type, &cached)) return cached;
 
     /* Not cached, extract fields from NamedTuple object */
     annotations = PyObject_CallOneArg(mod->get_class_annotations, obj);
@@ -9246,12 +9704,8 @@ NamedTupleInfo_Convert(PyObject *obj) {
         info->types[i] = NULL;
     }
 
-    /* If not already cached, then cache on NamedTuple object _before_
-    * traversing fields. This is to ensure self-referential NamedTuple work. */
-    if (PyObject_SetAttr(obj, mod->str___msgspec_cache__, (PyObject *)info) < 0) {
-        goto cleanup;
-    }
-    cache_set = true;
+    PyObject_GC_Track(info);
+    if (TypeBuild_set(build, obj, (PyObject *)info) < 0) goto cleanup;
 
     /* Traverse fields and initialize NamedTupleInfo */
     defaults_list = PyList_New(0);
@@ -9264,7 +9718,7 @@ NamedTupleInfo_Convert(PyObject *obj) {
             type_obj = mod->typing_any;
         }
         /* Convert the type to a TypeNode */
-        TypeNode *type = TypeNode_Convert(type_obj);
+        TypeNode *type = TypeNode_Convert_inner(type_obj, build);
         if (type == NULL) goto cleanup;
         info->types[i] = type;
         /* Get the field default (if any), and append it to the list */
@@ -9277,23 +9731,12 @@ NamedTupleInfo_Convert(PyObject *obj) {
     info->class = cls;
     info->defaults = PyList_AsTuple(defaults_list);
     if (info->defaults == NULL) goto cleanup;
-    PyObject_GC_Track(info);
 
     succeeded = true;
 
 cleanup:
     if (!succeeded) {
         Py_CLEAR(info);
-        if (cache_set) {
-            /* An error occurred after the cache was created and set on the
-            * NamedTuple. We need to delete the attribute. Fetch and restore
-            * the original exception to avoid DelAttr silently clearing it
-            * on rare occasions. */
-            PyObject *err_type, *err_value, *err_tb;
-            PyErr_Fetch(&err_type, &err_value, &err_tb);
-            PyObject_DelAttr(obj, mod->str___msgspec_cache__);
-            PyErr_Restore(err_type, err_value, err_tb);
-        }
     }
     Py_XDECREF(cls);
     Py_XDECREF(annotations);
@@ -9537,7 +9980,7 @@ ms_get_dataclass_fields(MsgspecState *mod, PyTypeObject *type, PyObject *obj) {
     if (fields == NULL) return NULL;
     if (MS_LIKELY(
         PyDict_CheckExact(fields) &&
-        type->tp_getattro == PyObject_GenericGetAttr
+        type->tp_getattro == PyBaseObject_Type.tp_getattro
     )) {
         return fields;
     }
@@ -9561,8 +10004,11 @@ dataclass_iter_setup(DataclassIter *iter, PyObject *obj, PyObject *fields) {
     iter->fields_pos = 0;
     iter->dict_pos = 0;
     iter->fastpath = false;
+    /* Compare against the slots of PyBaseObject_Type rather than PyAPI_FUNC
+     * addresses: on MinGW those are linker import thunks, not the real
+     * functions in libpython. */
     iter->standard_getattr = (
-        Py_TYPE(obj)->tp_getattro == PyObject_GenericGetAttr
+        Py_TYPE(obj)->tp_getattro == PyBaseObject_Type.tp_getattro
     );
     if (iter->standard_getattr) {
         iter->dict = PyObject_GenericGetDict(obj, NULL);
@@ -9634,6 +10080,9 @@ next_field:
                 val = get(descr, iter->obj, (PyObject *)type);
                 Py_DECREF(descr);
                 if (val != NULL) goto found_val;
+                /* Preserve KeyError omission for existing dataclass-like objects. */
+                if (!PyErr_ExceptionMatches(PyExc_AttributeError) &&
+                    !PyErr_ExceptionMatches(PyExc_KeyError)) return -1;
                 PyErr_Clear();
             }
         }
@@ -9642,6 +10091,9 @@ next_field:
     else {
         val = type->tp_getattro(iter->obj, name);
         if (val == NULL) {
+            /* Preserve KeyError omission for existing dataclass-like objects. */
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError) &&
+                !PyErr_ExceptionMatches(PyExc_KeyError)) return -1;
             PyErr_Clear();
             goto next_field;
         }
@@ -9731,6 +10183,7 @@ AssocList_FromObject(PyObject *obj) {
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    ms_encode_utf8_error(NULL);
                     err = 1;
                     break;
                 }
@@ -9842,18 +10295,38 @@ ms_resize_bytearray(PyObject** output_buffer, Py_ssize_t size)
 static MS_NOINLINE int
 ms_resize(EncoderState *self, Py_ssize_t size)
 {
-    self->max_output_len = Py_MAX(8, 1.5 * size);
-    char *new_buf = self->resize_buffer(&self->output_buffer, self->max_output_len);
+    Py_ssize_t new_len;
+    if (MS_UNLIKELY(size < 0)) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (MS_UNLIKELY(size > PY_SSIZE_T_MAX - (size >> 1))) {
+        new_len = PY_SSIZE_T_MAX;
+    }
+    else {
+        new_len = Py_MAX(8, size + (size >> 1));
+    }
+    char *new_buf = self->resize_buffer(&self->output_buffer, new_len);
     if (new_buf == NULL) return -1;
+    self->max_output_len = new_len;
     self->output_buffer_raw = new_buf;
     return 0;
 }
 
+static MS_NOINLINE int
+ms_grow_buffer(EncoderState *self, Py_ssize_t size) {
+    if (MS_UNLIKELY(size < 0 || size > PY_SSIZE_T_MAX - self->output_len)) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    return ms_resize(self, self->output_len + size);
+}
+
 static MS_INLINE int
 ms_ensure_space(EncoderState *self, Py_ssize_t size) {
-    Py_ssize_t required = self->output_len + size;
-    if (MS_UNLIKELY(required > self->max_output_len)) {
-        return ms_resize(self, required);
+    size_t required = (size_t)self->output_len + (size_t)size;
+    if (MS_UNLIKELY(size < 0 || required > (size_t)self->max_output_len)) {
+        return ms_grow_buffer(self, size);
     }
     return 0;
 }
@@ -9861,12 +10334,10 @@ ms_ensure_space(EncoderState *self, Py_ssize_t size) {
 static MS_INLINE int
 ms_write(EncoderState *self, const char *s, Py_ssize_t n)
 {
-    Py_ssize_t required = self->output_len + n;
-    if (MS_UNLIKELY(required > self->max_output_len)) {
-        if (ms_resize(self, required) < 0) return -1;
-    }
-    memcpy(self->output_buffer_raw + self->output_len, s, n);
-    self->output_len += n;
+    if (ms_ensure_space(self, n) < 0) return -1;
+    Py_ssize_t offset = self->output_len;
+    memcpy(self->output_buffer_raw + offset, s, n);
+    self->output_len = offset + n;
     return 0;
 }
 
@@ -10045,9 +10516,17 @@ encoder_encode_into_common(
             return NULL;
         }
 
-        if (offset < buf_size) {
-            buf_size = Py_MAX(8, 1.5 * offset);
+        if (offset > buf_size) {
+            Py_ssize_t old_size = buf_size;
+            if (MS_UNLIKELY(offset > PY_SSIZE_T_MAX - (offset >> 1))) {
+                buf_size = PY_SSIZE_T_MAX;
+            }
+            else {
+                buf_size = Py_MAX(8, offset + (offset >> 1));
+            }
             if (PyByteArray_Resize(buf, buf_size) < 0) return NULL;
+            /* Zero the gap between the old end of the buffer and `offset` */
+            memset(PyByteArray_AS_STRING(buf) + old_size, 0, offset - old_size);
         }
     }
 
@@ -10067,11 +10546,12 @@ encoder_encode_into_common(
         .resize_buffer = ms_resize_bytearray
     };
 
-    if (encode(&state, obj) < 0) {
-        return NULL;
-    }
+    int status = encode(&state, obj);
 
+    /* Drop any unused space, also on error, so old contents of an extended
+     * buffer don't remain visible */
     FAST_BYTEARRAY_SHRINK(buf, state.output_len);
+    if (status < 0) return NULL;
     Py_RETURN_NONE;
 }
 
@@ -11200,7 +11680,7 @@ ms_encode_time_parts(
                 return -1;
             }
         }
-        if (MS_LIKELY(offset_secs == 0)) {
+        if (MS_LIKELY(offset_days == 0 && offset_secs == 0)) {
             *p++ = 'Z';
         }
         else {
@@ -11220,10 +11700,14 @@ ms_encode_time_parts(
                 if (offset_min == 60) {
                     offset_min = 0;
                     offset_hour++;
-                    if (offset_hour == 24) {
-                        offset_hour = 0;
-                    }
                 }
+            }
+            /* Offsets within a minute of +/-24:00 have no valid hour:min
+             * form. Use the closest valid one rather than wrapping to UTC,
+             * which would move the encoded instant by a full day. */
+            if (MS_UNLIKELY(offset_hour == 24)) {
+                offset_hour = 23;
+                offset_min = 59;
             }
             if (offset_hour == 0 && offset_min == 0) {
                 *p++ = 'Z';
@@ -11391,6 +11875,10 @@ end_decimal:
             tz = timezone_from_offset(offset);
             if (tz == NULL) goto error;
         }
+    }
+    else if (buf[-1] == '\0') {
+        /* The '\0' is a NUL byte read from the input, not the end of input */
+        goto invalid;
     }
     else {
         tz = Py_None;
@@ -11566,6 +12054,10 @@ end_decimal:
             tz = timezone_from_offset(offset);
             if (tz == NULL) goto error;
         }
+    }
+    else if (buf[-1] == '\0') {
+        /* The '\0' is a NUL byte read from the input, not the end of input */
+        goto invalid;
     }
     else {
         tz = Py_None;
@@ -11798,7 +12290,9 @@ ms_decode_timedelta(
             if (p == end) goto invalid;  /* missing unit */
             if (!is_digit(*p)) break;
             x = x * 10 + (uint64_t)(*p - '0');
-            if (x > (1ULL << 47)) goto out_of_range;
+            /* Larger values are out of range for any unit. Checking here also
+             * keeps `scale * x` below from overflowing int64. */
+            if (x > (uint64_t)MS_TIMEDELTA_MAX_SECONDS) goto out_of_range;
             p++;
         }
 
@@ -12122,11 +12616,92 @@ ms_decode_decimal(
         memcpy(ascii_get_buffer(str), view, size);
     }
     else {
-        str = PyUnicode_DecodeUTF8(view, size, NULL);
+        str = ms_decode_utf8(view, size);
         if (str == NULL) return NULL;
     }
     PyObject *out = ms_decode_decimal_from_pystr(str, path, mod);
     Py_DECREF(str);
+    return out;
+}
+
+/* Set up the fast path only for the native Decimal already imported by decimal. */
+static int
+ms_init_decimal_neg_zero(MsgspecState *st) {
+    PyObject *name = PyUnicode_FromString("_decimal");
+    if (name == NULL) return -1;
+    PyObject *backend = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (backend == NULL) return PyErr_Occurred() ? -1 : 0;
+
+    int status = 0;
+    PyObject *decimal = NULL, *getcontext = NULL, *context_type = NULL;
+    if (!PyModule_Check(backend) || PyModule_GetDef(backend) == NULL) goto done;
+    decimal = PyObject_GetAttrString(backend, "Decimal");
+    if (decimal == NULL) goto missing;
+    if (
+        decimal != st->DecimalType || !PyType_Check(decimal) ||
+        !PyType_HasFeature((PyTypeObject *)decimal, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)decimal)->tp_name, "decimal.Decimal") != 0
+    ) goto done;
+
+    getcontext = PyObject_GetAttrString(backend, "getcontext");
+    if (getcontext == NULL) goto missing;
+    if (
+        !PyCFunction_Check(getcontext) || PyCFunction_GetSelf(getcontext) != backend ||
+        PyCFunction_GetFlags(getcontext) != METH_NOARGS
+    ) goto done;
+
+    context_type = PyObject_GetAttrString(backend, "Context");
+    if (context_type == NULL) goto missing;
+    if (
+        !PyType_Check(context_type) ||
+        !PyType_HasFeature((PyTypeObject *)context_type, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)context_type)->tp_name, "decimal.Context") != 0
+    ) goto done;
+
+    /* Use a temporary context so importing msgspec leaves the current one alone. */
+    PyObject *context = PyObject_CallNoArgs(context_type);
+    if (context == NULL) goto error;
+    PyObject *zero = PyObject_CallFunction(decimal, "iO", 0, context);
+    Py_DECREF(context);
+    if (zero == NULL) goto error;
+    st->decimal_zero_copy_negate = PyObject_GetAttrString(zero, "copy_negate");
+    Py_DECREF(zero);
+    if (st->decimal_zero_copy_negate == NULL) goto error;
+    st->decimal_getcontext = Py_NewRef(getcontext);
+    goto done;
+
+missing:
+    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+        goto done;
+    }
+error:
+    status = -1;
+done:
+    Py_XDECREF(context_type);
+    Py_XDECREF(getcontext);
+    Py_XDECREF(decimal);
+    Py_DECREF(backend);
+    return status;
+}
+
+static MS_NOINLINE PyObject *
+ms_decode_decimal_neg_zero(PathNode *path) {
+    MsgspecState *mod = msgspec_get_global_state();
+    if (mod->decimal_zero_copy_negate == NULL) {
+        return ms_decode_decimal("-0", 2, true, path, mod);
+    }
+
+    /* Match the native Decimal constructor's context lookup. */
+    PyObject *out = PyObject_CallNoArgs(mod->decimal_getcontext);
+    if (out != NULL) {
+        Py_DECREF(out);
+        out = PyObject_CallNoArgs(mod->decimal_zero_copy_negate);
+    }
+    if (out == NULL) {
+        ms_error_with_path("Invalid decimal string%U", path);
+    }
     return out;
 }
 
@@ -12678,6 +13253,20 @@ end_parsing:
             }
         }
         else {
+            if (
+                MS_UNLIKELY(
+                    is_negative && mantissa == 0 &&
+                    !(type->types & (MS_TYPE_ANY | MS_TYPE_INT | MS_TYPE_INTENUM | MS_TYPE_INTLITERAL)) &&
+                    (type->types & (MS_TYPE_FLOAT | MS_TYPE_DECIMAL))
+                )
+            ) {
+                /* An integer token "-0" decoded as float/Decimal must keep
+                 * its sign, like "-0.0" does (int64 negation loses it). */
+                if (type->types & MS_TYPE_FLOAT) {
+                    return ms_decode_float(-0.0, type, path);
+                }
+                return ms_decode_decimal_neg_zero(path);
+            }
             if (is_negative) {
                 return ms_post_decode_int64(
                     -1 * (int64_t)(mantissa), type, path, strict, from_str
@@ -12703,7 +13292,13 @@ end_parsing:
         return json_float_hook((char *)start, p - start, path, float_hook);
     }
     else {
-        if (MS_UNLIKELY(exponent > 288 || exponent < -307)) {
+        /* These bounds match the table in scripts/generate_atof_consts.py.
+         * Below -342, even UINT64_MAX * 10**-343 < 2**-1075 (half the
+         * smallest subnormal), so no nonzero result is lost from this path.
+         * The existing upper bound 288 is conservative: even
+         * UINT64_MAX * 10**288 is finite. Larger exponents still use the
+         * exact fallback, which also handles overflow. */
+        if (MS_UNLIKELY(exponent > 288 || exponent < -342)) {
             /* Exponent is out of bounds */
             goto fallback;
         }
@@ -13014,7 +13609,10 @@ mpack_encode_str(EncoderState *self, PyObject *obj)
 {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
-    if (buf == NULL) return -1;
+    if (buf == NULL) {
+        ms_encode_utf8_error(self->mod);
+        return -1;
+    }
     return mpack_encode_cstr(self, buf, len);
 }
 
@@ -13126,24 +13724,104 @@ mpack_encode_empty_array(EncoderState *self) {
 static MS_NOINLINE int
 mpack_encode_list(EncoderState *self, PyObject *obj)
 {
-    Py_ssize_t i, len;
-    int status = 0;
+    int status = -1;
 
-    len = PyList_GET_SIZE(obj);
-    if (len == 0) return mpack_encode_empty_array(self);
-
-    if (mpack_encode_array_header(self, len, "list") < 0) return -1;
-    if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
     Py_BEGIN_CRITICAL_SECTION(obj);
-    for (i = 0; i < len; i++) {
-        if (mpack_encode_inline(self, PyList_GET_ITEM(obj, i)) < 0) {
-            status = -1;
-            break;
+    Py_ssize_t len = PyList_GET_SIZE(obj);
+    if (len == 0) {
+        status = mpack_encode_empty_array(self);
+        goto cleanup;
+    }
+
+    if (mpack_encode_array_header(self, len, "list") < 0) goto cleanup;
+    if (Py_EnterRecursiveCall(" while serializing an object")) goto cleanup;
+
+    for (Py_ssize_t i = 0; i < len; i++) {
+#ifdef Py_GIL_DISABLED
+        // While working with nested lists, `obj` lock can / will be released.
+        // So, we need to add a sanity check for this corner case.
+        if (MS_UNLIKELY(i >= PyList_GET_SIZE(obj))) {
+            PyErr_SetString(
+                PyExc_RuntimeError, "list changed size during encoding"
+            );
+            goto fullclean;
+        }
+#endif
+        PyObject *item = PyList_GET_ITEM(obj, i);
+        MS_FT_INCREF(item);
+        int encoded = mpack_encode_inline(self, item);
+        MS_FT_DECREF(item);
+        if (encoded < 0) goto fullclean;
+    }
+    status = 0;
+
+fullclean:
+    Py_LeaveRecursiveCall();
+cleanup:;
+    Py_END_CRITICAL_SECTION();
+    return status;
+}
+
+/* An enum defining only equality may still inherit both ordering methods. */
+static int
+ms_inherits_comparison(PyTypeObject *type, const char *name)
+{
+    /* Look up the descriptor without binding it or invoking a metaclass. */
+    PyObject *key = PyUnicode_FromString(name);
+    if (key == NULL) return -1;
+    PyObject *method = ms_type_lookup_ref(type, key);
+    PyObject *base = ms_type_lookup_ref(&PyBaseObject_Type, key);
+    Py_DECREF(key);
+    int same = method != NULL && method == base;
+    Py_XDECREF(method);
+    Py_XDECREF(base);
+    return same;
+}
+
+static MS_NOINLINE int
+ms_sort_enum_items(MsgspecState *mod, PyObject *items, PyTypeObject *type)
+{
+    Py_ssize_t size = PyList_GET_SIZE(items);
+    for (Py_ssize_t i = 1; i < size; i++) {
+        if (Py_TYPE(PyList_GET_ITEM(items, i)) != type) return PyList_Sort(items);
+    }
+
+    if (type->tp_richcompare != PyBaseObject_Type.tp_richcompare) {
+        int lt = ms_inherits_comparison(type, "__lt__");
+        if (lt < 0) return -1;
+        if (!lt) return PyList_Sort(items);
+        int gt = ms_inherits_comparison(type, "__gt__");
+        if (gt < 0) return -1;
+        if (!gt) return PyList_Sort(items);
+    }
+
+    /* For plain enums these are both the sort keys and the final payloads.
+     * In particular, to_builtins_enum returns _value_ without recursion. */
+    for (Py_ssize_t i = 0; i < size; i++) {
+        PyObject *item = PyList_GET_ITEM(items, i);
+        PyObject *value = PyObject_GetAttr(item, mod->str__value_);
+        if (value == NULL) return -1;
+        PyList_SET_ITEM(items, i, value);
+        Py_DECREF(item);
+    }
+    return PyList_Sort(items) < 0 ? -1 : 1;
+}
+
+/* Return 1 for sorted enum values, 0 for sorted original items, -1 on error. */
+static MS_INLINE int
+ms_sort_set_items(MsgspecState *mod, PyObject *items)
+{
+    if (PyList_GET_SIZE(items) > 1) {
+        PyObject *first = PyList_GET_ITEM(items, 0);
+        PyTypeObject *type = Py_TYPE(first);
+        if (MS_UNLIKELY(Py_TYPE(type) != &PyType_Type) &&
+            !PyLong_Check(first) && !PyUnicode_Check(first) &&
+            !PyTuple_Check(first) && !PyList_Check(first) && !PyDict_Check(first) &&
+            PyType_IsSubtype(Py_TYPE(type), mod->EnumMetaType)) {
+            return ms_sort_enum_items(mod, items, type);
         }
     }
-    Py_END_CRITICAL_SECTION();
-    Py_LeaveRecursiveCall();
-    return status;
+    return PyList_Sort(items);
 }
 
 static int
@@ -13159,7 +13837,7 @@ mpack_encode_set(EncoderState *self, PyObject *obj)
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
         PyObject *temp = PySequence_List(obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
+        if (ms_sort_set_items(self->mod, temp) >= 0) {
             status = mpack_encode_list(self, temp);
         }
         Py_DECREF(temp);
@@ -13401,6 +14079,7 @@ mpack_encode_object(EncoderState *self, PyObject *obj)
                 if (MS_UNLIKELY(val == UNSET)) continue;
                 const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    ms_encode_utf8_error(self->mod);
                     err = 1;
                     break;
                 }
@@ -13470,7 +14149,7 @@ mpack_encode_struct_array(
     PyObject *tag_value = struct_type->struct_tag_value;
     int tagged = tag_value != NULL;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
     Py_ssize_t len = nfields + tagged;
 
     if (Py_EnterRecursiveCall(" while serializing an object")) return -1;
@@ -13481,7 +14160,10 @@ mpack_encode_struct_array(
     }
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_get_index(obj, i);
-        if (val == NULL || mpack_encode(self, val) < 0) goto cleanup;
+        if (val == NULL || mpack_encode_inline(self, val) < 0) {
+            if (val == UNSET) Struct_array_like_unset_error(struct_type, i);
+            goto cleanup;
+        }
     }
     status = 0;
 cleanup:
@@ -13863,7 +14545,7 @@ mpack_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj)
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -14244,7 +14926,10 @@ static MS_NOINLINE int
 json_encode_str(EncoderState *self, PyObject *obj) {
     Py_ssize_t len;
     const char* buf = unicode_str_and_size(obj, &len);
-    if (buf == NULL) return -1;
+    if (buf == NULL) {
+        ms_encode_utf8_error(self->mod);
+        return -1;
+    }
     return json_encode_cstr_inline(self, buf, len);
 }
 
@@ -14525,7 +15210,7 @@ json_encode_set(EncoderState *self, PyObject *obj)
     if (MS_UNLIKELY(self->order != ORDER_DEFAULT)) {
         PyObject *temp = PySequence_List(obj);
         if (temp == NULL) return -1;
-        if (PyList_Sort(temp) == 0) {
+        if (ms_sort_set_items(self->mod, temp) >= 0) {
             status = json_encode_list(self, temp);
         }
         Py_DECREF(temp);
@@ -14622,7 +15307,7 @@ json_encode_dict_key_noinline(EncoderState *self, PyObject *obj) {
     else if (PyType_IsSubtype(type, (PyTypeObject *)(self->mod->UUIDType))) {
         return json_encode_uuid(self, obj);
     }
-    else if (self->enc_hook != NULL) {
+    else if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -14800,9 +15485,10 @@ json_encode_object(EncoderState *self, PyObject *obj)
         while (PyDict_Next(dict, &pos, &key, &val)) {
             if (MS_LIKELY(PyUnicode_CheckExact(key))) {
                 Py_ssize_t key_len;
-                const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(val == UNSET)) continue;
+                const char* key_buf = unicode_str_and_size(key, &key_len);
                 if (MS_UNLIKELY(key_buf == NULL)) {
+                    ms_encode_utf8_error(self->mod);
                     err = 1;
                     break;
                 }
@@ -14952,7 +15638,7 @@ json_encode_struct_array(
     int status = -1;
     PyObject *tag_value = struct_type->struct_tag_value;
     PyObject *fields = struct_type->struct_encode_fields;
-    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    Py_ssize_t nfields = Struct_array_like_len(obj, PyTuple_GET_SIZE(fields));
 
     if (nfields == 0 && tag_value == NULL) return ms_write(self, "[]", 2);
     if (ms_write(self, "[", 1) < 0) return -1;
@@ -14964,7 +15650,10 @@ json_encode_struct_array(
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val = Struct_get_index(obj, i);
         if (val == NULL) goto cleanup;
-        if (json_encode(self, val) < 0) goto cleanup;
+        if (json_encode_inline(self, val) < 0) {
+            if (val == UNSET) Struct_array_like_unset_error(struct_type, i);
+            goto cleanup;
+        }
         if (ms_write(self, ",", 1) < 0) goto cleanup;
     }
     /* Overwrite trailing comma with ] */
@@ -15051,7 +15740,7 @@ json_encode_uncommon(EncoderState *self, PyTypeObject *type, PyObject *obj) {
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         int status = -1;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -15870,7 +16559,7 @@ mpack_decode_str(DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *
 
     if (MS_LIKELY(type->types & (MS_TYPE_STR | MS_TYPE_ANY))) {
         return ms_check_str_constraints(
-            PyUnicode_DecodeUTF8(s, size, NULL), type, path
+            ms_decode_utf8(s, size), type, path
         );
     }
     else if (MS_UNLIKELY(!self->strict)) {
@@ -15904,6 +16593,30 @@ mpack_decode_str(DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *
     return ms_validation_error("str", type, path);
 }
 
+static inline PyObject *
+mpack_decode_memoryview(DecoderState *self, char *data, Py_ssize_t size) {
+    PyObject *view = PyMemoryView_GetContiguous(self->buffer_obj, PyBUF_READ, 'C');
+    if (view == NULL) return NULL;
+    Py_buffer *buffer = PyMemoryView_GET_BUFFER(view);
+    if (MS_UNLIKELY(
+        !PyBytes_CheckExact(self->buffer_obj) && (
+            buffer->ndim != 1 || buffer->itemsize != 1 ||
+            buffer->format[0] != 'B' || buffer->format[1] != '\0'
+        )
+    )) {
+        /* Casting also updates the memoryview's cached contiguity flags. */
+        PyObject *cast = PyObject_CallMethod(view, "cast", "s", "B");
+        Py_DECREF(view);
+        if (cast == NULL) return NULL;
+        view = cast;
+        buffer = PyMemoryView_GET_BUFFER(view);
+    }
+    buffer->buf = data;
+    buffer->len = size;
+    buffer->shape = &(buffer->len);
+    return view;
+}
+
 static PyObject *
 mpack_decode_bin(
     DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *path
@@ -15925,15 +16638,7 @@ mpack_decode_bin(
         return ms_decode_uuid_from_bytes(s, size, path);
     }
     else if (type->types & MS_TYPE_MEMORYVIEW) {
-        PyObject *view = PyMemoryView_GetContiguous(
-            self->buffer_obj, PyBUF_READ, 'C'
-        );
-        if (view == NULL) return NULL;
-        Py_buffer *buffer = PyMemoryView_GET_BUFFER(view);
-        buffer->buf = s;
-        buffer->len = size;
-        buffer->shape = &(buffer->len);
-        return view;
+        return mpack_decode_memoryview(self, s, size);
     }
 
     return ms_validation_error("bytes", type, path);
@@ -16014,8 +16719,15 @@ mpack_decode_set(
     for (i = 0; i < size; i++) {
         PathNode el_path = {path, i};
         item = mpack_decode(self, el_type, &el_path, true);
-        if (MS_UNLIKELY(item == NULL || PySet_Add(res, item) < 0)) {
-            Py_XDECREF(item);
+        if (MS_UNLIKELY(item == NULL)) {
+            Py_CLEAR(res);
+            break;
+        }
+        if (MS_UNLIKELY(PySet_Add(res, item) < 0)) {
+            if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+                ms_unhashable_error(item, &el_path);
+            }
+            Py_DECREF(item);
             Py_CLEAR(res);
             break;
         }
@@ -16323,10 +17035,10 @@ mpack_decode_struct_array_inner(
             }
         }
     }
-    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(res))
         PyObject_GC_UnTrack(res);
+    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return res;
 error:
     Py_LeaveRecursiveCall();
@@ -16447,7 +17159,7 @@ mpack_decode_key(DecoderState *self, TypeNode *type, PathNode *path) {
         }
 #endif
         /* Cache miss, create a new string */
-        PyObject *new = PyUnicode_DecodeUTF8(str, size, NULL);
+        PyObject *new = ms_decode_utf8(str, size);
         if (new == NULL) return NULL;
 
         /* If ascii, add it to the cache */
@@ -16779,7 +17491,6 @@ static PyObject *
 mpack_decode_ext(
     DecoderState *self, Py_ssize_t size, TypeNode *type, PathNode *path
 ) {
-    Py_buffer *buffer;
     char c_code = 0, *data_buf = NULL;
     long code;
     PyObject *data, *pycode = NULL, *view = NULL, *out = NULL;
@@ -16824,12 +17535,8 @@ mpack_decode_ext(
         pycode = PyLong_FromLong(code);
         if (pycode == NULL) goto done;
     }
-    view = PyMemoryView_GetContiguous(self->buffer_obj, PyBUF_READ, 'C');
+    view = mpack_decode_memoryview(self, data_buf, size);
     if (view == NULL) goto done;
-    buffer = PyMemoryView_GET_BUFFER(view);
-    buffer->buf = data_buf;
-    buffer->len = size;
-    buffer->shape = &(buffer->len);
 
     out = PyObject_CallFunctionObjArgs(self->ext_hook, pycode, view, NULL);
 done:
@@ -16988,7 +17695,7 @@ static PyObject *
 mpack_decode(
     DecoderState *self, TypeNode *type, PathNode *path, bool is_key
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return mpack_decode_raw(self);
     }
     PyObject *obj = mpack_decode_nocustom(self, type, path, is_key);
@@ -17192,7 +17899,7 @@ msgspec_msgpack_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, 
         state.type = &typenode_any;
     }
     else if (ms_is_struct_cls(type)) {
-        PyObject *info = StructInfo_Convert(type);
+        PyObject *info = StructInfo_Convert_root(type);
         if (info == NULL) return NULL;
         bool array_like = ((StructMetaObject *)type)->array_like == OPT_TRUE;
         typenode_struct.types = array_like ? MS_TYPE_STRUCT_ARRAY : MS_TYPE_STRUCT;
@@ -17880,13 +18587,42 @@ parse_unicode_end:
     return json_decode_string_view_copy(self, out, is_ascii, start);
 }
 
+/* Validate 8-byte words that have non-ASCII bytes, up to a special character or
+ * an ASCII word. Kept out of line so that the ASCII loop stays small. */
+static MS_NOINLINE uint64_t
+json_skip_non_ascii(JSONDecoderState *self, uint64_t state) {
+    const unsigned char *p = self->input_pos;
+    while (self->input_end - p >= 8) {
+        uint64_t word;
+        memcpy(&word, p, 8);
+        if (!(word & 0x8080808080808080ULL)) break;
+        for (int j = 0; j < 8; j++) {
+            if (MS_UNLIKELY(char_is_special(*p))) goto done;
+            state = utf8_dfa[*p++] >> (state & 63);
+        }
+    }
+done:
+    self->input_pos = (unsigned char *)p;
+    return state;
+}
+
 static int
 json_skip_string(JSONDecoderState *self) {
     self->input_pos++; /* Skip '"' */
+    uint64_t state = UTF8_ACCEPT; /* UTF-8 DFA state, see utf8_dfa */
 
-parse_unicode:
-    /* Loop until `"` or `\` */
+scan_fragment:
+    /* Loop until `"` or `\`, validating non-ASCII bytes on the way. */
     while (self->input_end - self->input_pos >= 8) {
+        uint64_t word;
+        memcpy(&word, self->input_pos, 8);
+        if (MS_UNLIKELY(word & 0x8080808080808080ULL)) {
+            state = json_skip_non_ascii(self, state);
+            if (self->input_end - self->input_pos < 8) break;
+            if (char_is_special(*self->input_pos)) goto parse_unicode_end;
+            /* A sequence cut short by an ASCII byte */
+            if (MS_UNLIKELY((state & 63) != UTF8_ACCEPT)) state = UTF8_REJECT;
+        }
         repeat8(parse_unicode_pre);
         self->input_pos += 8;
         continue;
@@ -17894,15 +18630,20 @@ parse_unicode:
     }
     while (true) {
         if (MS_UNLIKELY(self->input_pos == self->input_end)) return ms_err_truncated();
-        if (MS_UNLIKELY(char_is_special(*self->input_pos))) break;
+        unsigned char c = *self->input_pos;
+        if (MS_UNLIKELY(char_is_special(c))) break;
+        state = utf8_dfa[c] >> (state & 63);
         self->input_pos++;
     }
 
 parse_unicode_end:
     OPT_FORCE_RELOAD(*self->input_pos);
+    if (MS_UNLIKELY((state & 63) != UTF8_ACCEPT)) state = UTF8_REJECT;
 
     if (MS_LIKELY(*self->input_pos == '"')) {
         self->input_pos++;
+        /* Reported last, so that malformed JSON keeps its own error */
+        if (MS_UNLIKELY(state == UTF8_REJECT)) return ms_err_invalid_utf8();
         return 0;
     }
     else if (*self->input_pos == '\\') {
@@ -17952,7 +18693,7 @@ parse_unicode_end:
                 return -1;
             }
         }
-        goto parse_unicode;
+        goto scan_fragment;
     }
     else {
         json_err_invalid(self, "invalid character");
@@ -18073,7 +18814,7 @@ json_decode_string(JSONDecoderState *self, TypeNode *type, PathNode *path) {
             memcpy(ascii_get_buffer(out), view, size);
         }
         else {
-            out = PyUnicode_DecodeUTF8(view, size, NULL);
+            out = ms_decode_utf8(view, size);
         }
         return ms_check_str_constraints(out, type, path);
     }
@@ -18127,7 +18868,7 @@ json_decode_dict_key_fallback(
             memcpy(ascii_get_buffer(out), view, size);
         }
         else {
-            out = PyUnicode_DecodeUTF8(view, size, NULL);
+            out = ms_decode_utf8(view, size);
         }
         if (MS_UNLIKELY(type->types & (MS_TYPE_CUSTOM | MS_TYPE_CUSTOM_GENERIC))) {
             return ms_decode_custom(out, self->dec_hook, type, path);
@@ -18329,11 +19070,16 @@ json_decode_set(
         /* Parse item */
         item = json_decode(self, el_type, &el_path);
         if (item == NULL) goto error;
-        el_path.index++;
 
         /* Append item to set */
-        if (PySet_Add(out, item) < 0) goto error;
+        if (MS_UNLIKELY(PySet_Add(out, item) < 0)) {
+            if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+                ms_unhashable_error(item, &el_path);
+            }
+            goto error;
+        }
         Py_CLEAR(item);
+        el_path.index++;
     }
 
     if (MS_UNLIKELY(!ms_passes_array_constraints(PySet_GET_SIZE(out), type, path))) {
@@ -18605,7 +19351,7 @@ json_decode_struct_array_inner(
             if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
                 ms_raise_validation_error(
                     path,
-                    "Expected `array` of at most length %zd",
+                    "Expected `array` of at most length %zd%U",
                     nfields
                 );
                 goto error;
@@ -18638,10 +19384,10 @@ json_decode_struct_array_inner(
             should_untrack = !MS_MAYBE_TRACKED(item);
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -19032,6 +19778,7 @@ json_decode_typeddict(
     unsigned char c;
     char *key = NULL;
     bool first = true;
+    bool is_ascii = true;
     Py_ssize_t key_size, nrequired = 0, pos = 0;
     TypedDictInfo *info = TypeNode_get_typeddict_info(type);
     if (TypedDictInfo_check_initialized(info) < 0) return NULL;
@@ -19065,7 +19812,7 @@ json_decode_typeddict(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -19110,6 +19857,7 @@ json_decode_typeddict(
         }
         else {
             /* Skip unknown fields */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (json_skip(self) < 0) goto error;
         }
     }
@@ -19134,6 +19882,7 @@ json_decode_dataclass(
     unsigned char c;
     char *key = NULL;
     bool first = true;
+    bool is_ascii = true;
     Py_ssize_t key_size, pos = 0;
     DataclassInfo *info = TypeNode_get_dataclass_info(type);
 
@@ -19172,7 +19921,7 @@ json_decode_dataclass(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -19207,6 +19956,7 @@ json_decode_dataclass(
         }
         else {
             /* Skip unknown fields */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (json_skip(self) < 0) goto error;
         }
     }
@@ -19230,6 +19980,7 @@ json_decode_struct_map_inner(
     unsigned char c;
     char *key = NULL;
     bool first = starting_index == 0;
+    bool is_ascii = true;
     StructMetaObject *st_type = info->class;
     PathNode field_path = {path, 0, (PyObject *)st_type};
 
@@ -19262,7 +20013,7 @@ json_decode_struct_map_inner(
 
         /* Parse a string key */
         if (c == '"') {
-            bool is_ascii = true;
+            is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) goto error;
         }
@@ -19302,6 +20053,7 @@ json_decode_struct_map_inner(
         }
         else {
             /* Unknown field */
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) goto error;
             if (MS_UNLIKELY(st_type->forbid_unknown_fields == OPT_TRUE)) {
                 ms_error_unknown_field(key, key_size, path);
                 goto error;
@@ -19369,8 +20121,8 @@ json_decode_struct_union(
         /* Parse a string key */
         Py_ssize_t key_size;
         char *key = NULL;
+        bool is_ascii = true;
         if (c == '"') {
-            bool is_ascii = true;
             key_size = json_decode_string_view(self, &key, &is_ascii);
             if (key_size < 0) return NULL;
         }
@@ -19406,6 +20158,7 @@ json_decode_struct_union(
             return json_decode_struct_map_inner(self, info, path, i == 0 ? 1 : 0);
         }
         else {
+            if (json_check_skipped_key_utf8(key, key_size, is_ascii) < 0) return NULL;
             if (json_skip(self) < 0) return NULL;
         }
     }
@@ -19499,7 +20252,7 @@ static PyObject *
 json_decode(
     JSONDecoderState *self, TypeNode *type, PathNode *path
 ) {
-    if (MS_UNLIKELY(type->types == 0)) {
+    if (MS_UNLIKELY((type->types & ~MS_EXTRA_FLAG) == 0)) {
         return json_decode_raw(self);
     }
     PyObject *obj = json_decode_nocustom(self, type, path);
@@ -19716,6 +20469,10 @@ json_format(
 static int
 json_write_indent(EncoderState *self, Py_ssize_t indent, Py_ssize_t cur_indent) {
     if (indent <= 0) return 0;
+    if (MS_UNLIKELY(cur_indent < 0 || cur_indent > PY_SSIZE_T_MAX - 1)) {
+        PyErr_NoMemory();
+        return -1;
+    }
     if (ms_ensure_space(self, cur_indent + 1) < 0) return -1;
     char *p = self->output_buffer_raw + self->output_len;
     *p++ = '\n';
@@ -19734,7 +20491,14 @@ json_format_array(
     unsigned char c;
     bool first = true;
     int out = -1;
-    Py_ssize_t el_indent = cur_indent + indent;
+    Py_ssize_t el_indent = 0;
+    if (indent > 0) {
+        if (MS_UNLIKELY(cur_indent > PY_SSIZE_T_MAX - indent)) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        el_indent = cur_indent + indent;
+    }
 
     dec->input_pos++; /* Skip '[' */
     if (ms_write(enc, "[", 1) < 0) return -1;
@@ -19786,7 +20550,14 @@ json_format_object(
     unsigned char c;
     bool first = true;
     int out = -1;
-    Py_ssize_t el_indent = cur_indent + indent;
+    Py_ssize_t el_indent = 0;
+    if (indent > 0) {
+        if (MS_UNLIKELY(cur_indent > PY_SSIZE_T_MAX - indent)) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        el_indent = cur_indent + indent;
+    }
 
     dec->input_pos++; /* Skip '{' */
     if (ms_write(enc, "{", 1) < 0) return -1;
@@ -19821,7 +20592,9 @@ json_format_object(
 
         if (c == '"') {
             if (json_write_indent(enc, indent, el_indent) < 0) break;
-            if (json_format(dec, enc, indent, el_indent) < 0) break;
+            unsigned char *start = dec->input_pos;
+            if (json_skip_string(dec) < 0) break;
+            if (ms_write(enc, (char *)start, dec->input_pos - start) < 0) break;
         }
         else if (c == '}') {
             json_err_invalid(dec, "trailing comma in object");
@@ -19911,7 +20684,7 @@ msgspec_json_format(PyObject *self, PyObject *args, PyObject *kwargs)
     }
 
     buffer.buf = NULL;
-    if (ms_get_buffer(buf, &buffer) >= 0) {
+    if (ms_get_buffer_decode(buf, &buffer) >= 0) {
         JSONDecoderState dec;
         EncoderState enc;
 
@@ -20007,7 +20780,7 @@ JSONDecoder_decode(JSONDecoder *self, PyObject *const *args, Py_ssize_t nargs)
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(args[0], &buffer) >= 0) {
+    if (ms_get_buffer_decode(args[0], &buffer) >= 0) {
 
         state.buffer_obj = args[0];
         state.input_start = buffer.buf;
@@ -20074,7 +20847,7 @@ JSONDecoder_decode_lines(JSONDecoder *self, PyObject *const *args, Py_ssize_t na
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(args[0], &buffer) >= 0) {
+    if (ms_get_buffer_decode(args[0], &buffer) >= 0) {
 
         state.buffer_obj = args[0];
         state.input_start = buffer.buf;
@@ -20253,7 +21026,7 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
         state.type = &typenode_any;
     }
     else if (ms_is_struct_cls(type)) {
-        PyObject *info = StructInfo_Convert(type);
+        PyObject *info = StructInfo_Convert_root(type);
         if (info == NULL) return NULL;
         bool array_like = ((StructMetaObject *)type)->array_like == OPT_TRUE;
         typenode_struct.types = array_like ? MS_TYPE_STRUCT_ARRAY : MS_TYPE_STRUCT;
@@ -20267,7 +21040,7 @@ msgspec_json_decode(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyO
 
     Py_buffer buffer;
     buffer.buf = NULL;
-    if (ms_get_buffer(buf, &buffer) >= 0) {
+    if (ms_get_buffer_decode(buf, &buffer) >= 0) {
         state.buffer_obj = buf;
         state.input_start = buffer.buf;
         state.input_pos = buffer.buf;
@@ -20313,6 +21086,7 @@ typedef struct {
     MsgspecState *mod;
     PyObject *enc_hook;
     bool str_keys;
+    bool schema_defaults;
     enum order_mode order;
     uint32_t builtin_types;
     PyObject *builtin_types_seq;
@@ -20431,6 +21205,31 @@ cleanup:
     return out;
 }
 
+/* Restrict comparisons to exact builtins with a total order. */
+static MS_INLINE bool
+schema_sortable_scalar(PyObject *item)
+{
+    return PyUnicode_CheckExact(item) || PyLong_CheckExact(item) ||
+           PyBool_Check(item) ||
+           (PyFloat_CheckExact(item) && !isnan(PyFloat_AS_DOUBLE(item)));
+}
+
+static bool
+schema_sortable_list(PyObject *list)
+{
+    Py_ssize_t n = PyList_GET_SIZE(list);
+    if (n < 2) return false;
+    PyObject *first = PyList_GET_ITEM(list, 0);
+    if (!schema_sortable_scalar(first)) return false;
+    PyTypeObject *type = Py_TYPE(first);
+    for (Py_ssize_t i = 1; i < n; i++) {
+        PyObject *item = PyList_GET_ITEM(list, i);
+        if (Py_TYPE(item) != type) return false;
+        if (type == &PyFloat_Type && isnan(PyFloat_AS_DOUBLE(item))) return false;
+    }
+    return true;
+}
+
 static PyObject *
 to_builtins_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
     PyObject *out = NULL;
@@ -20438,11 +21237,12 @@ to_builtins_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
 
     PyObject *list = PySequence_List(obj);
     if (list == NULL) goto cleanup;
-    if (self->order != ORDER_DEFAULT) {
-        if (PyList_Sort(list) < 0) goto cleanup;
-    }
-
     Py_ssize_t size = PyList_GET_SIZE(list);
+    if (self->order != ORDER_DEFAULT) {
+        int sorted = ms_sort_set_items(self->mod, list);
+        if (sorted < 0) goto cleanup;
+        if (sorted) size = 0;  /* Values are already converted. */
+    }
     for (Py_ssize_t i = 0; i < size; i++) {
         PyObject *orig_item = PyList_GET_ITEM(list, i);
         PyObject *new_item = to_builtins(self, orig_item, is_key);
@@ -20462,6 +21262,44 @@ cleanup:
     Py_LeaveRecursiveCall();
     Py_XDECREF(list);
     return out;
+}
+
+/* Schema defaults are ordered per set, after conversion. Keep the extra
+ * checks out of the public to_builtins_set loop. */
+static MS_NOINLINE PyObject *
+to_builtins_schema_set(ToBuiltinsState *self, PyObject *obj, bool is_key) {
+    if (Py_EnterRecursiveCall(" while serializing an object")) return NULL;
+    PyObject *items = PySequence_List(obj);
+    if (items == NULL) goto done;
+
+    /* Exact scalars outside keys already have their final representation. */
+    if (is_key || !schema_sortable_list(items)) {
+        Py_ssize_t size = PyList_GET_SIZE(items);
+        for (Py_ssize_t i = 0; i < size; i++) {
+            PyObject *item = PyList_GET_ITEM(items, i);
+            PyObject *value = to_builtins(self, item, is_key);
+            if (value == NULL) {
+                Py_CLEAR(items);
+                goto done;
+            }
+            PyList_SET_ITEM(items, i, value);
+            Py_DECREF(item);
+        }
+        if (!schema_sortable_list(items)) goto finish;
+    }
+    if (PyList_Sort(items) < 0) {
+        Py_CLEAR(items);
+        goto done;
+    }
+finish:
+    if (is_key) {
+        PyObject *key = PyList_AsTuple(items);
+        Py_DECREF(items);
+        items = key;
+    }
+done:
+    Py_LeaveRecursiveCall();
+    return items;
 }
 
 static void
@@ -20574,6 +21412,7 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
 
     if (struct_type->array_like == OPT_TRUE) {
         Py_ssize_t tagged = (tag_value != NULL);
+        nfields = Struct_array_like_len(obj, nfields);
         Py_ssize_t size = nfields + tagged;
         if (is_key) {
             out = PyTuple_New(size);
@@ -20595,6 +21434,11 @@ to_builtins_struct(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         for (Py_ssize_t i = 0; i < nfields; i++) {
             PyObject *val = Struct_get_index(obj, i);
             if (val == NULL) goto cleanup;
+            /* Checked first, because builtin_types can pass UNSET through. */
+            if (MS_UNLIKELY(val == UNSET)) {
+                Struct_array_like_unset_error(struct_type, i);
+                goto cleanup;
+            }
             PyObject *val2 = to_builtins(self, val, is_key);
             if (val2 == NULL) goto cleanup;
             if (is_key) {
@@ -20861,6 +21705,9 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         return to_builtins_uuid(self, obj);
     }
     else if (PyAnySet_Check(obj)) {
+        if (MS_UNLIKELY(self->schema_defaults)) {
+            return to_builtins_schema_set(self, obj, is_key);
+        }
         return to_builtins_set(self, obj, is_key);
     }
     else if (!PyType_Check(obj) && type->tp_dict != NULL) {
@@ -20883,7 +21730,7 @@ to_builtins(ToBuiltinsState *self, PyObject *obj, bool is_key) {
         }
     }
 
-    if (self->enc_hook != NULL) {
+    if (self->enc_hook != NULL && obj != UNSET) {
         PyObject *out = NULL;
         PyObject *temp;
         temp = PyObject_CallOneArg(self->enc_hook, obj);
@@ -20983,6 +21830,30 @@ error:
     return -1;
 }
 
+
+/* Keep schema ordering separate from the public order modes, which also
+ * reorder mappings. */
+static PyObject *
+msgspec_schema_default(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "_schema_default takes two arguments");
+        return NULL;
+    }
+    PyObject *hook = args[1] == Py_None ? NULL : args[1];
+    if (hook != NULL && !PyCallable_Check(hook)) {
+        PyErr_SetString(PyExc_TypeError, "enc_hook must be callable");
+        return NULL;
+    }
+    ToBuiltinsState state = {
+        .mod = msgspec_get_state(self),
+        .str_keys = true,
+        .schema_defaults = true,
+        .enc_hook = hook,
+        .order = ORDER_DEFAULT,
+    };
+    return to_builtins(&state, args[0], false);
+}
 
 PyDoc_STRVAR(msgspec_to_builtins__doc__,
 "to_builtins(obj, *, str_keys=False, builtin_types=None, enc_hook=None, order=None)\n"
@@ -21090,6 +21961,7 @@ msgspec_to_builtins(PyObject *self, PyObject *args, PyObject *kwargs)
     state.mod = msgspec_get_state(self);
     state.str_keys = str_keys;
     state.builtin_types = 0;
+    state.schema_defaults = false;
     state.builtin_types_seq = NULL;
 
     state.order = parse_order_arg(order);
@@ -21361,6 +22233,9 @@ convert_str(
 ) {
     if (type->types & (MS_TYPE_ANY | MS_TYPE_STR)) {
         Py_INCREF(obj);
+        if (MS_UNLIKELY(type->types & (MS_TYPE_CUSTOM | MS_TYPE_CUSTOM_GENERIC))) {
+            return ms_decode_custom(obj, self->dec_hook, type, path);
+        }
         return ms_check_str_constraints(obj, type, path);
     }
 
@@ -21548,16 +22423,60 @@ static PyObject *
 convert_raw(
     ConvertState *self, PyObject *obj, TypeNode *type, PathNode *path
 ) {
-    if (type->types == 0) {
+    if ((type->types & ~MS_EXTRA_FLAG) == 0) {
         Py_INCREF(obj);
         return obj;
     }
     return ms_validation_error("raw", type, path);
 }
 
+/* True if `convert` returns `item` unchanged without running Python code.
+ * Such items are returned directly to keep containers of `int`, `float` and
+ * `str` fast. No Python code runs for them, so an item of this kind needs no
+ * reference to keep it alive either. */
+static bool
+convert_returns_item(PyObject *item, uint64_t types) {
+    PyTypeObject *item_type = Py_TYPE(item);
+    return (
+        types == MS_TYPE_ANY
+        || (types == MS_TYPE_STR && item_type == &PyUnicode_Type)
+        || (types == MS_TYPE_FLOAT && item_type == &PyFloat_Type)
+        || (types == MS_TYPE_INT && item_type == &PyLong_Type)
+    );
+}
+
+/* Convert item `i` of `seq`, a list or tuple. Python code run during
+ * conversion may modify a list, so its items are bounds-checked and held
+ * while being converted. */
+static PyObject *
+convert_seq_item(
+    ConvertState *self, PyObject *seq, Py_ssize_t i,
+    TypeNode *type, PathNode *path
+) {
+    PyObject *item;
+    if (PyTuple_Check(seq)) {
+        /* Tuples cannot be modified, their items live as long as the tuple */
+        item = PyTuple_GET_ITEM(seq, i);
+        if (convert_returns_item(item, type->types)) return Py_NewRef(item);
+        return convert(self, item, type, path);
+    }
+    if (MS_UNLIKELY(i >= PyList_GET_SIZE(seq))) {
+        PyErr_SetString(
+            PyExc_RuntimeError, "list changed size during conversion"
+        );
+        return NULL;
+    }
+    item = PyList_GET_ITEM(seq, i);
+    if (convert_returns_item(item, type->types)) return Py_NewRef(item);
+    Py_INCREF(item);
+    PyObject *out = convert(self, item, type, path);
+    Py_DECREF(item);
+    return out;
+}
+
 static PyObject *
 convert_seq_to_list(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *item_type, PathNode *path
 ) {
     PyObject *out = PyList_New(size);
@@ -21570,7 +22489,7 @@ convert_seq_to_list(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(self, items[i], item_type, &item_path);
+        PyObject *val = convert_seq_item(self, seq, i, item_type, &item_path);
         if (val == NULL) {
             Py_CLEAR(out);
             break;
@@ -21583,7 +22502,7 @@ convert_seq_to_list(
 
 static PyObject *
 convert_seq_to_set(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     bool mutable, TypeNode *item_type, PathNode *path
 ) {
     PyObject *out = mutable ? PySet_New(NULL) : PyFrozenSet_New(NULL);
@@ -21596,9 +22515,16 @@ convert_seq_to_set(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(self, items[i], item_type, &item_path);
-        if (MS_UNLIKELY(val == NULL || PySet_Add(out, val) < 0)) {
-            Py_XDECREF(val);
+        PyObject *val = convert_seq_item(self, seq, i, item_type, &item_path);
+        if (MS_UNLIKELY(val == NULL)) {
+            Py_CLEAR(out);
+            break;
+        }
+        if (MS_UNLIKELY(PySet_Add(out, val) < 0)) {
+            if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+                ms_unhashable_error(val, &item_path);
+            }
+            Py_DECREF(val);
             Py_CLEAR(out);
             break;
         }
@@ -21610,7 +22536,7 @@ convert_seq_to_set(
 
 static PyObject *
 convert_seq_to_vartuple(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *item_type, PathNode *path
 ) {
     PyObject *out = PyTuple_New(size);
@@ -21623,7 +22549,7 @@ convert_seq_to_vartuple(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(self, items[i], item_type, &item_path);
+        PyObject *val = convert_seq_item(self, seq, i, item_type, &item_path);
         if (val == NULL) {
             Py_CLEAR(out);
             break;
@@ -21636,7 +22562,7 @@ convert_seq_to_vartuple(
 
 static PyObject *
 convert_seq_to_fixtuple(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     Py_ssize_t fixtuple_size, offset;
@@ -21664,8 +22590,8 @@ convert_seq_to_fixtuple(
 
     for (Py_ssize_t i = 0; i < fixtuple_size; i++) {
         PathNode item_path = {path, i};
-        PyObject *val = convert(
-            self, items[i], type->details[offset + i].pointer, &item_path
+        PyObject *val = convert_seq_item(
+            self, seq, i, type->details[offset + i].pointer, &item_path
         );
         if (MS_UNLIKELY(val == NULL)) {
             Py_CLEAR(out);
@@ -21679,7 +22605,7 @@ convert_seq_to_fixtuple(
 
 static PyObject *
 convert_seq_to_namedtuple(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     NamedTupleInfo *info = TypeNode_get_namedtuple_info(type);
@@ -21719,7 +22645,7 @@ convert_seq_to_namedtuple(
     }
     for (Py_ssize_t i = 0; i < size; i++) {
         PathNode item_path = {path, i};
-        PyObject *item = convert(self, items[i], info->types[i], &item_path);
+        PyObject *item = convert_seq_item(self, seq, i, info->types[i], &item_path);
         if (MS_UNLIKELY(item == NULL)) goto error;
         PyTuple_SET_ITEM(out, i, item);
     }
@@ -21803,7 +22729,7 @@ wrong_type:
 
 static PyObject *
 convert_seq_to_struct_array_inner(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     bool tag_already_read, StructInfo *info, PathNode *path
 ) {
     StructMetaObject *st_type = info->class;
@@ -21828,7 +22754,8 @@ convert_seq_to_struct_array_inner(
         if (!tag_already_read) {
             if (
                 !convert_tag_matches(
-                    self, items[item_path.index], st_type->struct_tag_value, &item_path
+                    self, PySequence_Fast_GET_ITEM(seq, 0), st_type->struct_tag_value,
+                    &item_path
                 )
             ) {
                 return NULL;
@@ -21849,8 +22776,8 @@ convert_seq_to_struct_array_inner(
     for (Py_ssize_t i = 0; i < nfields; i++) {
         PyObject *val;
         if (size > 0) {
-            val = convert(
-                self, items[item_path.index], info->types[i], &item_path
+            val = convert_seq_item(
+                self, seq, item_path.index, info->types[i], &item_path
             );
             if (MS_UNLIKELY(val == NULL)) goto error;
             size--;
@@ -21878,10 +22805,10 @@ convert_seq_to_struct_array_inner(
             goto error;
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -21891,17 +22818,17 @@ error:
 
 static PyObject *
 convert_seq_to_struct_array(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     return convert_seq_to_struct_array_inner(
-        self, items, size, false, TypeNode_get_struct_info(type), path
+        self, seq, size, false, TypeNode_get_struct_info(type), path
     );
 }
 
 static PyObject *
 convert_seq_to_struct_array_union(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     Lookup *lookup = TypeNode_get_struct_union(type);
@@ -21912,45 +22839,47 @@ convert_seq_to_struct_array_union(
     }
 
     PathNode tag_path = {path, 0};
-    StructInfo *info = convert_lookup_tag(self, lookup, items[0], &tag_path);
+    StructInfo *info = convert_lookup_tag(
+        self, lookup, PySequence_Fast_GET_ITEM(seq, 0), &tag_path
+    );
     if (info == NULL) return NULL;
-    return convert_seq_to_struct_array_inner(self, items, size, true, info, path);
+    return convert_seq_to_struct_array_inner(self, seq, size, true, info, path);
 }
 
 static PyObject *
 convert_seq(
-    ConvertState *self, PyObject **items, Py_ssize_t size,
+    ConvertState *self, PyObject *seq, Py_ssize_t size,
     TypeNode *type, PathNode *path
 ) {
     if (!ms_passes_array_constraints(size, type, path)) return NULL;
 
     if (type->types & MS_TYPE_LIST) {
         return convert_seq_to_list(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else if (type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) {
         return convert_seq_to_set(
-            self, items, size,
+            self, seq, size,
             (type->types & MS_TYPE_SET), TypeNode_get_array(type), path
         );
     }
     else if (type->types & MS_TYPE_VARTUPLE) {
         return convert_seq_to_vartuple(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else if (type->types & MS_TYPE_FIXTUPLE) {
-        return convert_seq_to_fixtuple(self, items, size, type, path);
+        return convert_seq_to_fixtuple(self, seq, size, type, path);
     }
     else if (type->types & MS_TYPE_NAMEDTUPLE) {
-        return convert_seq_to_namedtuple(self, items, size, type, path);
+        return convert_seq_to_namedtuple(self, seq, size, type, path);
     }
     else if (type->types & MS_TYPE_STRUCT_ARRAY) {
-        return convert_seq_to_struct_array(self, items, size, type, path);
+        return convert_seq_to_struct_array(self, seq, size, type, path);
     }
     else if (type->types & MS_TYPE_STRUCT_ARRAY_UNION) {
-        return convert_seq_to_struct_array_union(self, items, size, type, path);
+        return convert_seq_to_struct_array_union(self, seq, size, type, path);
     }
     return ms_validation_error("array", type, path);
 }
@@ -21962,7 +22891,6 @@ convert_any_set(
     PyObject *seq = PySequence_Tuple(obj);
     if (seq == NULL) return NULL;
 
-    PyObject **items = PySequence_Fast_ITEMS(seq);
     Py_ssize_t size = PySequence_Fast_GET_SIZE(seq);
 
     PyObject *out = NULL;
@@ -21971,19 +22899,19 @@ convert_any_set(
 
     if (type->types & MS_TYPE_LIST) {
         out = convert_seq_to_list(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else if (type->types & (MS_TYPE_SET | MS_TYPE_FROZENSET)) {
         out = convert_seq_to_set(
-            self, items, size,
+            self, seq, size,
             (type->types & MS_TYPE_SET),
             TypeNode_get_array(type), path
         );
     }
     else if (type->types & MS_TYPE_VARTUPLE) {
         out = convert_seq_to_vartuple(
-            self, items, size, TypeNode_get_array(type), path
+            self, seq, size, TypeNode_get_array(type), path
         );
     }
     else {
@@ -22018,20 +22946,39 @@ convert_dict_to_dict(
     PyObject *key_obj = NULL, *val_obj = NULL;
     Py_ssize_t pos = 0;
     while (PyDict_Next(obj, &pos, &key_obj, &val_obj)) {
+        /* Converting may run Python code that removes the item from `obj`.
+         * If `val_obj` needs no conversion, this reference is returned. */
+        Py_INCREF(val_obj);
         PyObject *key;
         if (PyUnicode_CheckExact(key_obj)) {
+            /* `convert_str` holds `key_obj` itself while the decode hook runs */
             key = convert_str(self, key_obj, true, key_type, &key_path);
         }
-        else {
-            key = convert(self, key_obj, key_type, &key_path);
+        else if (convert_returns_item(key_obj, key_type->types)) {
+            key = Py_NewRef(key_obj);
         }
-        if (MS_UNLIKELY(key == NULL)) goto error;
-        PyObject *val = convert(self, val_obj, val_type, &val_path);
+        else {
+            Py_INCREF(key_obj);
+            key = convert(self, key_obj, key_type, &key_path);
+            Py_DECREF(key_obj);
+        }
+        if (MS_UNLIKELY(key == NULL)) {
+            Py_DECREF(val_obj);
+            goto error;
+        }
+        PyObject *val = val_obj;
+        if (!convert_returns_item(val_obj, val_type->types)) {
+            val = convert(self, val_obj, val_type, &val_path);
+            Py_DECREF(val_obj);
+        }
         if (MS_UNLIKELY(val == NULL)) {
             Py_DECREF(key);
             goto error;
         }
         int status = PyDict_SetItem(out, key, val);
+        if (MS_UNLIKELY(status < 0 && PyErr_ExceptionMatches(PyExc_TypeError))) {
+            ms_unhashable_error(key, &key_path);
+        }
         Py_DECREF(key);
         Py_DECREF(val);
         if (status < 0) goto error;
@@ -22065,6 +23012,22 @@ convert_mapping_to_dict(
         out = convert_dict_to_dict(self, temp, type, path);
     }
     Py_DECREF(temp);
+    return out;
+}
+
+/* Convert `val`, a value of a dict being converted. Python code run during
+ * conversion may remove it from the dict, so it is held while converted. */
+static PyObject *
+convert_dict_value(
+    ConvertState *self, PyObject *val, TypeNode *type, PathNode *path
+) {
+    /* Ignore TypedDict/dataclass field metadata */
+    if (convert_returns_item(val, type->types & ~MS_EXTRA_FLAG)) {
+        return Py_NewRef(val);
+    }
+    Py_INCREF(val);
+    PyObject *out = convert(self, val, type, path);
+    Py_DECREF(val);
     return out;
 }
 
@@ -22121,7 +23084,7 @@ convert_dict_to_struct(
         }
         else {
             PathNode field_path = {path, field_index, (PyObject *)struct_type};
-            PyObject *val = convert(
+            PyObject *val = convert_dict_value(
                 self, val_obj, info->types[field_index], &field_path
             );
             if (val == NULL) goto error;
@@ -22186,7 +23149,9 @@ convert_dict_to_typeddict(
         if (field != NULL) {
             if (field_type->types & MS_EXTRA_FLAG) nrequired++;
             PathNode field_path = {path, PATH_STR, field};
-            PyObject *val = convert(self, val_obj, field_type, &field_path);
+            PyObject *val = convert_dict_value(
+                self, val_obj, field_type, &field_path
+            );
             if (val == NULL) goto error;
             int status = PyDict_SetItem(out, field, val);
             Py_DECREF(val);
@@ -22237,7 +23202,9 @@ convert_dict_to_dataclass(
         );
         if (field != NULL) {
             PathNode field_path = {path, PATH_STR, field};
-            PyObject *val = convert(self, val_obj, field_type, &field_path);
+            PyObject *val = convert_dict_value(
+                self, val_obj, field_type, &field_path
+            );
             if (val == NULL) goto error;
             int status = PyObject_GenericSetAttr(out, field, val);
             Py_DECREF(val);
@@ -22286,6 +23253,17 @@ convert_dict(
     return res;
 }
 
+/* Clear missing-field errors, leaving other lookup failures set. */
+static bool
+convert_field_missing(void) {
+    if (PyErr_ExceptionMatches(PyExc_AttributeError) ||
+        PyErr_ExceptionMatches(PyExc_KeyError)) {
+        PyErr_Clear();
+        return true;
+    }
+    return false;
+}
+
 static PyObject *
 convert_object_to_struct(
     ConvertState *self, PyObject *obj, StructInfo *info, PathNode *path,
@@ -22306,10 +23284,7 @@ convert_object_to_struct(
             Py_DECREF(attr);
             if (!ok) return NULL;
         }
-        else {
-            /* Tag not present, ignore and continue */
-            PyErr_Clear();
-        }
+        else if (!convert_field_missing()) return NULL;
     }
 
     if (Py_EnterRecursiveCall(" while deserializing an object")) return NULL;
@@ -22348,7 +23323,7 @@ convert_object_to_struct(
                 }
                 else {
                     /* No match. Try using the renamed name */
-                    PyErr_Clear();
+                    if (!convert_field_missing()) goto error;
                     attr = getter(obj, encode_field);
                     if (attr != NULL) {
                         /* Got a match, lock-in using renamed names */
@@ -22365,7 +23340,7 @@ convert_object_to_struct(
             Py_DECREF(attr);
         }
         else {
-            PyErr_Clear();
+            if (!convert_field_missing()) goto error;
             PyObject *default_val = NULL;
             if (MS_LIKELY(i >= (nfields - ndefaults))) {
                 default_val = PyTuple_GET_ITEM(
@@ -22388,11 +23363,11 @@ convert_object_to_struct(
         }
     }
 
+    if (is_gc && should_untrack && MS_IS_TRACKED(out))
+        PyObject_GC_UnTrack(out);
     if (Struct_decode_post_init(struct_type, out, path) < 0) goto error;
 
     Py_LeaveRecursiveCall();
-    if (is_gc && should_untrack && MS_IS_TRACKED(out))
-        PyObject_GC_UnTrack(out);
     return out;
 
 error:
@@ -22418,7 +23393,7 @@ convert_object_to_struct_union(
         if (info == NULL) return NULL;
         return convert_object_to_struct(self, obj, info, path, getter, true);
     }
-    ms_missing_required_field(tag_field, path);
+    if (convert_field_missing()) ms_missing_required_field(tag_field, path);
     return NULL;
 }
 
@@ -22448,7 +23423,7 @@ convert_object_to_dataclass(
         PyObject *attr = getter(obj, field);
         PyObject *val;
         if (attr == NULL) {
-            PyErr_Clear();
+            if (!convert_field_missing()) goto error;
             if (MS_LIKELY(i >= (nfields - ndefaults))) {
                 PyObject *default_val = PyTuple_GET_ITEM(
                     info->defaults, i - (nfields - ndefaults)
@@ -22585,8 +23560,7 @@ Lookup_union_contains_type(Lookup *lookup, PyTypeObject *cls) {
 static PyObject *
 getattr_then_getitem(PyObject *obj, PyObject *key) {
     PyObject *out = PyObject_GetAttr(obj, key);
-    if (out == NULL) {
-        PyErr_Clear();
+    if (out == NULL && convert_field_missing()) {
         out = PyObject_GetItem(obj, key);
     }
     return out;
@@ -22648,7 +23622,7 @@ convert_other(
     /* No luck. Next check if it's a tuple subclass (standard tuples are
      * handled earlier), and if so try converting it as a sequence */
     if (PyTuple_Check(obj)) {
-        return convert_seq(self, TUPLE_ITEMS(obj), PyTuple_GET_SIZE(obj), type, path);
+        return convert_seq(self, obj, PyTuple_GET_SIZE(obj), type, path);
     }
 
     /* Next try converting from a mapping or by attribute */
@@ -22731,11 +23705,11 @@ convert(
         return convert_float(self, obj, type, path);
     }
     else if (PyList_Check(obj)) {
-        return convert_seq(self, LIST_ITEMS(obj), PyList_GET_SIZE(obj), type, path);
+        return convert_seq(self, obj, PyList_GET_SIZE(obj), type, path);
     }
     else if (pytype == &PyTuple_Type) {
         /* Tuple subclasses are handled later on */
-        return convert_seq(self, TUPLE_ITEMS(obj), PyTuple_GET_SIZE(obj), type, path);
+        return convert_seq(self, obj, PyTuple_GET_SIZE(obj), type, path);
     }
     else if (PyDict_Check(obj)) {
         return convert_dict(self, obj, type, path);
@@ -22903,7 +23877,7 @@ msgspec_convert(PyObject *self, PyObject *args, PyObject *kwargs)
 
     /* Avoid allocating a new TypeNode for struct types */
     if (ms_is_struct_cls(pytype)) {
-        PyObject *info = StructInfo_Convert(pytype);
+        PyObject *info = StructInfo_Convert_root(pytype);
         if (info == NULL) return NULL;
         bool array_like = ((StructMetaObject *)pytype)->array_like == OPT_TRUE;
         TypeNodeSimple type;
@@ -22966,6 +23940,9 @@ static struct PyMethodDef msgspec_methods[] = {
         msgspec_json_format__doc__,
     },
     {
+        "_schema_default", (PyCFunction) msgspec_schema_default, METH_FASTCALL, NULL,
+    },
+    {
         "to_builtins", (PyCFunction) msgspec_to_builtins, METH_VARARGS | METH_KEYWORDS,
         msgspec_to_builtins__doc__,
     },
@@ -22992,6 +23969,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str___weakref__);
     Py_CLEAR(st->str___dict__);
     Py_CLEAR(st->str___msgspec_cached_hash__);
+    Py_CLEAR(st->defstruct_context_key);
     Py_CLEAR(st->str__value2member_map_);
     Py_CLEAR(st->str___msgspec_cache__);
     Py_CLEAR(st->str__value_);
@@ -23024,6 +24002,8 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->UUIDType);
     Py_CLEAR(st->uuid_safeuuid_unknown);
     Py_CLEAR(st->DecimalType);
+    Py_CLEAR(st->decimal_getcontext);
+    Py_CLEAR(st->decimal_zero_copy_negate);
     Py_CLEAR(st->typing_union);
     Py_CLEAR(st->typing_any);
     Py_CLEAR(st->typing_literal);
@@ -23123,6 +24103,8 @@ msgspec_traverse(PyObject *m, visitproc visit, void *arg)
     Py_VISIT(st->UUIDType);
     Py_VISIT(st->uuid_safeuuid_unknown);
     Py_VISIT(st->DecimalType);
+    Py_VISIT(st->decimal_getcontext);
+    Py_VISIT(st->decimal_zero_copy_negate);
     Py_VISIT(st->astimezone);
     Py_VISIT(st->re_compile);
     return 0;
@@ -23352,10 +24334,14 @@ PyInit__core(void)
     /* decimal module imports */
     IMPORT_TEMP_MODULE("decimal");
     SET_REF(DecimalType, "Decimal");
+    if (ms_init_decimal_neg_zero(st) < 0) goto error;
 
     /* Get the re.compile function */
     IMPORT_TEMP_MODULE("re");
     SET_REF(re_compile, "compile");
+
+    st->defstruct_context_key = PyObject_CallNoArgs((PyObject *)&PyBaseObject_Type);
+    if (st->defstruct_context_key == NULL) goto error;
 
     /* Initialize cached constant strings */
 #define CACHED_STRING(attr, str) \

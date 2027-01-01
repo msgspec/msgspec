@@ -44,6 +44,10 @@ class ExStruct(msgspec.Struct):
     y: str
 
 
+class ExArrayStruct(msgspec.Struct, array_like=True):
+    x: int
+
+
 @dataclasses.dataclass
 class ExDataclass:
     x: int
@@ -172,6 +176,24 @@ def test_encode_error():
 
 
 @needs_encode
+@pytest.mark.parametrize("val", [[1, 2], 1, "x", None, ExArrayStruct(1)])
+def test_encode_non_table_error(val):
+    with pytest.raises(
+        TypeError, match="TOML documents must be tables, got an object of type"
+    ):
+        msgspec.toml.encode(val)
+
+
+@needs_encode
+@pytest.mark.parametrize(
+    "val",
+    [{"x": 1, "y": "a"}, ExStruct(1, "a"), ExDataclass(1, "a")],
+)
+def test_encode_table_output(val):
+    assert msgspec.toml.encode(val) == b'x = 1\ny = "a"\n'
+
+
+@needs_encode
 @needs_decode
 def test_encode_enc_hook():
     msg = msgspec.toml.encode({"x": Decimal(1.5)}, enc_hook=str)
@@ -216,6 +238,24 @@ def test_decode_invalid_utf8(buffer_type):
     assert msgspec.toml.decode(buffer_type(b"name = 'caf\xc3\xa9'")) == {
         "name": "caf\u00e9"
     }
+
+
+@needs_decode
+@pytest.mark.skipif(
+    not hasattr(sys, "set_int_max_str_digits"),
+    reason="sys.set_int_max_str_digits is not available",
+)
+def test_decode_integer_over_digit_limit():
+    original_limit = sys.get_int_max_str_digits()
+    limit = sys.int_info.str_digits_check_threshold
+    sys.set_int_max_str_digits(limit)
+    try:
+        digits = "1" + "0" * (limit - 1)
+        assert msgspec.toml.decode(f"value = {digits}") == {"value": 10 ** (limit - 1)}
+        with pytest.raises(msgspec.DecodeError):
+            msgspec.toml.decode(f"value = {digits}0")
+    finally:
+        sys.set_int_max_str_digits(original_limit)
 
 
 @needs_decode

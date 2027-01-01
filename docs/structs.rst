@@ -454,6 +454,10 @@ adds a ``__hash__`` method to the class definition. Note that for the
         ...
     AttributeError: immutable type: 'Point'
 
+To set a field of a frozen struct in ``__post_init__``, use
+`msgspec.structs.force_setattr` rather than ``object.__setattr__`` (see
+:ref:`struct-gc`).
+
 
 .. _struct-tagged-unions:
 
@@ -1082,6 +1086,12 @@ structs referencing containers (lists, dicts, structs, ...) will.
     >>> # ex2 is tracked, since it references tracked objects
     ... gc.is_tracked(ex2)
     True
+
+By default, an untracked struct becomes tracked once a tracked object is
+assigned to one of its fields. ``object.__setattr__`` bypasses this step, so
+reference cycles created with it may never be collected. Use
+``super().__setattr__`` in a custom ``__setattr__`` method, and
+`msgspec.structs.force_setattr` for frozen structs.
 
 If you *are certain* that your struct types can *never* participate in a
 reference cycle, you *may* find a :ref:`performance boost
