@@ -241,6 +241,24 @@ def test_decode_invalid_utf8(buffer_type):
 
 
 @needs_decode
+@pytest.mark.skipif(
+    not hasattr(sys, "set_int_max_str_digits"),
+    reason="sys.set_int_max_str_digits is not available",
+)
+def test_decode_integer_over_digit_limit():
+    original_limit = sys.get_int_max_str_digits()
+    limit = sys.int_info.str_digits_check_threshold
+    sys.set_int_max_str_digits(limit)
+    try:
+        digits = "1" + "0" * (limit - 1)
+        assert msgspec.toml.decode(f"value = {digits}") == {"value": 10 ** (limit - 1)}
+        with pytest.raises(msgspec.DecodeError):
+            msgspec.toml.decode(f"value = {digits}0")
+    finally:
+        sys.set_int_max_str_digits(original_limit)
+
+
+@needs_decode
 def test_decode_validation_error():
     with pytest.raises(msgspec.ValidationError, match="Expected `str`"):
         msgspec.toml.decode(b"a = [1, 2, 3]", type=dict[str, list[str]])

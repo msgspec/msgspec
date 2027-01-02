@@ -94,7 +94,7 @@ doc = [
 hooks = [
   "codespell==2.4.3",
   "prek>=0.2.13",
-  "ruff==0.17.6",
+  "ruff==0.17.8",
 ]
 test-base = [
   "pytest>=9",
@@ -108,7 +108,7 @@ test-prof = [
 ]
 test-typing = [
   { include-group = "test-base" },
-  "mypy==2.4.1",
+  "mypy==2.5.0",
   "pyright==1.1.414",
   "pyrefly==1.5.3",
 ]

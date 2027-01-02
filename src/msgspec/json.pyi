@@ -103,6 +103,7 @@ def schema(
     type: Any,
     *,
     schema_hook: _SchemaHookSig = None,
+    enc_hook: _EncHookSig = None,
     ref_template: str = "#/$defs/{name}",
     validate_for_decode: bool = True,
 ) -> dict[str, Any]: ...
@@ -110,6 +111,7 @@ def schema_components(
     types: Iterable[Any],
     *,
     schema_hook: _SchemaHookSig = None,
+    enc_hook: _EncHookSig = None,
     ref_template: str = "#/$defs/{name}",
     validate_for_decode: bool = True,
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]: ...
