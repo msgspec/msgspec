@@ -88,6 +88,79 @@ expected type.
     >>> msgspec.json.decode(b'{"x": 1, "x": 2}')
     {'x': 2}
 
+.. _forbid-duplicate-keys:
+
+Rejecting duplicate keys
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pass ``forbid_duplicate_keys=True`` to `msgspec.json.decode` or
+`msgspec.json.Decoder` to reject any JSON object that repeats a member name
+with a ``ValidationError``. The option is available for JSON only.
+
+.. code-block:: python
+
+    >>> msgspec.json.decode(b'{"x": 1, "x": 2}', forbid_duplicate_keys=True)
+    Traceback (most recent call last):
+      File "<stdin>", line 1, in <module>
+    msgspec.ValidationError: Object contains duplicate key `x`
+
+Names are compared as decoded JSON strings: escapes are processed first, and
+the comparison happens before a name is converted to a typed key or matched to
+a field. So ``"a"`` and ``"\u0061"`` are the same name, while ``"0"`` and
+``"-0"`` are different names even when decoding into ``dict[int, int]`` (the
+decoded dict then has a single key, as without the option). Equal names stay
+duplicates even when the converted keys would compare unequal, as for
+``"NaN"`` keys of a ``dict[float, int]``.
+
+Every object in the message is checked, including the values of ignored or
+unknown fields and values decoded as `msgspec.Raw`. The error message names
+the repeated member as decoded, and the path points at the object containing
+it. The path keeps msgspec's usual format for decoded values: ``.name`` for
+known fields (using the encoded name of renamed fields) and ``[...]`` for
+``dict`` values. Members that the decoder skips are shown as quoted
+subscripts instead, for example ``$['a.b'][0]``: the values of ignored or
+unknown fields, the contents of `msgspec.Raw` values, and the members a tagged
+``Struct`` union scans before its tag (see below), even those that turn out to
+be known fields of the selected type.
+
+**Error precedence.** A repeated name is refused as soon as it has been read:
+before its ``:`` separator, before the name is converted to a key or matched
+to a field, and before its value is decoded or any ``dec_hook`` is called for
+it. The decoder reports the first error it detects while reading the message
+from start to end, so:
+
+- a syntax error, type error, or ``dec_hook`` error in an earlier member
+  (including a repeated name nested inside an earlier member's value) is
+  reported instead of a later repeated name;
+- a repeated name is reported instead of any error in its own value or later
+  in the message, and instead of errors found when an object ends (missing
+  required fields, length constraints, ``__post_init__``);
+- this holds for objects of any width.
+
+The rule is the same for ``dict``, ``TypedDict``, `msgspec.Struct`,
+dataclasses, attrs types and `msgspec.Raw`. One case reads members out of
+order: when decoding a tagged union of ``Struct`` types whose tag member is not
+first in the object, the decoder first scans the members before the tag to
+find it. That scan checks member names (including those inside the scanned
+values) but not value types, so a repeated name before the tag is reported
+instead of a type error in an earlier member.
+
+Each member name is copied as it is read, so a later change to a writable
+input buffer (for example by a ``dec_hook``) can't alter a name that has
+already been recorded. This is not a snapshot of the input: bytes are read as
+they are when the decoder reaches them, and a tagged union whose tag isn't the
+first member reads the members before the tag a second time. Names are
+tracked in a hash table keyed with Python's per-process randomized hash (the
+one used for ``bytes``, see :envvar:`PYTHONHASHSEED`). If an object's names
+collide unusually often, its tracking switches to a balanced tree, which bounds
+the work for adversarial input at :math:`O(n \log n)` name comparisons for an
+object with :math:`n` members. Tracking keeps a copy of the names of every
+object currently being decoded. An object's lookup table is freed when the
+object ends, while the name storage is reused for later objects and freed when
+the decode call returns (for ``decode_lines``, after the last line), so it
+stays at the size needed by the largest set of objects open at the same time.
+With the option disabled (the default) decoding is unchanged.
+
 
 .. _typed-decoding:
 

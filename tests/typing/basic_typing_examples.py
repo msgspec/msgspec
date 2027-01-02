@@ -1024,6 +1024,18 @@ def check_json_decode_strict() -> None:
     assert_type(out, list[int])
 
 
+def check_json_Decoder_forbid_duplicate_keys() -> None:
+    dec = msgspec.json.Decoder(list[int], forbid_duplicate_keys=True)
+    assert_type(dec.forbid_duplicate_keys, bool)
+
+
+def check_json_decode_forbid_duplicate_keys() -> None:
+    out = msgspec.json.decode(b"[1, 2]", type=list[int], forbid_duplicate_keys=True)
+    assert_type(out, list[int])
+    out2 = msgspec.json.decode(b"{}", forbid_duplicate_keys=False)
+    assert_type(out2, Any)
+
+
 def check_json_format() -> None:
     assert_type(msgspec.json.format(b"test"), bytes)
     assert_type(msgspec.json.format(b"test", indent=4), bytes)

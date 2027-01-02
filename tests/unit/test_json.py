@@ -3639,3 +3639,1215 @@ class TestFormat:
     @pytest.mark.parametrize("indent", [sys.maxsize, -sys.maxsize - 1])
     def test_format_extreme_indent_empty_containers(self, msg, indent):
         assert msgspec.json.format(msg, indent=indent) == msg
+
+
+class DupInner(msgspec.Struct):
+    a: int
+
+
+class DupOuter(msgspec.Struct):
+    inner: DupInner
+    items: list[DupInner] = []
+
+
+class DupKey:
+    """A dict key type decoded by a ``dec_hook``. Instances only compare equal
+    by identity, and can't be converted to ``str``."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __str__(self):
+        raise RuntimeError("DupKey can't be converted to str")
+
+    __repr__ = __str__
+
+
+class DupValue:
+    def __init__(self, value):
+        self.value = value
+
+
+class DupColor(enum.Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class DupNum(enum.IntEnum):
+    ONE = 1
+    TWO = 2
+
+
+class DupPS(msgspec.Struct):
+    a: int = 0
+    b: Any = None
+    c: Union[DupValue, None] = None
+
+
+class DupPTD(TypedDict, total=False):
+    a: int
+    b: Any
+    c: Union[DupValue, None]
+
+
+@dataclass
+class DupPDC:
+    a: int = 0
+    b: Any = None
+    c: Union[DupValue, None] = None
+
+
+class DupNT(NamedTuple):
+    a: int
+    b: Any
+
+
+class DupWide(msgspec.Struct):
+    count: int = 0
+    other: int = 0
+
+
+class DupWideTD(TypedDict, total=False):
+    count: int
+    other: int
+
+
+@dataclass
+class DupWideDC:
+    count: int = 0
+    other: int = 0
+
+
+class DupTagA(msgspec.Struct, tag=True):
+    x: int = 0
+
+
+class DupTagB(msgspec.Struct, tag=True):
+    y: int = 0
+
+
+DupTagged = Union[DupTagA, DupTagB]
+
+
+class DupIntTagA(msgspec.Struct, tag=1, tag_field="kind"):
+    x: int = 0
+
+
+class DupIntTagB(msgspec.Struct, tag=2, tag_field="kind"):
+    y: int = 0
+
+
+class DupArrA(msgspec.Struct, tag=True, array_like=True):
+    x: int
+
+
+class DupArrB(msgspec.Struct, tag=True, array_like=True):
+    y: int
+
+
+class DupGcOmit(msgspec.Struct, rename="camel", gc=False, omit_defaults=True):
+    field_one: int = 0
+    field_two: list[int] = []
+
+
+def dup_message(key, path=None):
+    suffix = "" if path is None else f" - at `{path}`"
+    return f"Object contains duplicate key `{key}`{suffix}"
+
+
+def dup_attrs_class():
+    attrs = pytest.importorskip("attrs")
+
+    @attrs.define
+    class DupPA:
+        a: int = 0
+        b: Any = None
+        c: Union[DupValue, None] = None
+
+    return DupPA
+
+
+def dup_dec_hook(typ, obj):
+    if typ is DupKey:
+        return DupKey(obj)
+    if typ is DupValue:
+        return DupValue(obj)
+    raise NotImplementedError
+
+
+@pytest.fixture
+def constant_hash():
+    """Give every member name the same hash, forcing worst-case collisions"""
+    set_hash = msgspec._core._testing_dupkeys_constant_hash
+    previous = set_hash(True)
+    try:
+        yield
+    finally:
+        set_hash(previous)
+
+
+class TestForbidDuplicateKeys:
+    """Tests for ``forbid_duplicate_keys=True``"""
+
+    @staticmethod
+    def decode(msg, type=Any, *, use_function=False, forbid=True, **kwargs):
+        if use_function:
+            return msgspec.json.decode(
+                msg, type=type, forbid_duplicate_keys=forbid, **kwargs
+            )
+        return msgspec.json.Decoder(
+            type, forbid_duplicate_keys=forbid, **kwargs
+        ).decode(msg)
+
+    @classmethod
+    def error(cls, msg, type=Any, **kwargs):
+        """The error message from both entry points (which must agree)"""
+        out = []
+        for use_function in [False, True]:
+            with pytest.raises(msgspec.DecodeError) as rec:
+                cls.decode(msg, type, use_function=use_function, **kwargs)
+            out.append((rec.type, str(rec.value)))
+        assert out[0] == out[1]
+        return out[0]
+
+    @classmethod
+    def check_dup(cls, msg, type=Any, key="a", path=None, **kwargs):
+        """Assert both entry points reject `msg` with exactly the duplicate
+        key error for `key` (at `path`)"""
+        typ, text = cls.error(msg, type, **kwargs)
+        assert typ is msgspec.ValidationError
+        assert text == dup_message(key, path)
+
+    # ---- options ----
+
+    def test_decoder_attribute(self):
+        assert msgspec.json.Decoder().forbid_duplicate_keys is False
+        dec = msgspec.json.Decoder(forbid_duplicate_keys=True)
+        assert dec.forbid_duplicate_keys is True
+        with pytest.raises(AttributeError):
+            dec.forbid_duplicate_keys = False
+
+    def test_option_truthiness(self):
+        msg = b'{"a": 1, "a": 2}'
+        with pytest.raises(msgspec.ValidationError):
+            msgspec.json.decode(msg, forbid_duplicate_keys=1)
+        with pytest.raises(msgspec.ValidationError):
+            msgspec.json.Decoder(forbid_duplicate_keys=[0]).decode(msg)
+        assert msgspec.json.decode(msg, forbid_duplicate_keys=0) == {"a": 2}
+        assert msgspec.json.Decoder(forbid_duplicate_keys="").decode(msg) == {"a": 2}
+
+    def test_option_truth_conversion_error(self):
+        class Bad:
+            def __bool__(self):
+                raise ZeroDivisionError("bad bool")
+
+        with pytest.raises(ZeroDivisionError, match="bad bool"):
+            msgspec.json.decode(b"{}", forbid_duplicate_keys=Bad())
+        with pytest.raises(ZeroDivisionError, match="bad bool"):
+            msgspec.json.Decoder(forbid_duplicate_keys=Bad())
+
+    def test_option_must_be_keyword(self):
+        with pytest.raises(TypeError):
+            msgspec.json.Decoder(Any, True, None, None, True)
+
+    def test_function_extra_keyword_still_rejected(self):
+        with pytest.raises(TypeError, match="Extra keyword arguments"):
+            msgspec.json.decode(b"{}", forbid_duplicate_keys=True, bad=1)
+        with pytest.raises(TypeError, match="Extra keyword arguments"):
+            msgspec.json.decode(b"{}", type=Any, strict=True, dec_hook=None, bad=1)
+
+    # ---- option off ----
+
+    @pytest.mark.parametrize("use_function", [False, True])
+    def test_off_keeps_last_wins(self, use_function):
+        class S(msgspec.Struct):
+            a: int
+
+        class TD(TypedDict):
+            a: int
+
+        @dataclass
+        class DC:
+            a: int
+
+        msg = b'{"a": 1, "x": 1, "a": 2, "x": 2}'
+        for typ, expected in [
+            (Any, {"a": 2, "x": 2}),
+            (dict[str, int], {"a": 2, "x": 2}),
+            (S, S(2)),
+            (TD, {"a": 2}),
+            (DC, DC(2)),
+        ]:
+            res = self.decode(msg, typ, use_function=use_function, forbid=False)
+            assert res == expected
+
+    def test_off_nested_ignored_duplicates_accepted(self):
+        class S(msgspec.Struct):
+            count: int
+
+        msg = b'{"count": 1, "x": {"a": 1, "a": 2}, "x": [{"b": 1, "b": 2}]}'
+        assert self.decode(msg, S, forbid=False) == S(1)
+        assert msgspec.json.decode(msg, type=S) == S(1)
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "typ",
+        [Any, dict[str, int], dict[int, int], DupPS, DupPTD, DupPDC, msgspec.Raw],
+    )
+    def test_off_matches_default(self, typ, strict):
+        """Explicitly passing False is the same as the default, through every
+        entry point, buffer type and strict mode."""
+        msgs = [
+            b'{"a": 1, "a": 2}',
+            b'{"1": 1, "1": "x"}',
+            b'{"a": 1, "b": {"c": 1, "c": 2}, "\\u0061": 3}',
+            b'{"a" 1}',
+            b'{"a": 1,}',
+            b"[1, 2]",
+        ]
+
+        def run(func, arg):
+            try:
+                res = func(arg)
+                if isinstance(res, msgspec.Raw):
+                    res = bytes(res)
+                return ("ok", res)
+            except Exception as exc:
+                return ("err", type(exc), str(exc))
+
+        default = msgspec.json.Decoder(typ, strict=strict, dec_hook=dup_dec_hook)
+        off = msgspec.json.Decoder(
+            typ, strict=strict, dec_hook=dup_dec_hook, forbid_duplicate_keys=False
+        )
+        for msg in msgs:
+            for arg in [msg, bytearray(msg), memoryview(msg), msg.decode()]:
+                assert run(default.decode, arg) == run(off.decode, arg)
+                assert run(
+                    lambda b: msgspec.json.decode(
+                        b, type=typ, strict=strict, dec_hook=dup_dec_hook
+                    ),
+                    arg,
+                ) == run(
+                    lambda b: msgspec.json.decode(
+                        b,
+                        type=typ,
+                        strict=strict,
+                        dec_hook=dup_dec_hook,
+                        forbid_duplicate_keys=False,
+                    ),
+                    arg,
+                )
+            lines = msg + b"\n" + msg + b"\n"
+            for arg in [lines, bytearray(lines), memoryview(lines), lines.decode()]:
+                assert run(default.decode_lines, arg) == run(off.decode_lines, arg)
+
+    # ---- untyped / dict ----
+
+    def test_untyped_root(self):
+        self.check_dup(b'{"a": 1, "b": 2, "a": 3}')
+
+    def test_untyped_ok(self):
+        msg = b'{"a": 1, "b": {"a": 2, "b": 3}, "c": [{"a": 1}, {"a": 2}]}'
+        assert self.decode(msg) == msgspec.json.decode(msg)
+        assert self.decode(b"{}") == {}
+        assert self.decode(b'{"": 1, "a": 2}') == {"": 1, "a": 2}
+
+    def test_untyped_nested(self):
+        self.check_dup(b'{"x": {"y": {"a": 1, "a": 2}}}', path="$[...][...]")
+
+    def test_untyped_array_of_objects(self):
+        self.check_dup(b'[{"a": 1}, {"b": 1}, {"a": 1, "a": 2}]', path="$[2]")
+
+    def test_empty_name(self):
+        self.check_dup(b'{"": 1, "": 2}', key="")
+        self.check_dup(b'{"": 1, "b": {"": 1, "": 2}}', DupWide, key="", path="$['b']")
+
+    def test_sibling_objects_with_same_keys_accepted(self):
+        msg = b'[{"a": 1, "b": 2}, {"a": 3, "b": 4}]'
+        assert self.decode(msg) == [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+
+    @pytest.mark.parametrize("n", [1, 7, 8, 9, 10, 16, 17, 33, 1000])
+    def test_inline_to_table_transition(self, n):
+        """Objects of every size around the inline -> table promotion, with a
+        repeat of every earlier name, in plain and escaped spellings."""
+        names = [f"k{i}" for i in range(n)]
+        obj = {k: i for i, k in enumerate(names)}
+        msg = msgspec.json.encode(obj)
+        assert self.decode(msg) == obj
+        assert self.decode(msg, DupWide) == DupWide()
+        for i in sorted({0, n // 2, n - 1}):
+            self.check_dup(msg[:-1] + b',"k%d":0}' % i, key=f"k{i}")
+            esc = "".join(f"\\u{ord(ch):04x}" for ch in f"k{i}")
+            self.check_dup(msg[:-1] + f',"{esc}":0}}'.encode(), DupWide, key=f"k{i}")
+
+    @pytest.mark.parametrize(
+        "msg, key",
+        [
+            (b'{"a": 1, "\\u0061": 2}', "a"),
+            (b'{"\\u0061": 1, "a": 2}', "a"),
+            (b'{"\\u0061": 1, "\\u0061": 2}', "a"),
+            (b'{"a\\"b": 1, "a\\u0022b": 2}', 'a"b'),
+            (b'{"\\/": 1, "/": 2}', "/"),
+            # non-ascii: escaped vs raw utf-8
+            ('{"é": 1, "\\u00e9": 2}'.encode(), "é"),
+            # surrogate pairs vs raw 4 byte utf-8
+            ('{"\U0001f600": 1, "\\ud83d\\ude00": 2}'.encode(), "\U0001f600"),
+            ('{"\\ud83d\\ude00": 1, "\\uD83D\\uDE00": 2}'.encode(), "\U0001f600"),
+        ],
+    )
+    @pytest.mark.parametrize("typ", [Any, dict[str, int], DupWide, msgspec.Raw])
+    def test_escaped_spellings(self, msg, key, typ):
+        self.check_dup(msg, typ, key=key)
+
+    def test_different_keys_with_escapes_accepted(self):
+        msg = '{"a": 1, "\\u0062": 2, "\\u00e9": 3, "è": 4, "\\ud83d\\ude00": 5}'
+        assert self.decode(msg.encode()) == {
+            "a": 1,
+            "b": 2,
+            "é": 3,
+            "è": 4,
+            "\U0001f600": 5,
+        }
+
+    def test_typed_dict_nested_values(self):
+        self.check_dup(
+            b'{"x": [{"a": 1, "a": 2}]}', dict[str, list[dict]], path="$[...][0]"
+        )
+
+    def test_decode_lines(self):
+        dec = msgspec.json.Decoder(forbid_duplicate_keys=True)
+        assert dec.decode_lines(b'{"a": 1}\n{"a": 2}\n') == [{"a": 1}, {"a": 2}]
+        with pytest.raises(msgspec.ValidationError) as rec:
+            dec.decode_lines(b'{"a": 1}\n{"a": 1, "a": 2}\n')
+        assert str(rec.value) == dup_message("a", "$[1]")
+
+    # ---- typed dict keys: names are compared before conversion ----
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "typ, msg, expected",
+        [
+            # distinct names that convert to equal keys are not duplicates
+            (dict[int, int], b'{"0": 1, "-0": 2}', {0: 2}),
+            (dict[float, int], b'{"1": 1, "1.0": 2}', {1.0: 2}),
+            (dict[float, int], b'{"0": 1, "-0.0": 2}', {0.0: 2}),
+            (dict[Decimal, int], b'{"1.0": 1, "1.00": 2}', {Decimal("1.0"): 2}),
+            (
+                dict[uuid.UUID, int],
+                b'{"9b4a6bd5-6e36-4e5c-8ee1-37c3a1cbf2ad": 1, '
+                b'"9B4A6BD5-6E36-4E5C-8EE1-37C3A1CBF2AD": 2}',
+                {uuid.UUID("9b4a6bd5-6e36-4e5c-8ee1-37c3a1cbf2ad"): 2},
+            ),
+            (
+                dict[datetime.datetime, int],
+                b'{"2020-01-01T00:00:00Z": 1, "2020-01-01T00:00:00+00:00": 2}',
+                {datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc): 2},
+            ),
+            (
+                dict[datetime.timedelta, int],
+                b'{"PT1S": 1, "PT1.0S": 2}',
+                {datetime.timedelta(seconds=1): 2},
+            ),
+        ],
+    )
+    def test_typed_keys_distinct_names_not_duplicates(self, typ, msg, expected, strict):
+        for use_function in [False, True]:
+            res = self.decode(msg, typ, use_function=use_function, strict=strict)
+            assert res == expected
+
+    @pytest.mark.parametrize(
+        "typ, msg, expected",
+        [
+            (dict[float, int], b'{"1": 1, "1.0": 2}', {1.0: 2}),
+            (dict[datetime.datetime, int], b'{"0": 1, "0.0": 2}', None),
+            (dict[datetime.timedelta, int], b'{"1": 1, "1.0": 2}', None),
+            (dict[int, int], b'{"1": 1, "1.0": 2}', {1: 2}),
+        ],
+    )
+    def test_lax_key_coercion_distinct_names_not_duplicates(self, typ, msg, expected):
+        res = self.decode(msg, typ, strict=False)
+        assert len(res) == 1
+        if expected is not None:
+            assert res == expected
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "typ, name",
+        [
+            (dict[str, int], "a"),
+            (dict[int, int], "1"),
+            (dict[float, int], "NaN"),
+            (dict[float, int], "1.5"),
+            (dict[Decimal, int], "NaN"),
+            (dict[uuid.UUID, int], "9b4a6bd5-6e36-4e5c-8ee1-37c3a1cbf2ad"),
+            (dict[DupColor, int], "red"),
+            (dict[DupNum, int], "1"),
+            (dict[Literal["x", "y"], int], "x"),
+            (dict[Literal[1, 2], int], "2"),
+            (dict[bytes, int], "AQI="),
+            (dict[memoryview, int], "AQI="),
+            (dict[datetime.datetime, int], "2020-01-01T00:00:00Z"),
+            (dict[datetime.date, int], "2020-01-01"),
+            (dict[datetime.time, int], "12:00:00"),
+            (dict[datetime.timedelta, int], "PT1S"),
+            (dict[DupKey, int], "k"),
+        ],
+    )
+    def test_typed_keys_equal_names_are_duplicates(self, typ, name, strict):
+        """Equal names are refused even when the converted keys compare
+        unequal (NaN, keys equal only by identity), and the error names the
+        JSON member, never the converted key."""
+        msg = f'{{"{name}": 1, "{name}": 2}}'.encode()
+        self.check_dup(msg, typ, key=name, strict=strict, dec_hook=dup_dec_hook)
+        esc = "".join(f"\\u{ord(ch):04x}" for ch in name)
+        msg = f'{{"{name}": 1, "{esc}": 2}}'.encode()
+        self.check_dup(msg, typ, key=name, strict=strict, dec_hook=dup_dec_hook)
+
+    def test_nonreflexive_keys_accepted_when_distinct(self):
+        res = self.decode(b'{"NaN": 1, "nan": 2}', dict[float, int])
+        assert len(res) == 2
+        res = self.decode(b'{"NaN": 1, "nan": 2}', dict[Decimal, int])
+        assert len(res) == 2
+        # distinct names, equal keys
+        res = self.decode(b'{"Infinity": 1, "inf": 2}', dict[Decimal, int])
+        assert res == {Decimal("Infinity"): 2}
+
+    def test_custom_keys(self):
+        res = self.decode(b'{"a": 1, "b": 2}', dict[DupKey, int], dec_hook=dup_dec_hook)
+        assert sorted(k.name for k in res) == ["a", "b"]
+
+    def test_dec_hook_not_called_for_repeated_key(self):
+        calls = []
+
+        def dec_hook(typ, obj):
+            calls.append(obj)
+            return DupKey(obj)
+
+        for use_function in [False, True]:
+            del calls[:]
+            with pytest.raises(msgspec.ValidationError) as rec:
+                self.decode(
+                    b'{"a": 1, "b": 2, "a": 3}',
+                    dict[DupKey, int],
+                    use_function=use_function,
+                    dec_hook=dec_hook,
+                )
+            assert str(rec.value) == dup_message("a")
+            assert calls == ["a", "b"]
+
+    def test_typed_key_conversion_error_before_repeat_wins(self):
+        typ, text = self.error(b'{"x": 1, "x": 2}', dict[int, int])
+        assert typ is msgspec.ValidationError
+        assert text.startswith("Expected `int`")
+
+    @pytest.mark.skipif(
+        not hasattr(__import__("builtins"), "frozendict"),
+        reason="frozendict requires Python 3.15",
+    )
+    def test_frozendict(self):
+        frozendict = __import__("builtins").frozendict
+        typ = frozendict[str, int]
+        assert self.decode(b'{"a": 1, "b": 2}', typ) == frozendict(a=1, b=2)
+        self.check_dup(b'{"a": 1, "\\u0061": 2}', typ)
+        assert self.decode(b'{"0": 1, "-0": 2}', frozendict[int, int]) == {0: 2}
+
+    # ---- Struct ----
+
+    def test_struct_known_field(self):
+        class S(msgspec.Struct):
+            a: int
+            b: int = 0
+
+        assert self.decode(b'{"b": 2, "a": 1}', S) == S(1, 2)
+        self.check_dup(b'{"a": 1, "b": 2, "a": 3}', S)
+        self.check_dup(b'{"a": 1, "\\u0061": 3}', S)
+        self.check_dup(b'{"a": 1, "a": null}', S)
+
+    def test_struct_renamed_field(self):
+        class S(msgspec.Struct, rename="camel"):
+            field_one: int
+
+        assert self.decode(b'{"fieldOne": 1, "field_one": 2}', S) == S(1)
+        self.check_dup(b'{"fieldOne": 1, "fieldOne": 2}', S, key="fieldOne")
+
+    def test_struct_gc_false_omit_defaults(self):
+        assert self.decode(b"{}", DupGcOmit) == DupGcOmit()
+        assert self.decode(b'{"fieldTwo": [1]}', DupGcOmit) == DupGcOmit(0, [1])
+        self.check_dup(b'{"fieldOne": 1, "fieldOne": 2}', DupGcOmit, key="fieldOne")
+        self.check_dup(
+            b'{"fieldTwo": [], "fieldOne": 1, "fieldTwo": []}',
+            DupGcOmit,
+            key="fieldTwo",
+        )
+
+    def test_struct_ignored_keys(self):
+        class S(msgspec.Struct):
+            count: int
+
+        assert self.decode(b'{"count": 1, "x": 1, "y": 2}', S) == S(1)
+        self.check_dup(b'{"count": 1, "x": 1, "x": 2}', S, key="x")
+        self.check_dup(b'{"x": 1, "count": 1, "\\u0078": 2}', S, key="x")
+        self.check_dup(
+            '{"count": 1, "\U0001f600": 1, "\\ud83d\\ude00": 2}'.encode(),
+            S,
+            key="\U0001f600",
+        )
+
+    def test_struct_ignored_nested_values_checked(self):
+        class S(msgspec.Struct):
+            count: int
+
+        self.check_dup(b'{"count": 1, "x": {"a": 1, "a": 2}}', S, path="$['x']")
+        self.check_dup(
+            b'{"count": 1, "x": {"y": [0, {"z": {"a": 1, "a": 2}}]}}',
+            S,
+            path="$['x']['y'][1]['z']",
+        )
+        self.check_dup(
+            b'{"count": 1, "x\\u00e9": [{"a": 1, "a": 2}]}', S, path="$['xé'][0]"
+        )
+        # Sibling skipped objects with the same keys are fine
+        msg = b'{"count": 1, "x": [{"a": 1, "b": 2}, {"a": 1, "b": 2}], "y": {"a": {}}}'
+        assert self.decode(msg, S) == S(1)
+
+    def test_struct_nested(self):
+        Inner, Outer = DupInner, DupOuter
+        assert self.decode(
+            b'{"inner": {"a": 1}, "items": [{"a": 1}, {"a": 2}]}', Outer
+        ) == Outer(Inner(1), [Inner(1), Inner(2)])
+        self.check_dup(b'{"inner": {"a": 1, "a": 2}}', Outer, path="$.inner")
+        self.check_dup(
+            b'{"inner": {"a": 1}, "items": [{"a": 1}, {"a": 1, "a": 2}]}',
+            Outer,
+            path="$.items[1]",
+        )
+
+    def test_struct_forbid_unknown_fields_takes_precedence(self):
+        class S(msgspec.Struct, forbid_unknown_fields=True):
+            a: int
+
+        typ, text = self.error(b'{"a": 1, "x": 1, "x": 2}', S)
+        assert text == "Object contains unknown field `x`"
+
+    def test_struct_tag_field(self):
+        class S(msgspec.Struct, tag=True):
+            a: int
+
+        assert self.decode(b'{"type": "S", "a": 1}', S) == S(1)
+        self.check_dup(b'{"type": "S", "a": 1, "type": "S"}', S, key="type")
+        self.check_dup(b'{"a": 1, "type": "S", "type": "S"}', S, key="type")
+        self.check_dup(b'{"type": "S", "\\u0074ype": "S"}', S, key="type")
+        # A conflicting later tag value is a duplicate first
+        self.check_dup(b'{"type": "S", "type": "T"}', S, key="type")
+
+    def test_struct_array_like_trailing_values_checked(self):
+        class S(msgspec.Struct, array_like=True):
+            a: int
+
+        assert self.decode(b'[1, {"x": 1}]', S) == S(1)
+        self.check_dup(b'[1, 2, {"x": 1, "x": 2}]', S, key="x", path="$[2]")
+        self.check_dup(
+            b'[1, [{"y": {"x": 1, "x": 2}}]]', S, key="x", path="$[1][0]['y']"
+        )
+
+    # ---- Struct unions (tag lookup may rewind and rescan) ----
+
+    def test_struct_union(self):
+        typ = Union[DupTagA, DupTagB]
+        assert self.decode(b'{"type": "DupTagA", "x": 1}', typ) == DupTagA(1)
+        assert self.decode(b'{"x": 1, "type": "DupTagA"}', typ) == DupTagA(1)
+        assert self.decode(b'{"y": 1, "z": 2, "type": "DupTagB"}', typ) == DupTagB(1)
+        # tag first
+        self.check_dup(b'{"type": "DupTagA", "x": 1, "x": 2}', typ, key="x")
+        self.check_dup(
+            b'{"type": "DupTagA", "x": 1, "type": "DupTagA"}', typ, key="type"
+        )
+        self.check_dup(b'{"type": "DupTagA", "x": 1, "q": 1, "q": 2}', typ, key="q")
+        # A conflicting later discriminator is a duplicate
+        self.check_dup(b'{"type": "DupTagA", "type": "DupTagB"}', typ, key="type")
+        # tag not first (rewind)
+        self.check_dup(b'{"x": 1, "x": 2, "type": "DupTagA"}', typ, key="x")
+        self.check_dup(b'{"x": 1, "type": "DupTagA", "x": 2}', typ, key="x")
+        self.check_dup(
+            b'{"x": 1, "type": "DupTagA", "type": "DupTagA"}', typ, key="type"
+        )
+        self.check_dup(b'{"q": 1, "q": 2, "x": 1, "type": "DupTagA"}', typ, key="q")
+        self.check_dup(
+            b'{"q": {"a": 1, "a": 2}, "x": 1, "type": "DupTagA"}',
+            typ,
+            path="$['q']",
+        )
+
+    def test_struct_union_scan_checks_before_tag_errors(self):
+        """The scan for the tag checks names like the decoding pass, so a
+        repeat before a missing or invalid tag is reported first"""
+        typ = Union[DupTagA, DupTagB]
+        self.check_dup(b'{"x": 1, "x": 2}', typ, key="x")
+        self.check_dup(b'{"x": 1, "x": 2, "type": "Bad"}', typ, key="x")
+        self.check_dup(b'{"q": {"a": 1, "a": 2}, "type": "Bad"}', typ, path="$['q']")
+        self.check_dup(b'{"q": [{"a": 1, "a": 2}], "type": 1}', typ, path="$['q'][0]")
+        # wrong-typed tag values are skipped with checking before the type error
+        self.check_dup(b'{"type": {"a": 1, "a": 2}}', typ, path="$.type")
+        # Without repeats, the tag errors are unchanged
+        typ_, text = self.error(b'{"x": 1}', typ)
+        assert text == "Object missing required field `type`"
+        typ_, text = self.error(b'{"x": 1, "type": "Bad"}', typ)
+        assert text == "Invalid value 'Bad' - at `$.type`"
+
+    def test_struct_union_scan_precedence(self):
+        """Documented exception: when the tag isn't first, the scan for it
+        reports a repeated name before the tag ahead of a type error in an
+        earlier member, which is only found by the decoding pass."""
+        typ = Union[DupTagA, DupTagB]
+        self.check_dup(b'{"x": "bad", "q": 1, "q": 2, "type": "DupTagA"}', typ, key="q")
+        # With the tag first there is no scan, members are decoded in order
+        typ_, text = self.error(b'{"type": "DupTagA", "x": "bad", "q": 1, "q": 2}', typ)
+        assert text == "Expected `int`, got `str` - at `$.x`"
+
+    def test_int_tag_union(self):
+        typ = Union[DupIntTagA, DupIntTagB]
+        assert self.decode(b'{"kind": 1, "x": 2}', typ) == DupIntTagA(2)
+        assert self.decode(b'{"x": 2, "kind": 1}', typ) == DupIntTagA(2)
+        self.check_dup(b'{"kind": 1, "kind": 1}', typ, key="kind")
+        self.check_dup(b'{"kind": 1, "x": 1, "kind": 2}', typ, key="kind")
+        self.check_dup(b'{"x": 1, "kind": 1, "kind": 2}', typ, key="kind")
+        self.check_dup(b'{"kind": {"a": 1, "a": 2}}', typ, path="$.kind")
+
+    def test_tagged_array_union_trailing_objects(self):
+        typ = Union[DupArrA, DupArrB]
+        assert self.decode(b'["DupArrA", 1, {"q": 1}]', typ) == DupArrA(1)
+        self.check_dup(b'["DupArrA", 1, {"q": 1, "q": 2}]', typ, key="q", path="$[2]")
+        self.check_dup(
+            b'["DupArrB", 1, 2, [{"q": 1, "q": 2}]]', typ, key="q", path="$[3][0]"
+        )
+
+    # ---- TypedDict ----
+
+    def test_typeddict(self):
+        class TD(TypedDict, total=False):
+            a: int
+            b: int
+
+        assert self.decode(b'{"a": 1, "b": 2, "c": 3}', TD) == {"a": 1, "b": 2}
+        self.check_dup(b'{"a": 1, "a": 2}', TD)
+        self.check_dup(b'{"a": 1, "\\u0061": 2}', TD)
+        self.check_dup(b'{"a": 1, "c": 1, "c": 2}', TD, key="c")
+        self.check_dup(b'{"a": 1, "c": {"d": 1, "d": 2}}', TD, key="d", path="$['c']")
+
+    def test_typeddict_required(self):
+        class TD(TypedDict):
+            a: int
+            b: int
+
+        self.check_dup(b'{"a": 1, "a": 2, "b": 1}', TD)
+        # The repeat is found before the missing required field
+        self.check_dup(b'{"a": 1, "a": 2}', TD)
+
+    # ---- dataclass / attrs ----
+
+    def test_dataclass(self):
+        @dataclass
+        class DC:
+            a: int
+            b: int = 0
+
+        assert self.decode(b'{"b": 2, "a": 1, "c": 3}', DC) == DC(1, 2)
+        self.check_dup(b'{"a": 1, "a": 2}', DC)
+        self.check_dup(b'{"b": 1, "a": 1, "b": 2}', DC, key="b")
+        self.check_dup(b'{"a": 1, "\\u0061": 2}', DC)
+        self.check_dup(b'{"a": 1, "c": 1, "c": 2}', DC, key="c")
+        self.check_dup(
+            b'{"a": 1, "c": [{"d": 1, "d": 2}]}', DC, key="d", path="$['c'][0]"
+        )
+
+    def test_dataclass_post_init_not_called(self):
+        calls = []
+
+        @dataclass
+        class DC:
+            a: int = 0
+
+            def __post_init__(self):
+                calls.append(self.a)
+
+        with pytest.raises(msgspec.ValidationError):
+            self.decode(b'{"a": 1, "a": 2}', DC)
+        assert calls == []
+
+    def test_dataclass_many_fields(self):
+        fields = [f"f{i}" for i in range(300)]
+        DC = dataclasses_make(fields)
+        obj = {f: i for i, f in enumerate(fields)}
+        msg = msgspec.json.encode(obj)
+        assert self.decode(msg, DC) == DC(**obj)
+        self.check_dup(msg[:-1] + b', "f299": 1}', DC, key="f299")
+        self.check_dup(msg[:-1] + b', "f0": 1}', DC, key="f0")
+
+    def test_attrs(self):
+        A = dup_attrs_class()
+        assert self.decode(b'{"b": 2, "a": 1}', A) == A(1, 2)
+        self.check_dup(b'{"a": 1, "b": 2, "a": 3}', A)
+        self.check_dup(b'{"a": 1, "x": 1, "x": 2}', A, key="x")
+        self.check_dup(b'{"a": 1, "d": {"e": 1, "e": 2}}', A, key="e", path="$['d']")
+
+    # ---- NamedTuple ----
+
+    def test_namedtuple(self):
+        assert self.decode(b'[1, {"x": 1}]', DupNT) == DupNT(1, {"x": 1})
+        self.check_dup(b'[1, {"x": 1, "x": 2}]', DupNT, key="x", path="$[1]")
+        # Object input is rejected with the usual type error
+        typ, text = self.error(b'{"a": 1, "a": 2}', DupNT)
+        assert text == "Expected `array`, got `object`"
+
+    # ---- Raw and custom values ----
+
+    def test_raw_values_checked(self):
+        class S(msgspec.Struct):
+            raw: msgspec.Raw
+
+        assert bytes(self.decode(b'{"raw": {"a": 1}}', S).raw) == b'{"a": 1}'
+        self.check_dup(b'{"raw": {"a": 1, "a": 2}}', S, path="$.raw")
+        self.check_dup(
+            b'{"raw": [{"a": {"b": 1, "b": 2}}]}', S, key="b", path="$.raw[0]['a']"
+        )
+        self.check_dup(b'{"a": 1, "a": 2}', msgspec.Raw)
+        self.check_dup(
+            b'{"x": {"a": 1, "a": 2}}', dict[str, msgspec.Raw], path="$[...]"
+        )
+
+    def test_dec_hook_custom_type(self):
+        def dec_hook(typ, obj):
+            return typ(obj)
+
+        dec = msgspec.json.Decoder(
+            DupValue, dec_hook=dec_hook, forbid_duplicate_keys=True
+        )
+        assert dec.decode(b'{"a": 1}').value == {"a": 1}
+        with pytest.raises(msgspec.ValidationError) as rec:
+            dec.decode(b'{"a": 1, "a": 2}')
+        assert str(rec.value) == dup_message("a")
+
+    def test_wrong_type_error_unchanged(self):
+        with pytest.raises(
+            msgspec.ValidationError, match="Expected `int`, got `object`"
+        ):
+            self.decode(b'{"a": 1}', int)
+
+    # ---- error precedence ----
+
+    def precedence_types(self):
+        return [
+            (dict[str, Union[int, dict]], "$[...]"),
+            (DupPS, "$.a"),
+            (DupPTD, "$.a"),
+            (DupPDC, "$.a"),
+            (dup_attrs_class(), "$.a"),
+        ]
+
+    def test_precedence_repeat_before_its_value(self):
+        """A repeated name is refused before its ':' and value are read"""
+        for typ, _ in self.precedence_types() + [(msgspec.Raw, None)]:
+            for msg in [
+                b'{"a": 1, "a": "wrong type"}',
+                b'{"a": 1, "a" 2}',
+                b'{"a": 1, "a": tru}',
+                b'{"a": 1, "a": {"b": 1, "b": 2}}',
+                b'{"a": 1, "a"',
+            ]:
+                self.check_dup(msg, typ, dec_hook=dup_dec_hook)
+
+    def test_precedence_earlier_errors_win(self):
+        """Errors from earlier members are reported before a later repeat"""
+        for typ, path in self.precedence_types():
+            typ_, text = self.error(
+                b'{"a": "wrong", "a": 1}', typ, dec_hook=dup_dec_hook
+            )
+            assert typ_ is msgspec.ValidationError
+            assert text.startswith("Expected `")
+            assert text.endswith(f" - at `{path}`")
+            # A repeat nested in an earlier member's value
+            self.check_dup(
+                b'{"b": {"c": 1, "c": 2}, "b": 1}',
+                typ,
+                key="c",
+                path=path.replace(".a", ".b"),
+                dec_hook=dup_dec_hook,
+            )
+            # Malformed JSON before the repeat
+            typ_, text = self.error(b'{"a": 1, "b": {"x": 1,}, "a": 2}', typ)
+            assert typ_ is msgspec.DecodeError
+            assert "trailing comma" in text
+
+    def test_precedence_callbacks(self):
+        """dec_hook isn't called for a repeated member's value, or for anything
+        after it"""
+        types = [t for t, _ in self.precedence_types()[1:]] + [dict[str, DupValue]]
+        for typ in types:
+            calls = []
+
+            def dec_hook(t, obj):
+                calls.append(obj)
+                return DupValue(obj)
+
+            with pytest.raises(msgspec.ValidationError) as rec:
+                self.decode(
+                    b'{"c": "first", "c": "second", "b": 1}', typ, dec_hook=dec_hook
+                )
+            assert str(rec.value) == dup_message("c")
+            assert calls == ["first"]
+
+    def test_precedence_object_end_checks(self):
+        class S(msgspec.Struct):
+            required: int
+
+        class TD(TypedDict):
+            required: int
+
+        for typ in [S, TD]:
+            self.check_dup(b'{"x": 1, "x": 2}', typ, key="x")
+        self.check_dup(
+            b'{"a": 1, "a": 2}', Annotated[dict[str, int], msgspec.Meta(max_length=1)]
+        )
+
+    # ---- wide objects ----
+
+    @pytest.mark.parametrize("nkeys", [16383, 16384, 16385, 40000])
+    def test_wide_objects(self, nkeys):
+        keys = ", ".join(f'"k{i}": {i}' for i in range(nkeys))
+        head = f'{{"count": 1, {keys}'
+        assert self.decode((head + "}").encode(), DupWide) == DupWide(1)
+        for dup in [0, 100, nkeys // 2, nkeys - 2, nkeys - 1]:
+            self.check_dup(f'{head}, "k{dup}": 1}}'.encode(), DupWide, key=f"k{dup}")
+        # duplicates only amongst late keys, escaped spelling
+        self.check_dup(f'{head}, "z": 1, "\\u007a": 2}}'.encode(), DupWide, key="z")
+        # nested in a skipped value
+        self.check_dup(
+            f'{{"count": 1, "x": {{{keys}, "k{nkeys - 1}": 0}}}}'.encode(),
+            DupWide,
+            key=f"k{nkeys - 1}",
+            path="$['x']",
+        )
+
+    @pytest.mark.parametrize("nkeys", [100, 16385, 40000])
+    def test_wide_objects_report_first_repeat(self, nkeys):
+        """Repeats are reported when read, whatever the object's width"""
+        keys = ", ".join(f'"k{i}": {i}' for i in range(nkeys))
+        head = f'{{"count": 1, {keys}'
+        # the last name: past 16384 names
+        rep = f"k{nkeys - 1}"
+        # the first repeat in input order wins over a later one
+        self.check_dup(
+            f'{head}, "late": 1, "k{nkeys - 1}": 1, "late": 2}}'.encode(),
+            DupWide,
+            key=f"k{nkeys - 1}",
+        )
+        # ... over a later repeat in a child object
+        self.check_dup(
+            f'{head}, "{rep}": 1, "x": {{"a": 1, "a": 2}}}}'.encode(), DupWide, key=rep
+        )
+        # ... over a later type error
+        self.check_dup(
+            f'{head}, "{rep}": 1, "other": "bad"}}'.encode(), DupWide, key=rep
+        )
+        # ... and over a later syntax error
+        self.check_dup(f'{head}, "{rep}": 1, "other": }}'.encode(), DupWide, key=rep)
+        for typ in [Any, DupPTD, DupPDC, msgspec.Raw]:
+            self.check_dup(
+                f'{head}, "{rep}": 1, "a": "bad", "x": {{"a": 1, "a": 2}}}}'.encode(),
+                typ,
+                key=rep,
+            )
+
+    def test_untyped_huge_object(self):
+        obj = {f"k{i}": i for i in range(20000)}
+        msg = msgspec.json.encode(obj)
+        assert self.decode(msg) == obj
+        self.check_dup(msg[:-1] + b', "k19999": 1}', key="k19999")
+
+    # ---- collision resistance ----
+
+    @pytest.mark.parametrize("nkeys", [9, 100, 3000])
+    @pytest.mark.parametrize("typ", [Any, DupWide, msgspec.Raw])
+    def test_all_hashes_equal(self, constant_hash, typ, nkeys):
+        """With every name hashing the same, tracking falls back to a balanced
+        tree and still finds exactly the repeated names"""
+        fallbacks = msgspec._core._testing_dupkeys_tree_fallbacks()
+        # equal-size names with long common prefixes
+        names = [f"{'p' * 40}{i:06d}" for i in range(nkeys)]
+        body = ", ".join(f'"{k}": 0' for k in names)
+        msg = f"{{{body}}}".encode()
+        res = self.decode(msg, typ)
+        if typ is Any:
+            assert res == dict.fromkeys(names, 0)
+        for i in sorted({0, 1, nkeys // 2, nkeys - 1}):
+            self.check_dup(
+                msg[:-1] + f', "{names[i]}": 1}}'.encode(), typ, key=names[i]
+            )
+        # A name that differs only in its last byte is not a repeat
+        res = self.decode(msg[:-1] + f', "{"p" * 40}x": 1}}'.encode(), typ)
+        if nkeys >= 100:
+            assert msgspec._core._testing_dupkeys_tree_fallbacks() > fallbacks
+
+    def test_all_hashes_equal_nested_and_reused(self, constant_hash):
+        names = [f"n{i}" for i in range(500)]
+        inner = "{" + ", ".join(f'"{k}": [{{"{k}": 1}}]' for k in names) + "}"
+        msg = f'{{"count": 1, "x": {inner}, "y": {inner}}}'.encode()
+        assert self.decode(msg, DupWide) == DupWide(1)
+        dec = msgspec.json.Decoder(DupWide, forbid_duplicate_keys=True)
+        bad = f'{{"count": 1, "x": {inner[:-1]}, "n250": 0}}}}'.encode()
+        for _ in range(3):
+            with pytest.raises(msgspec.ValidationError) as rec:
+                dec.decode(bad)
+            assert str(rec.value) == dup_message("n250", "$['x']")
+            assert dec.decode(msg) == DupWide(1)
+
+    def test_benign_wide_object_uses_hash_table(self):
+        fallbacks = msgspec._core._testing_dupkeys_tree_fallbacks()
+        obj = {f"key-{i}": i for i in range(200_000)}
+        msg = msgspec.json.encode(obj)
+        assert self.decode(msg) == obj
+        assert self.decode(msg, DupWide) == DupWide()
+        assert msgspec._core._testing_dupkeys_tree_fallbacks() == fallbacks
+
+    # ---- storage ----
+
+    @pytest.mark.parametrize(
+        "capacity, required, itemsize, expected",
+        [
+            (0, 1, 16, 16),
+            (16, 17, 16, 32),
+            (16, 100, 16, 100),
+            (0, 0, 1, 16),
+        ],
+    )
+    def test_grow_capacity(self, capacity, required, itemsize, expected):
+        grow = msgspec._core._testing_dupkeys_grow_capacity
+        assert grow(capacity, required, itemsize) == expected
+
+    def test_grow_capacity_checked(self):
+        grow = msgspec._core._testing_dupkeys_grow_capacity
+        max_size = sys.maxsize
+        for itemsize in [1, 8, 16, 24]:
+            max_items = max_size // itemsize
+            # doubling past the limit is capped, never wrapped
+            assert grow(max_items // 2 + 1, max_items // 2 + 2, itemsize) == max_items
+            assert grow(max_items, max_items, itemsize) == max_items
+            if itemsize > 1:
+                with pytest.raises(MemoryError):
+                    grow(max_items, max_items + 1, itemsize)
+                with pytest.raises(MemoryError):
+                    grow(0, max_size, itemsize)
+            with pytest.raises(MemoryError):
+                grow(0, -1, itemsize)
+
+    def test_names_survive_buffer_mutation(self):
+        """Names are copied when read, so a callback mutating a writable input
+        buffer can't change a recorded name"""
+        buf = bytearray(b'{"q": 1, "c": "x", "q": 2}')
+
+        def dec_hook(typ, obj):
+            buf[2] = ord("z")  # '"q"' -> '"z"' for the first member
+            return DupValue(obj)
+
+        for typ in [DupPS, DupPTD, DupPDC]:
+            buf[2] = ord("q")
+            with pytest.raises(msgspec.ValidationError) as rec:
+                msgspec.json.Decoder(
+                    typ, dec_hook=dec_hook, forbid_duplicate_keys=True
+                ).decode(buf)
+            assert str(rec.value) == dup_message("q")
+
+    def test_decoder_reuse_after_error(self):
+        dec = msgspec.json.Decoder(DupWide, forbid_duplicate_keys=True)
+        wide = ", ".join(f'"\\u006b{i}": {i}' for i in range(1000))
+        for _ in range(3):
+            with pytest.raises(msgspec.ValidationError) as rec:
+                dec.decode(f'{{{wide}, "x": {{"\\u0061": 1, "a": 2}}}}'.encode())
+            assert str(rec.value) == dup_message("a", "$['x']")
+            with pytest.raises(msgspec.ValidationError) as rec:
+                dec.decode(f'{{{wide}, "k7": 1}}'.encode())
+            assert str(rec.value) == dup_message("k7")
+            assert dec.decode(f'{{{wide}, "count": 3}}'.encode()) == DupWide(3)
+            assert dec.decode(b'{"a": 1, "b": {"a": 1}}') == DupWide()
+
+    def test_no_leaks_on_errors(self):
+        tracemalloc = pytest.importorskip("tracemalloc")
+        wide = ", ".join(f'"k{i}": {{"x": {i}}}' for i in range(300))
+        cases = [
+            (Any, f'{{{wide}, "k3": 1}}'),
+            (DupWide, f'{{{wide}, "k3": 1}}'),
+            (DupPTD, f'{{{wide}, "k3": 1}}'),
+            (DupPDC, f'{{"a": 1, {wide}, "a": 2}}'),
+            (msgspec.Raw, f'{{"y": [{{{wide}, "k3": 1}}]}}'),
+            (Union[DupTagA, DupTagB], f'{{{wide}, "k3": 1, "type": "DupTagA"}}'),
+            (DupWide, f'{{{wide}, "k3" 1}}'),
+        ]
+        decoders = [
+            (msgspec.json.Decoder(t, forbid_duplicate_keys=True), m.encode())
+            for t, m in cases
+        ]
+
+        def run():
+            for dec, msg in decoders:
+                with pytest.raises(msgspec.DecodeError):
+                    dec.decode(msg)
+
+        run()
+        gc.collect()
+        tracemalloc.start()
+        try:
+            run()
+            gc.collect()
+            before = tracemalloc.get_traced_memory()[0]
+            for _ in range(20):
+                run()
+            gc.collect()
+            after = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        assert after - before < 20_000
+
+    @pytest.mark.parametrize("constant", [False, True])
+    def test_allocation_failures(self, constant):
+        """Every allocation made while decoding with tracking can fail cleanly"""
+        _testcapi = pytest.importorskip("_testcapi")
+        if not hasattr(_testcapi, "set_nomemory"):
+            pytest.skip("requires _testcapi.set_nomemory")
+        set_hash = msgspec._core._testing_dupkeys_constant_hash
+        # enough names to grow the table (and with `constant`, use the tree)
+        wide = ", ".join(f'"\\u006b{i}": [{{"x": {i}}}]' for i in range(150))
+        ok_msg = f'{{"count": 1, {wide}, "y": {{"a": 1}}}}'.encode()
+        bad_msg = f'{{"count": 1, {wide}, "k149": 0}}'.encode()
+        dec = msgspec.json.Decoder(DupWide, forbid_duplicate_keys=True)
+        previous = set_hash(constant)
+        fallbacks = msgspec._core._testing_dupkeys_tree_fallbacks()
+        try:
+            for msg, expected in [(ok_msg, DupWide(1)), (bad_msg, None)]:
+                memory_errors = 0
+                for start in range(1, 2000):
+                    _testcapi.set_nomemory(start, start + 1)
+                    try:
+                        res = dec.decode(msg)
+                        failed = None
+                    except MemoryError:
+                        failed = "memory"
+                    except msgspec.ValidationError as exc:
+                        failed = str(exc)
+                    finally:
+                        _testcapi.remove_mem_hooks()
+                    if failed == "memory":
+                        memory_errors += 1
+                        continue
+                    if expected is None:
+                        assert failed == dup_message("k149")
+                    else:
+                        assert failed is None and res == expected
+                    if start > 50:
+                        break
+                assert memory_errors > 5
+            used_tree = msgspec._core._testing_dupkeys_tree_fallbacks() > fallbacks
+            assert used_tree == constant
+        finally:
+            set_hash(previous)
+
+    # ---- paths for arbitrary member names ----
+
+    @pytest.mark.parametrize(
+        "name_json, shown",
+        [
+            (b'"a.b"', "['a.b']"),
+            (b'"a"', "['a']"),
+            (b'""', "['']"),
+            (b'"\\n"', "['\\n']"),
+            (b'"it\'s"', '["it\'s"]'),
+            (b'"a\\"b"', "['a\"b']"),
+            (b'"[0]"', "['[0]']"),
+            (b'"\\u00e9"', "['é']"),
+            (b'"`"', "['`']"),
+        ],
+    )
+    def test_member_name_paths(self, name_json, shown):
+        msg = b'{"count": 1, ' + name_json + b': {"z": 1, "z": 2}}'
+        self.check_dup(msg, DupWide, key="z", path="$" + shown)
+
+    def test_member_name_paths_unambiguous(self):
+        a = self.error(b'{"a.b": {"z": 1, "z": 2}}', DupWide)
+        b = self.error(b'{"a": {"b": {"z": 1, "z": 2}}}', DupWide)
+        assert a[1] == dup_message("z", "$['a.b']")
+        assert b[1] == dup_message("z", "$['a']['b']")
+
+    # ---- invalid keys behave as before ----
+
+    @pytest.mark.parametrize(
+        "key, err",
+        [
+            (b'"\\ud800"', "unexpected end of hex escape"),
+            (b'"\\udc00"', "invalid utf-16 surrogate pair"),
+            (b'"\\ud800\\u0041"', "invalid utf-16 surrogate pair"),
+            (b'"\\q"', "invalid escaped character"),
+        ],
+    )
+    def test_skipped_invalid_keys_error_unchanged(self, key, err):
+        msg = b'{"count": 1, "x": {' + key + b": 1}}"
+        with pytest.raises(msgspec.DecodeError, match=err):
+            msgspec.json.decode(msg, type=DupWide)
+        with pytest.raises(msgspec.DecodeError, match=err):
+            self.decode(msg, DupWide)
+
+    # ---- invalid UTF-8 ----
+
+    @pytest.mark.parametrize("forbid", [False, True])
+    @pytest.mark.parametrize("name", [b"k\xff", b"k\\n\xff"])
+    @pytest.mark.parametrize(
+        "template",
+        [
+            b'{"%s": 1}',
+            b'{"count": 1, "%s": 1}',
+            b'{"%s": {"z": 1}, "count": 1}',
+            b'{"x": {"%s": 1}, "count": 1}',
+            b'{"x": [{"%s": 1}], "count": 1}',
+            b'{"count": 1, "x": "%s"}',
+        ],
+    )
+    def test_invalid_utf8_refused(self, forbid, name, template):
+        msg = template % name
+        for type in [Any, msgspec.Raw, DupWide, DupWideTD, DupWideDC, DupTagged]:
+            with pytest.raises(msgspec.DecodeError) as rec:
+                msgspec.json.decode(msg, type=type, forbid_duplicate_keys=forbid)
+            assert str(rec.value) == "Invalid UTF-8 encoded string"
+
+    @pytest.mark.parametrize(
+        "type", [Any, msgspec.Raw, DupWide, DupWideTD, DupWideDC, DupTagged]
+    )
+    def test_invalid_utf8_and_duplicate_first_error_wins(self, type):
+        def check_utf8(msg):
+            with pytest.raises(msgspec.DecodeError) as rec:
+                self.decode(msg, type)
+            assert str(rec.value) == "Invalid UTF-8 encoded string"
+
+        # A repeated name that isn't valid UTF-8 is refused the first time
+        check_utf8(b'{"\xff": 1, "\xff": 2}')
+        check_utf8(b'{"x": {"\xff": 1, "\xff": 2}}')
+        # Invalid UTF-8 first, then a repeated name
+        check_utf8(b'{"\xff": 1, "a": 1, "a": 2}')
+        check_utf8(b'{"a": "\xff", "a": 2}')
+        check_utf8(b'{"x": {"a": "\xff", "a": 2}}')
+        # A repeated name first, then invalid UTF-8 (in its value, or later)
+        self.check_dup(b'{"a": 1, "a": "\xff"}', type)
+        self.check_dup(b'{"a": 1, "a": 2, "\xff": 3}', type)
+
+    def test_invalid_utf8_then_duplicate_in_required_raw(self):
+        class TD(TypedDict):
+            r: msgspec.Raw
+
+        msg = b'{"r": {"a": 1, "a": 2}}'
+        assert msgspec.json.decode(msg, type=TD) == {"r": msgspec.Raw(msg[6:-1])}
+        self.check_dup(msg, TD, path="$.r")
+        with pytest.raises(msgspec.DecodeError, match="Invalid UTF-8"):
+            self.decode(b'{"r": {"\xff": 1, "a": 1, "a": 2}}', TD)
+
+
+def dataclasses_make(fields):
+    import dataclasses
+
+    return dataclasses.make_dataclass("DC", [(f, int) for f in fields])
