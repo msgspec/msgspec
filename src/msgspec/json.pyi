@@ -105,6 +105,7 @@ def schema(
     schema_hook: _SchemaHookSig = None,
     enc_hook: _EncHookSig = None,
     ref_template: str = "#/$defs/{name}",
+    validate_for_decode: bool = True,
 ) -> dict[str, Any]: ...
 def schema_components(
     types: Iterable[Any],
@@ -112,6 +113,7 @@ def schema_components(
     schema_hook: _SchemaHookSig = None,
     enc_hook: _EncHookSig = None,
     ref_template: str = "#/$defs/{name}",
+    validate_for_decode: bool = True,
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]: ...
 @overload
 def format(buf: str, *, indent: int = 2) -> str: ...

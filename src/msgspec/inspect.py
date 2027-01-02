@@ -597,13 +597,22 @@ class StructType(Type):
     forbid_unknown_fields: bool = False
 
 
-def multi_type_info(types: Iterable[Any]) -> tuple[Type, ...]:
+def multi_type_info(
+    types: Iterable[Any],
+    validate_for_decode: Literal["msgpack", "json", False] = "msgpack",
+) -> tuple[Type, ...]:
     """Get information about multiple msgspec-compatible types.
 
     Parameters
     ----------
     types: an iterable of types
         The types to get info about.
+    validate_for_decode: "msgpack", "json", or False, optional
+        If not ``False`` raise a :exc:`TypeError` if any type of ``types`` is not
+        supported by the decoder type. Defaults to ``"msgpack"``.
+        Note that this only validates support statically, so false negatives are
+        possible; ``dec_hook`` and other runtime behaviour can change whether a
+        type actually decodes.
 
     Returns
     -------
@@ -617,10 +626,12 @@ def multi_type_info(types: Iterable[Any]) -> tuple[Type, ...]:
      ListType(item_type=StrType(min_length=None, max_length=None, pattern=None),
               min_length=None, max_length=None))
     """
-    return _Translator(types).run()
+    return _Translator(types).run(validate_for_decode=validate_for_decode)
 
 
-def type_info(type: Any) -> Type:
+def type_info(
+    type: Any, validate_for_decode: Literal["msgpack", "json", False] = "msgpack"
+) -> Type:
     """Get information about a msgspec-compatible type.
 
     Note that if you need to inspect multiple types it's more efficient to call
@@ -631,6 +642,12 @@ def type_info(type: Any) -> Type:
     ----------
     type: type
         The type to get info about.
+    validate_for_decode: "msgpack", "json", or False, optional
+        If not ``False`` raise a :exc:`TypeError` if any type of ``types`` is not
+        supported by the decoder type. Defaults to ``"msgpack"``.
+        Note that this only validates support statically, so false negatives are
+        possible; ``dec_hook`` and other runtime behaviour can change whether a
+        type actually decodes.
 
     Returns
     -------
@@ -648,7 +665,7 @@ def type_info(type: Any) -> Type:
     ListType(item_type=IntType(gt=None, ge=None, lt=None, le=None, multiple_of=None),
              min_length=None, max_length=None)
     """
-    return multi_type_info([type])[0]
+    return multi_type_info([type], validate_for_decode=validate_for_decode)[0]
 
 
 # Implementation details
@@ -770,11 +787,17 @@ class _Translator:
             out = self.type_hints[t] = _get_class_annotations(t)
             return out
 
-    def run(self):
+    def run(self, validate_for_decode="msgpack"):
         # First construct a decoder to validate the types are valid
-        from ._core import MsgpackDecoder
+        if validate_for_decode == "msgpack":
+            from ._core import MsgpackDecoder
 
-        MsgpackDecoder(tuple[self.types])
+            MsgpackDecoder(tuple[self.types])
+        elif validate_for_decode == "json":
+            from ._core import JSONDecoder
+
+            JSONDecoder(tuple[self.types])
+
         return tuple(self.translate(t) for t in self.types)
 
     def translate(self, typ):
